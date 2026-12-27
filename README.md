@@ -1,5 +1,10 @@
 # DubOrchestra
 
+[![tests](https://github.com/abeeropu/duborchestra/actions/workflows/tests.yml/badge.svg)](https://github.com/abeeropu/duborchestra/actions/workflows/tests.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![python 3.10 | 3.11 | 3.12](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](pyproject.toml)
+[![100% local](https://img.shields.io/badge/100%25-local%20%7C%20no%20API%20keys-brightgreen.svg)](#install-one-command)
+
 **Open, fully local universal dubbing machine.** Feed it a video in any of 99 languages, of **any duration**, and get back a dub with cloned voices, matched timing, the original music bed, subtitles and the original format preserved. Long videos are cut after sentences (at quiet pauses) into 5–6 minute pieces, dubbed one by one, and stitched back into one video. No API keys, no paid services, every model open-source and runnable on a free Kaggle T4.
 
 ```
@@ -85,13 +90,13 @@ Honest limits: cuts are placed by an audio-only rule (longest pause in the 5–6
 
 **Windows (PowerShell)**
 ```powershell
-git clone <your-repo> duborchestra; cd duborchestra
+git clone https://github.com/abeeropu/duborchestra; cd duborchestra
 .\install.ps1
 ```
 
 **Linux / macOS**
 ```bash
-git clone <your-repo> duborchestra && cd duborchestra
+git clone https://github.com/abeeropu/duborchestra && cd duborchestra
 ./install.sh
 ```
 
@@ -387,6 +392,7 @@ duborchestra/
 │   ├── test_languages_subtitles.py  35 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, SRT-file vs burn render modes, UI subtitle options)
 │   ├── test_universal.py        36 tests (5-6 min sentence-pause planning: longest pause wins, short breaths skipped, hard max, stub tail absorbed, hard-cut fallback; silence detection; real cut + stitch; SpeakerBank identity + degradation; speaker bank in segments/tts; UniversalDubber chunk/stitch/merged SRT/resume/force/partial-stage run; force or new input re-cuts pieces; --no-chunk)
 │   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed; burns subtitles, then SRT-file mode)
+├── .github/workflows/tests.yml   GitHub Actions: test suite + smoke render on every push (no GPU, no models)
 ├── install.sh / install.ps1   one-command setup (venv + deps + config)
 ├── scripts/download_models.py pre-fetch weights + cache report
 ├── Dockerfile / docker-compose.yml
@@ -402,6 +408,8 @@ duborchestra/
 python -m unittest discover -s tests -v     # 172 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
+
+The same two commands run in GitHub Actions on every push (`.github/workflows/tests.yml`, badge at the top).
 
 ## Roadmap
 

@@ -1,0 +1,37 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          ffmpeg -version | head -1
+
+      - name: Install DubOrchestra (base deps only - tests need no models, no GPU)
+        run: python -m pip install -e .
+
+      - name: Run test suite
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Smoke render (align + render with real ffmpeg)
+        run: python tests/smoke_render.py
