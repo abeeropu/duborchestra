@@ -118,6 +118,9 @@ def check(root: Path | str | None = None, cfg=None, do_fetch: bool = True) -> di
     out.update(local=local, branch=branch, channel=channel)
     if not do_fetch:
         return out
+    if _git(root, "remote", "get-url", remote).returncode != 0:
+        out.update(status="no_remote", message=f"no git remote '{remote}' - push the repo to GitHub to enable auto-update")
+        return out
 
     target = None
     try:
