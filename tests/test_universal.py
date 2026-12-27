@@ -75,61 +75,105 @@ def _video(path: Path, seconds: float, audio_wav: Path | None = None, size: str 
 
 # --------------------------------------------------------------------------- chunk planning
 class TestPlanChunks(unittest.TestCase):
+    """Defaults: cuts live in the 5-6 min window (min 300, max 360), target 330, hard max 480,
+    a sentence pause is >= 0.6 s, a leftover tail shorter than 45 s is absorbed."""
+
+    def test_defaults_are_the_5_to_6_minute_window(self):
+        c = Config()
+        self.assertEqual((c.get("chunk.min_seconds"), c.get("chunk.max_seconds")), (300, 360))
+        self.assertEqual((c.get("chunk.target_seconds"), c.get("chunk.hard_max_seconds")), (330, 480))
+        self.assertEqual((c.get("chunk.sentence_pause_seconds"), c.get("chunk.min_tail_seconds")), (0.6, 45))
+
     def test_short_video_is_single_pass(self):
         cfg = Config()
-        self.assertEqual(chunker.plan_chunks(412.5, [], cfg), [{"index": 0, "start": 0.0, "end": 412.5, "duration": 412.5}])
+        self.assertEqual(chunker.plan_chunks(355.0, [], cfg), [{"index": 0, "start": 0.0, "end": 355.0, "duration": 355.0}])
+        self.assertEqual(chunker.plan_chunks(360.0, [], cfg)[0]["duration"], 360.0)
 
     def test_disabled_is_single_pass(self):
         cfg = Config({"chunk": {"enabled": False}})
         self.assertEqual(len(chunker.plan_chunks(7200.0, [], cfg)), 1)
 
-    def test_long_video_cuts_at_pauses_and_covers_everything(self):
-        cfg = Config({"chunk": {"target_seconds": 300, "min_seconds": 120, "max_seconds": 600, "search_seconds": 90}})
+    def test_cuts_at_sentence_pauses_inside_the_window_and_covers_everything(self):
+        cfg = Config()
         dur = 1500.0
-        sil = [(295.0, 297.0), (590.0, 593.0), (905.0, 906.0), (1190.0, 1194.0)]
+        sil = [(326.0, 328.2), (655.0, 656.4), (990.0, 992.0), (1320.0, 1321.0)]
         plan = chunker.plan_chunks(dur, sil, cfg)
         self.assertEqual(plan[0]["start"], 0.0)
         self.assertEqual(plan[-1]["end"], dur)
         for a, b in zip(plan, plan[1:]):
             self.assertAlmostEqual(a["end"], b["start"], places=3)      # contiguous, no gaps / overlaps
-        for c in plan:
-            self.assertGreaterEqual(c["duration"], 120.0)               # min_seconds respected
-            self.assertLessEqual(c["duration"], 600.0)                  # max_seconds respected
-        self.assertEqual(len(plan), 4)                                  # 296 + 295.5 + 314 + 594.5 (tail <= max)
-        cuts = [c["end"] for c in plan[:-1]]
-        self.assertEqual(cuts, [296.0, 591.5, 905.5])                   # pause midpoints
-
-    def test_hard_cut_fallback_without_pauses(self):
-        cfg = Config({"chunk": {"target_seconds": 300, "min_seconds": 120, "max_seconds": 600, "search_seconds": 90}})
-        plan = chunker.plan_chunks(1500.0, [], cfg)
-        self.assertEqual([c["end"] for c in plan[:-1]], [300.0, 600.0, 900.0])
-        self.assertEqual([c["duration"] for c in plan], [300.0, 300.0, 300.0, 600.0])   # last piece hits max exactly
-
-    def test_short_tail_stays_as_last_piece_and_max_is_never_exceeded(self):
-        cfg = Config({"chunk": {"target_seconds": 300, "min_seconds": 200, "max_seconds": 600, "search_seconds": 150}})
-        # pauses only exist far into the search window: the last cut lands 172 s before the end (< min_seconds)
-        plan = chunker.plan_chunks(1220.0, [(1046.0, 1050.0)], cfg)
-        self.assertEqual([c["end"] for c in plan], [300.0, 600.0, 1048.0, 1220.0])
-        self.assertEqual(plan[-1]["duration"], 172.0)                   # tiny tail kept as the last piece
-        for c in plan:
-            self.assertLessEqual(c["duration"], 600.0)                  # never above max_seconds
+        self.assertEqual([c["end"] for c in plan[:-1]], [327.1, 655.7, 991.0, 1320.5])   # pause midpoints
         for c in plan[:-1]:
-            self.assertGreaterEqual(c["duration"], 200.0)               # min_seconds respected for real pieces
+            self.assertGreaterEqual(c["duration"], 300.0)               # 5 min minimum
+            self.assertLessEqual(c["duration"], 360.0)                  # 6 min maximum
+        self.assertEqual(plan[-1]["duration"], 179.5)                   # leftover tail stays as the last piece
 
-    def test_ignores_pauses_too_close_to_the_piece_start(self):
-        cfg = Config({"chunk": {"target_seconds": 300, "min_seconds": 120, "max_seconds": 600, "search_seconds": 90}})
-        plan = chunker.plan_chunks(900.0, [(50.0, 52.0)], cfg)
-        self.assertEqual(plan[0]["end"], 300.0)                        # 51s would leave a 51s piece -> rejected
+    def test_longest_pause_in_the_window_wins(self):
+        cfg = Config()
+        # 5:05 is only a 0.4 s breath; the 1.5 s pause at 5:20 and the 1.2 s one at 5:45 are sentence ends
+        plan = chunker.plan_chunks(1500.0, [(305.0, 305.4), (320.0, 321.5), (345.0, 346.2)], cfg)
+        self.assertEqual(plan[0]["end"], 320.75)
 
-    def test_picks_pause_closest_to_target(self):
-        cfg = Config({"chunk": {"target_seconds": 300, "min_seconds": 120, "max_seconds": 600, "search_seconds": 90}})
-        plan = chunker.plan_chunks(900.0, [(250.0, 252.0), (320.0, 322.0)], cfg)
-        self.assertEqual(plan[0]["end"], 321.0)                        # |321-300| < |251-300|
+    def test_ties_go_to_the_pause_closest_to_target(self):
+        cfg = Config()
+        plan = chunker.plan_chunks(1500.0, [(308.0, 309.0), (350.0, 351.0)], cfg)   # both 1.0 s; target 330 s
+        self.assertEqual(plan[0]["end"], 350.5)
 
-    def test_longer_pause_wins_ties(self):
-        cfg = Config({"chunk": {"target_seconds": 300, "min_seconds": 120, "max_seconds": 600, "search_seconds": 90}})
-        plan = chunker.plan_chunks(900.0, [(298.0, 300.0), (299.0, 303.0)], cfg)
-        self.assertEqual(plan[0]["end"], 301.0)                        # mid of the 4s pause beats the 2s one at 299
+    def test_cut_is_never_placed_before_min_seconds(self):
+        cfg = Config()
+        plan = chunker.plan_chunks(1500.0, [(50.0, 53.0), (290.0, 292.0), (330.0, 331.4)], cfg)
+        self.assertEqual(plan[0]["end"], 330.7)                         # 2-3 s pauses at 0:51 / 4:51 are not eligible
+
+    def test_sentence_pause_slightly_after_window_beats_short_breath_inside(self):
+        cfg = Config()
+        # the window only holds a 0.4 s breath at 5:30; a real 1.2 s sentence pause sits at 6:40 (<= hard max 8 min)
+        plan = chunker.plan_chunks(1500.0, [(330.0, 330.4), (400.0, 401.2)], cfg)
+        self.assertEqual(plan[0]["end"], 400.6)
+        self.assertLessEqual(plan[0]["duration"], 480.0)
+
+    def test_sentence_pause_beyond_hard_max_is_not_used(self):
+        cfg = Config()
+        plan = chunker.plan_chunks(1500.0, [(330.0, 330.4), (485.0, 486.2)], cfg)   # 8:05 is past hard max 8:00
+        self.assertEqual(plan[0]["end"], 330.2)                         # falls back to the longest pause in the window
+
+    def test_short_pauses_inside_window_are_used_when_no_sentence_pause_exists(self):
+        cfg = Config()
+        plan = chunker.plan_chunks(1500.0, [(310.0, 310.4), (340.0, 340.5)], cfg)
+        self.assertEqual(plan[0]["end"], 340.25)
+
+    def test_hard_cut_at_max_only_when_there_is_no_pause_at_all(self):
+        cfg = Config()
+        plan = chunker.plan_chunks(1500.0, [], cfg)
+        self.assertEqual([c["end"] for c in plan[:-1]], [360.0, 720.0, 1080.0, 1440.0])
+        self.assertEqual([c["duration"] for c in plan], [360.0, 360.0, 360.0, 360.0, 60.0])
+
+    def test_tail_stub_is_absorbed_into_the_last_piece(self):
+        cfg = Config()
+        self.assertEqual(chunker.plan_chunks(380.0, [], cfg), [{"index": 0, "start": 0.0, "end": 380.0, "duration": 380.0}])
+        self.assertEqual(len(chunker.plan_chunks(400.0, [(330.0, 331.2)], cfg)), 1)     # 40 s tail < 45 s -> no split
+        plan = chunker.plan_chunks(420.0, [(330.0, 331.2)], cfg)                        # 60 s tail >= 45 s -> split
+        self.assertEqual([c["end"] for c in plan], [330.6, 420.0])
+
+    def test_every_piece_stays_in_range_on_a_one_hour_video(self):
+        cfg = Config()
+        dur = 3600.0
+        # breaths every 9 s (0.4 s) and a sentence pause every 45 s (1.3 s)
+        sil = [(float(t), t + (1.3 if i % 5 == 0 else 0.4)) for i, t in enumerate(range(8, 3590, 9))]
+        plan = chunker.plan_chunks(dur, sil, cfg)
+        self.assertEqual(plan[0]["start"], 0.0)
+        self.assertEqual(plan[-1]["end"], dur)
+        for a, b in zip(plan, plan[1:]):
+            self.assertAlmostEqual(a["end"], b["start"], places=3)
+        for c in plan[:-1]:
+            self.assertGreaterEqual(c["duration"], 300.0)
+            self.assertLessEqual(c["duration"], 360.0)
+        self.assertGreaterEqual(plan[-1]["duration"], 45.0)
+        self.assertLessEqual(plan[-1]["duration"], 360.0 + 45.0)
+        self.assertGreaterEqual(len(plan), 10)                          # ~1 hour / ~5.3 min
+        # every cut landed on a sentence pause (mid of a 1.3 s pause), never on a 0.4 s breath
+        mids = {(t + 0.65) for t, e in sil if round(e - t, 1) == 1.3}
+        for c in plan[:-1]:
+            self.assertTrue(any(abs(c["end"] - m) < 0.01 for m in mids), c)
 
 
 class TestDetectSilences(unittest.TestCase):
@@ -373,8 +417,9 @@ class StubPipeline:
 
 
 class TestUniversalDubber(unittest.TestCase):
-    CHUNK = {"enabled": True, "target_seconds": 1.0, "min_seconds": 0.4, "max_seconds": 1.6, "search_seconds": 0.5,
-             "silence_seconds": 0.2}
+    CHUNK = {"enabled": True, "target_seconds": 1.0, "min_seconds": 0.4, "max_seconds": 1.4,
+             "hard_max_seconds": 2.0, "sentence_pause_seconds": 0.2, "min_tail_seconds": 0.3,
+             "silence_seconds": 0.15, "silence_db": -35.0}
 
     def _run(self, td: Path, src: Path, cfg_extra: dict | None = None, force: bool = False):
         StubPipeline.instances = []
@@ -391,7 +436,7 @@ class TestUniversalDubber(unittest.TestCase):
             out, logs = self._run(td, src, {"subtitles": {"language": "target"}})
             work = td / "work"
             manifest = load_json(work / "chunks.json")
-            self.assertEqual(len(manifest["chunks"]), 3)                    # 1.0 + 1.0 + 1.4 (no pauses -> hard cuts)
+            self.assertEqual(len(manifest["chunks"]), 3)                    # 1.4 + 1.4 + 0.6 (no pauses -> hard cuts at max)
             self.assertEqual(len(StubPipeline.instances), 3)
             for i, inst in enumerate(StubPipeline.instances):
                 self.assertEqual(Path(inst.cfg.get("workdir")), work / "chunks" / f"chunk_{i:04d}")
@@ -484,8 +529,8 @@ class TestUniversalDubber(unittest.TestCase):
             manifest = load_json(td / "work" / "chunks.json")
             cuts = [c["end"] for c in manifest["chunks"][:-1]]
             self.assertEqual(len(cuts), 2, manifest)
-            self.assertAlmostEqual(cuts[0], 1.1, delta=0.2)                  # middle of the first pause
-            self.assertAlmostEqual(cuts[1], 2.5, delta=0.2)                  # middle of the second pause
+            self.assertAlmostEqual(cuts[0], 1.1, delta=0.2)                  # middle of the first sentence pause
+            self.assertAlmostEqual(cuts[1], 2.5, delta=0.2)                  # middle of the second sentence pause
 
     def test_video_without_audio_is_rejected(self):
         with tempfile.TemporaryDirectory() as td:

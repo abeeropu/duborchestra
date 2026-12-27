@@ -1,8 +1,13 @@
-"""Automatic chunk planning: split long videos into ~target-second pieces cut inside quiet pauses.
+"""Automatic chunk planning: split long videos into 5-6 minute pieces, each cut AFTER a sentence.
 
-Short videos (duration <= chunk.max_seconds) stay a single pass. Long ones are cut at the quietest
-nearby pause so no sentence is split mid-word; if no pause is found the cut falls back to the exact
-target time. No piece ever exceeds chunk.max_seconds; the leftover tail stays as the last piece.
+A cut is only ever placed inside a pause (silence). Inside the [chunk.min_seconds, chunk.max_seconds]
+window the LONGEST pause wins - a long pause is what follows a finished sentence, while a short breath
+in the middle of a sentence is passed over when a real pause exists (ties: closest to chunk.target_seconds).
+If the window has no sentence-length pause (>= chunk.sentence_pause_seconds) the planner keeps looking
+for one up to chunk.hard_max_seconds before falling back to the longest pause in the window, and only
+hard-cuts at max_seconds when the audio has no pause at all. A leftover tail shorter than
+chunk.min_tail_seconds is absorbed into the last piece instead of becoming a stub piece.
+Short videos (duration <= chunk.max_seconds) stay a single pass.
 `cut_chunk` writes each piece as a normal mp4 that the 9-stage pipeline dubs on its own.
 """
 
@@ -39,47 +44,59 @@ def detect_silences(wav: str | Path, noise_db: float = -35.0, min_seconds: float
     return out
 
 
+def _pick_pause(silences: list[tuple[float, float]], lo: float, hi: float, target: float,
+                min_len: float = 0.0) -> float | None:
+    """Midpoint of the longest pause with its midpoint inside [lo, hi] (equal length -> closest to target)."""
+    best = None
+    for s, e in silences:
+        s, e = float(s), float(e)
+        mid, length = (s + e) / 2.0, e - s
+        if mid < lo or mid > hi or length < min_len:
+            continue
+        key = (-round(length, 1), abs(mid - target))       # longest first; ties -> closest to the preferred time
+        if best is None or key < best[0]:
+            best = (key, mid)
+    return None if best is None else best[1]
+
+
 def plan_chunks(duration: float, silences: list[tuple[float, float]], cfg) -> list[dict]:
-    """Split [0, duration] into pieces of ~chunk.target_seconds, cutting inside a pause when possible.
+    """Split [0, duration] into pieces cut after a sentence (inside a pause) within [min_seconds, max_seconds].
 
     Returns [{index, start, end, duration}], contiguous and covering the whole video.
     """
     duration = round(float(duration), 3)
     enabled = bool(cfg.get("chunk.enabled", True))
-    target = max(0.1, float(cfg.get("chunk.target_seconds", 300)))
-    min_s = max(0.0, float(cfg.get("chunk.min_seconds", 120)))
-    max_s = max(0.1, float(cfg.get("chunk.max_seconds", 600)))
-    search = max(0.0, float(cfg.get("chunk.search_seconds", 90)))
-    target = max(0.1, min(target, max_s))
-    if min_s > max_s:
-        min_s = 0.0
+    min_s = max(0.0, float(cfg.get("chunk.min_seconds", 300)))
+    max_s = max(0.1, float(cfg.get("chunk.max_seconds", 360)))
+    hard_max = max(max_s, float(cfg.get("chunk.hard_max_seconds", 480)))
+    sent = max(0.0, float(cfg.get("chunk.sentence_pause_seconds", 0.6)))
+    min_tail = max(0.0, float(cfg.get("chunk.min_tail_seconds", 45)))
+    target = min(max(float(cfg.get("chunk.target_seconds", 330)), min_s), max_s)
 
     def single() -> list[dict]:
         return [{"index": 0, "start": 0.0, "end": duration, "duration": duration}]
 
-    if not enabled or duration <= max_s:
+    if not enabled or min_s > max_s or duration <= max_s:
         return single()
 
     cuts: list[float] = [0.0]
     while duration - cuts[-1] > max_s:
         pos = cuts[-1]
+        lo, hi = pos + min_s, pos + max_s
+        if duration - hi < min_tail:
+            break                                           # leftover would be a stub -> keep it in the last piece
         aim = pos + target
-        lo, hi = aim - search, aim + search
-        cands = []
-        for s, e in silences:
-            mid = (float(s) + float(e)) / 2.0
-            if float(s) >= pos + min_s and lo <= mid <= hi and mid < duration:
-                cands.append((mid, float(e) - float(s)))
-        if cands:
-            cut = min(cands, key=lambda t: (abs(t[0] - aim), -t[1]))[0]       # closest to aim, longer pause wins ties
-        else:
-            cut = min(aim, duration)                                          # hard cut fallback
+        cut = _pick_pause(silences, lo, hi, aim, min_len=sent)              # sentence pause inside the 5-6 min window
+        if cut is None and pos + hard_max > hi:
+            cut = _pick_pause(silences, hi, min(duration - min_tail, pos + hard_max), aim, min_len=sent)
+        if cut is None:
+            cut = _pick_pause(silences, lo, hi, aim)                        # only short pauses -> longest one
+        if cut is None:
+            cut = hi                                                        # no pause at all -> hard cut at max
         cut = round(cut, 3)
         if cut - pos < 0.05:
-            cut = round(min(aim, duration), 3)
+            cut = round(hi, 3)
         cuts.append(cut)
-    # the loop only cuts while more than max_seconds remain, so no piece ever exceeds max_seconds;
-    # a short leftover tail simply stays as the last piece (min_seconds only constrains where cuts go)
     cuts.append(duration)
 
     chunks = []

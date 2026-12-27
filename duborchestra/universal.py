@@ -1,7 +1,8 @@
 """Universal dubbing orchestrator: any video, any length.
 
 Short videos (duration <= chunk.max_seconds) run the normal 9-stage Pipeline in one pass.
-Long videos are split at quiet pauses into ~chunk.target_seconds pieces; every piece is dubbed
+Long videos are split after sentences (at quiet pauses, chunk.min_seconds..chunk.max_seconds pieces,
+5-6 min by default); every piece is dubbed
 by the full pipeline in its own sub-workdir (so a finished piece is cached and a crashed /
 interrupted session resumes where it stopped), the same speakers keep the same voice across
 pieces through the SpeakerBank, and the pieces are stitched back into ONE final.mp4, ONE dub.srt
@@ -69,7 +70,7 @@ class UniversalDubber:
             old = {"input": self.input, "duration": round(dur, 3), "language": None, "chunks": []}
 
         enabled = bool(self.cfg.get("chunk.enabled", True))
-        max_s = float(self.cfg.get("chunk.max_seconds", 600))
+        max_s = float(self.cfg.get("chunk.max_seconds", 360))
         if enabled and dur > max_s:
             wav = self.workdir / "source_16k.wav"
             if not wav.exists():
@@ -95,7 +96,9 @@ class UniversalDubber:
         save_json(self.manifest_path, self.manifest)
 
         if len(plan) > 1:
-            self.log(f"[plan] {_hms(dur)} ({dur:.1f}s) -> {len(plan)} piece(s) of ~{float(self.cfg.get('chunk.target_seconds', 300)):.0f}s")
+            lo = float(self.cfg.get("chunk.min_seconds", 300)) / 60.0
+            hi = float(self.cfg.get("chunk.max_seconds", 360)) / 60.0
+            self.log(f"[plan] {_hms(dur)} ({dur:.1f}s) -> {len(plan)} piece(s), cut after sentences ({lo:.1f}-{hi:.1f} min each)")
         else:
             self.log(f"[plan] {_hms(dur)} ({dur:.1f}s) -> single pass")
 

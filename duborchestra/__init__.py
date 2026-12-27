@@ -4,9 +4,10 @@ Pipeline (one stage per module, each stage caches JSON in `workdir`):
 
     extract -> shots -> asr -> diarize -> segments -> translate -> tts -> align -> render
 
-Any duration: videos longer than `chunk.max_seconds` are split at quiet pauses into pieces, each
-piece runs the full pipeline in its own sub-workdir (resumable), the same speakers keep the same
-voice across pieces (SpeakerBank), and the pieces are stitched back into one final.mp4 + dub.srt.
+Any duration: videos longer than `chunk.max_seconds` are split after sentences (at quiet pauses,
+5-6 minute pieces) into pieces, each piece runs the full pipeline in its own sub-workdir (resumable),
+the same speakers keep the same voice across pieces (SpeakerBank), and the pieces are stitched back
+into one final.mp4 + dub.srt.
 
 Every model is open-source and runs locally:
     ASR        faster-whisper large-v3-turbo      (MIT, 99 languages)

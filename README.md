@@ -1,6 +1,6 @@
 # DubOrchestra
 
-**Open, fully local universal dubbing machine.** Feed it a video in any of 99 languages, of **any duration**, and get back a dub with cloned voices, matched timing, the original music bed, subtitles and the original format preserved. Long videos are cut at quiet pauses into pieces, dubbed one by one, and stitched back into one video. No API keys, no paid services, every model open-source and runnable on a free Kaggle T4.
+**Open, fully local universal dubbing machine.** Feed it a video in any of 99 languages, of **any duration**, and get back a dub with cloned voices, matched timing, the original music bed, subtitles and the original format preserved. Long videos are cut after sentences (at quiet pauses) into 5–6 minute pieces, dubbed one by one, and stitched back into one video. No API keys, no paid services, every model open-source and runnable on a free Kaggle T4.
 
 ```
 video.mp4
@@ -14,8 +14,8 @@ video.mp4
    ├─ 7  tts         VoxCPM2 zero-shot cloning           (Apache-2.0)  30 languages (+ Bengali draft voice)
    ├─ 8  align       4-layer timing solver               (pure Python) "dynamic duration"
    ├─ 9  render      per-shot retime + mix + mux + SRT   (ffmpeg)
-   └─ (auto)         any duration: long videos are chunked at pauses, dubbed piece by piece
-                     (same voices across pieces), then stitched into one final.mp4
+   └─ (auto)         any duration: long videos are chunked after sentences (5-6 min pieces),
+                     dubbed piece by piece (same voices across pieces), then stitched into one final.mp4
 ```
 
 ## Language coverage
@@ -70,8 +70,8 @@ Output: `09_render/timing_report.json` (per line: layer used, final speed, flags
 
 There is no length limit. `UniversalDubber` wraps the 9-stage pipeline:
 
-- **Short videos** (≤ `chunk.max_seconds`, default 600 s) run the normal pipeline in one pass — nothing changes.
-- **Long videos** are planned in `chunker.py`: ffmpeg `silencedetect` finds quiet pauses (`chunk.silence_db`, `chunk.silence_seconds`); cuts aim for `chunk.target_seconds` (300 s), search ±`chunk.search_seconds` (90 s) around it, never cut closer than `chunk.min_seconds` (120 s) to the previous cut, prefer the pause closest to the target (longer pause wins ties) and cut at its midpoint. If no pause exists in the window it hard-cuts at the target. No piece ever exceeds `chunk.max_seconds`; a short leftover tail stays as the last piece.
+- **Short videos** (≤ `chunk.max_seconds`, default 360 s = 6 min) run the normal pipeline in one pass — nothing changes.
+- **Long videos** are planned in `chunker.py`: ffmpeg `silencedetect` finds quiet pauses (`chunk.silence_db`, `chunk.silence_seconds`). Every cut must fall inside a pause, and every cut lives in the **5–6 minute window** (`chunk.min_seconds` 300 s → `chunk.max_seconds` 360 s). Inside that window the **longest pause wins** — a long pause is what follows a finished sentence, while a short mid-sentence breath is passed over when a real pause exists (ties go to the pause closest to `chunk.target_seconds`, 330 s); the cut is placed at the pause midpoint. A pause of at least `chunk.sentence_pause_seconds` (0.6 s) counts as a sentence boundary: if the 5–6 min window only holds short breaths, the planner keeps looking for a real sentence pause up to `chunk.hard_max_seconds` (480 s = 8 min) before settling. If nothing at all is found it cuts at the longest pause in the window, and only an audio track with no pause anywhere gets a hard cut at 6 min. A leftover tail shorter than `chunk.min_tail_seconds` (45 s) is never split off as a stub piece — it stays inside the last piece.
 - **Per piece**: `chunk_XXXX.mp4` is cut (`chunk.cut_crf`) and the full 9-stage pipeline runs in `work/chunks/chunk_XXXX/` — each piece has its own cache, so finished pieces are skipped on re-run (`[chunk 2/5] cached … skipping`) and an interrupted job resumes where it stopped. The manifest is `work/chunks.json` (reset automatically when the input file or its duration changes, or with `--force`).
 - **One voice per person across pieces** (`speakers.py`, `SpeakerBank`): each local diarized speaker is matched to a global identity `G0, G1, …` by voice embedding (`pyannote/embedding`, cosine ≥ `chunk.speaker_match_threshold`, default 0.70; running-average update). Reference clips for cloning are accumulated per global speaker up to `tts.ref_max_seconds` in `work/speakers/`. Lines are relabelled to global ids (`05b_speakers.json`), so piece 4 gives the same person the same cloned voice as piece 1. Edge draft voices use the same global slot, so they are stable too. If the embedding model is unavailable the bank logs once and degrades to per-piece speaker ids (cloning still works inside each piece).
 - **Detected language is locked**: with `source_lang: auto`, the language detected on the first piece is reused for every later piece so the language cannot flip mid-video.
@@ -79,7 +79,7 @@ There is no length limit. `UniversalDubber` wraps the 9-stage pipeline:
 
 Disable with `--no-chunk` or `chunk.enabled: false`.
 
-Honest limits: a cut can land mid-sentence when a piece has no pause inside the search window; translation is done per piece, so a sentence split across a boundary loses a little context; audio joins can carry a few ms of AAC priming discontinuity. `pyannote/embedding` is downloaded on first chunked job.
+Honest limits: cuts are placed by an audio-only rule (longest pause in the 5–6 min window), which in normal speech is a sentence boundary, but it does not read punctuation — a speaker who pauses mid-sentence for longer than they pause between sentences can still get cut there; a very long unbroken stretch with no pause at all still gets a hard cut at 6 min; translation is done per piece, so a sentence split across a boundary loses a little context; audio joins can carry a few ms of AAC priming discontinuity. `pyannote/embedding` is downloaded on first chunked job.
 
 ## Install (one command)
 
@@ -338,9 +338,12 @@ tts:
 | `timing.max_audio_stretch` | default 0.05 (+5%) |
 | `timing.min_video_speed` / `max_video_speed` | default 0.90 / 1.12 |
 | `render.bed` | `original` (duck original track), `demucs` (music-only bed), `none` (voices only — the UI's "Remove background sound") |
-| `chunk.enabled` | default `true` — videos longer than `chunk.max_seconds` are cut at pauses, dubbed per piece and stitched (`--no-chunk` disables) |
-| `chunk.target_seconds` / `min_seconds` / `max_seconds` | aim for 300 s pieces; no cut closer than 120 s to the previous cut; no piece longer than 600 s (a short tail stays as the last piece) |
-| `chunk.search_seconds` / `silence_db` / `silence_seconds` | look ±90 s around the target for a pause quieter than −35 dB lasting ≥ 0.35 s; cut at its midpoint, else hard-cut at the target |
+| `chunk.enabled` | default `true` — videos longer than `chunk.max_seconds` are cut after sentences (at pauses), dubbed per piece and stitched (`--no-chunk` disables) |
+| `chunk.min_seconds` / `max_seconds` | the cut window: **5–6 min** — no cut before 300 s into a piece, a cut is placed by 360 s (at a pause); videos up to 360 s run single pass |
+| `chunk.target_seconds` | preferred cut time inside the window (330 s) — breaks ties between pauses of equal length |
+| `chunk.hard_max_seconds` / `sentence_pause_seconds` | if the window holds no sentence-length pause (≥ 0.6 s), keep looking for one up to 480 s before falling back |
+| `chunk.min_tail_seconds` | a leftover shorter than 45 s is absorbed into the last piece instead of becoming a stub piece |
+| `chunk.silence_db` / `silence_seconds` | a pause = quieter than −35 dB for at least 0.35 s (ffmpeg silencedetect) |
 | `chunk.cut_crf` | x264 quality of the cut piece files (14) |
 | `chunk.speaker_bank` / `speaker_match_threshold` | `true` — same person = same voice across pieces (pyannote/embedding cosine ≥ 0.70) |
 | `import.max_height` | YouTube import resolution cap: `0` (default) = highest YouTube serves, never downscaled; e.g. `1080` caps 4K sources. Orientation / aspect ratio / fps are always kept as-is |
@@ -365,7 +368,7 @@ duborchestra/
 │   ├── languages.py     language coverage
 │   ├── pipeline.py      stage runner with caching (9 stages)
 │   ├── universal.py     UniversalDubber: any duration -> single pass or chunked pieces + speaker bank + stitch
-│   ├── chunker.py       pause detection (ffmpeg silencedetect), chunk planning, piece cutting
+│   ├── chunker.py       pause detection (ffmpeg silencedetect), sentence-aware chunk planning (5-6 min window), piece cutting
 │   ├── speakers.py      SpeakerBank: cross-piece speaker identity (pyannote/embedding) + reference clips
 │   ├── cli.py           no-arg = UI; run [--no-chunk] / ui / update / doctor [--install-gpu] / stages / langs
 │   ├── stages/          extract, shots, asr, diarize, segments, translate, tts, align, render
@@ -379,7 +382,7 @@ duborchestra/
 │   ├── test_update_hardware.py  58 tests (per-stage hardware plans, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel)
 │   ├── test_fetch_format.py     19 tests (YouTube-only whitelist, yt-dlp command + retry, error mapping, rotation-aware probe, subtitle scale, UI import stream)
 │   ├── test_languages_subtitles.py  32 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, SRT-file vs burn render modes, UI subtitle options)
-│   ├── test_universal.py        29 tests (chunk planning at pauses / hard cuts / short tails, silence detection, real cut + stitch, SpeakerBank identity + degradation, speaker bank in segments/tts, UniversalDubber chunk/stitch/merged SRT/resume/force, --no-chunk)
+│   ├── test_universal.py        34 tests (5-6 min sentence-pause planning: longest pause wins, short breaths skipped, hard max, stub tail absorbed, hard-cut fallback; silence detection; real cut + stitch; SpeakerBank identity + degradation; speaker bank in segments/tts; UniversalDubber chunk/stitch/merged SRT/resume/force; --no-chunk)
 │   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed; burns subtitles, then SRT-file mode)
 ├── install.sh / install.ps1   one-command setup (venv + deps + config)
 ├── scripts/download_models.py pre-fetch weights + cache report
@@ -393,7 +396,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 161 tests, no GPU
+python -m unittest discover -s tests -v     # 166 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 

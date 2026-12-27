@@ -102,12 +102,14 @@ DEFAULTS: dict = {
     },
     "chunk": {
         "enabled": True,               # long videos are split into pieces, dubbed, then stitched back
-        "target_seconds": 300,         # aim for ~5-minute pieces
-        "min_seconds": 120,            # no cut is placed closer than this to a piece start (a short tail stays as last piece)
-        "max_seconds": 600,            # videos up to this length run as a single pass (no splitting)
+        "min_seconds": 300,            # 5 min: no cut is placed earlier than this inside a piece
+        "max_seconds": 360,            # 6 min: a cut is placed by here (at a pause); videos up to this run single pass
+        "target_seconds": 330,         # preferred cut time inside the 5-6 min window (breaks ties between pauses)
+        "hard_max_seconds": 480,       # 8 min: if the window has no sentence pause, look up to here for a real one
+        "sentence_pause_seconds": 0.6, # a pause at least this long counts as a sentence boundary
+        "min_tail_seconds": 45,        # a leftover shorter than this stays in the last piece (no stub piece)
         "silence_db": -35.0,           # pause threshold used to find clean cut points
-        "silence_seconds": 0.35,       # minimum pause length to cut inside
-        "search_seconds": 90,          # look this far around the target for a pause
+        "silence_seconds": 0.35,       # minimum pause length to consider as a cut point
         "cut_crf": 14,                 # x264 quality of the intermediate piece cuts
         "speaker_bank": True,          # one voice per person across pieces (embedding match)
         "speaker_match_threshold": 0.70,  # cosine similarity needed to treat two clips as the same speaker
