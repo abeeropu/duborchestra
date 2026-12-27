@@ -79,7 +79,7 @@ There is no length limit. `UniversalDubber` wraps the 9-stage pipeline:
 
 Disable with `--no-chunk` or `chunk.enabled: false`.
 
-Honest limits: cuts are placed by an audio-only rule (longest pause in the 5–6 min window), which in normal speech is a sentence boundary, but it does not read punctuation — a speaker who pauses mid-sentence for longer than they pause between sentences can still get cut there; a very long unbroken stretch with no pause at all still gets a hard cut at 6 min; translation is done per piece, so a sentence split across a boundary loses a little context; audio joins can carry a few ms of AAC priming discontinuity. `pyannote/embedding` is downloaded on first chunked job.
+Honest limits: cuts are placed by an audio-only rule (longest pause in the 5–6 min window), which in normal speech is a sentence boundary, but it does not read punctuation — a speaker who pauses mid-sentence for longer than they pause between sentences can still get cut there; a very long unbroken stretch with no pause at all still gets a hard cut at 6 min; translation is done per piece, so a sentence split across a boundary loses a little context; audio joins can carry a few ms of AAC priming discontinuity. `pyannote/embedding` is downloaded on first chunked job (or pre-fetch it with `python scripts/download_models.py --only embedding`).
 
 ## Install (one command)
 

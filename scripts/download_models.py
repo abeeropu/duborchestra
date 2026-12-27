@@ -19,6 +19,7 @@ TARGETS = {
     "hy-mt3": "tencent/Hy-MT3-7B-GGUF Q4_K_M (translation, ~5.1 GB)",
     "voxcpm2": "openbmb/VoxCPM2 (voice cloning, ~4-5 GB)",
     "pyannote": "pyannote/speaker-diarization-community-1 (diarization, ~30 MB, gated)",
+    "embedding": "pyannote/embedding (same voice across the chunks of a long video, ~30 MB)",
 }
 PYANNOTE_URL = "https://huggingface.co/pyannote/speaker-diarization-community-1"
 WHISPER_REPOS = (
@@ -71,6 +72,10 @@ def main() -> int:
                 from huggingface_hub import snapshot_download
 
                 path = snapshot_download(args.voxcpm_model)
+            elif name == "embedding":
+                from huggingface_hub import snapshot_download
+
+                path = snapshot_download("pyannote/embedding", token=token or None)
             else:
                 if not token:
                     raise RuntimeError(
@@ -86,6 +91,8 @@ def main() -> int:
             if name == "pyannote":
                 print("   hint: accept the model terms at", PYANNOTE_URL, "and set HF_TOKEN.")
                 print("   (or set diarize.backend: none / sortformer in config.yaml to skip the gated model)")
+            elif name == "embedding":
+                print("   hint: optional - long videos then fall back to per-piece speaker ids (cloning still works)")
             failed.append(name)
 
     print("\nDone. ok:", ok, "| failed:", failed)

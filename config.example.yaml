@@ -77,7 +77,7 @@ tts:
   seed: 42
   ref_min_seconds: 8        # auto-extracted speaker reference clip window
   ref_max_seconds: 20
-  edge_voices: ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural", "hi-IN-SwaraNeural"]   # fallback when the target has no built-in locale map
+  edge_voices: ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"]   # fallback when the target has no built-in locale map
   edge_voices_by_lang: {}   # optional overrides, e.g. {bn: ["bn-IN-TanishaaNeural", "bn-IN-BashkarNeural"]}
 
 shots:
