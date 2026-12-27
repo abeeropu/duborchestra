@@ -21,12 +21,13 @@ import copy
 import importlib.util
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from . import __version__, deps, hardware, update
+from . import __version__, deps, hardware, python_cmd, update
 from .config import Config
 from .languages import DUB_LANGS, VOXCPM2_LANGS, WHISPER_LANGS, summary
 from .pipeline import STAGES
@@ -89,6 +90,16 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _cfg_file_sets(path, key: str) -> bool:
+    """True when the YAML config file explicitly defines the top-level `key`."""
+    if not path:
+        return False
+    try:
+        return bool(re.search(rf"^{key}\s*:", Path(path).read_text(encoding="utf-8", errors="ignore"), flags=re.M))
+    except OSError:
+        return False
+
+
 def _load_cfg(args) -> Config:
     path = getattr(args, "config", None)
     if not path:
@@ -99,6 +110,9 @@ def _load_cfg(args) -> Config:
     cfg = Config.load(path)
     if getattr(args, "workdir", None):
         cfg.set("workdir", args.workdir)
+    elif os.environ.get("DUBORCHESTRA_WORKDIR") and not _cfg_file_sets(path, "workdir"):
+        # default workdir set by the one-line bootstrap (e.g. ~/.duborchestra/work, /kaggle/temp/work)
+        cfg.set("workdir", os.environ["DUBORCHESTRA_WORKDIR"])
     if path:
         cfg.resolve_paths(Path(path).resolve().parent)
     return cfg
@@ -196,7 +210,7 @@ def _before_job(cfg, raw_argv: list[str], stages: list[str], log=print) -> dict:
             log(f"[update] {res.get('message', 'updated')} - restarting with the new version")
             sys.stdout.flush()
             os.environ["DUBORCHESTRA_REEXEC"] = "1"
-            os.execv(sys.executable, [sys.executable, "-m", "duborchestra", *raw_argv])
+            os.execv(sys.executable, python_cmd(*raw_argv))
         elif res.get("status") in ("needs_manual", "update_available", "diverged", "rolled_back", "dirty", "error", "busy"):
             log(f"[update] {res.get('message', res.get('status'))}")
     # 2) auto-install missing dependencies into this venv (never system Python, never drivers)

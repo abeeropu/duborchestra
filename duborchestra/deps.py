@@ -26,6 +26,16 @@ from .utils import load_json, save_json
 
 STATE_NAME = ".installed.json"
 
+# Prebuilt llama-cpp-python wheels (the PyPI page is mostly source builds that need a compiler + cmake):
+#   cu124 -> NVIDIA GPU offload (Linux cp310-312 up to 0.3.19, Windows cp310-312 up to 0.3.4)
+#   metal -> Apple Silicon GPU offload
+#   cpu   -> prebuilt CPU wheels for Linux / Windows / Apple Silicon
+LLAMA_INDEX = {
+    "cuda": "https://abetlen.github.io/llama-cpp-python/whl/cu124",
+    "metal": "https://abetlen.github.io/llama-cpp-python/whl/metal",
+    "cpu": "https://abetlen.github.io/llama-cpp-python/whl/cpu",
+}
+
 # module name -> pip spec, per pipeline stage
 STAGE_SPECS: dict[str, list[tuple[str, str]]] = {
     "shots": [("scenedetect", "scenedetect>=0.6")],
@@ -54,7 +64,8 @@ def required(stages, cfg) -> list[tuple[str, str]]:
         if s == "tts":
             backend = str(cfg.get("tts.backend", "auto"))
             if backend == "voxcpm":
-                out += [("voxcpm", "voxcpm"), ("soundfile", "soundfile")]
+                out += [("voxcpm", "voxcpm"), ("soundfile", "soundfile"),
+                        ("edge_tts", "edge-tts>=7.0")]      # draft voice + fallback_to_edge need it
             else:
                 out.append(("edge_tts", "edge-tts>=7.0"))
     seen: set[str] = set()
@@ -66,22 +77,63 @@ def required(stages, cfg) -> list[tuple[str, str]]:
     return uniq
 
 
+def llama_wheel(info: dict | None = None, platform_name: str | None = None,
+                py_ver: tuple[int, ...] | None = None, min_vram_gb: float = 0.0) -> dict:
+    """Which prebuilt llama-cpp-python wheel to try first: {flavor, index_url, spec}."""
+    info = info or hardware.detect()
+    gpu = info.get("gpu") or {}
+    plat = (platform_name or sys.platform).lower()
+    ver = tuple(py_ver or sys.version_info[:2])
+    if gpu.get("vendor") == "nvidia" and gpu.get("driver_ok") and float(gpu.get("vram_gb") or 0.0) >= float(min_vram_gb):
+        if plat.startswith("win"):
+            if ver >= (3, 13):
+                # the cu124 Windows wheels stop at cp312 -> take the PyPI wheel (CPU only) instead of failing
+                return {"flavor": "cpu", "index_url": LLAMA_INDEX["cpu"], "spec": "llama-cpp-python>=0.3"}
+            # Windows cu124 wheels stop at 0.3.4: pin it so the CUDA build beats PyPI's newer CPU wheel
+            return {"flavor": "cuda", "index_url": LLAMA_INDEX["cuda"], "spec": "llama-cpp-python==0.3.4"}
+        return {"flavor": "cuda", "index_url": LLAMA_INDEX["cuda"], "spec": "llama-cpp-python>=0.3"}
+    if plat == "darwin":
+        return {"flavor": "metal", "index_url": LLAMA_INDEX["metal"], "spec": "llama-cpp-python>=0.3"}
+    return {"flavor": "cpu", "index_url": LLAMA_INDEX["cpu"], "spec": "llama-cpp-python>=0.3"}
+
+
+def llama_min_vram_gb(cfg) -> float:
+    """VRAM below which GPU offload cannot hold even the minimum number of translator layers."""
+    return (float(cfg.get("hardware.llm_reserve_gb", 1.5))
+            + int(cfg.get("hardware.llm_min_layers", 4)) * float(cfg.get("hardware.llm_layer_gb", 0.185)))
+
+
+# Wheels that can pip-install fine and still fail to load (e.g. a CUDA llama.cpp wheel without the CUDA
+# runtime DLLs): for these a find_spec hit is not enough - verify with a real import in a subprocess.
+_IMPORT_PROBE = {"llama_cpp"}
+
+
 def is_installed(module: str) -> bool:
     try:
-        return importlib.util.find_spec(module) is not None
+        if importlib.util.find_spec(module) is None:
+            return False
     except Exception:  # noqa: BLE001 - broken/partial installs count as missing
         return False
+    if module in _IMPORT_PROBE:
+        return _probe_import(module)
+    return True
 
 
 def missing(specs) -> list[tuple[str, str]]:
     return [(m, s) for m, s in specs if not is_installed(m)]
 
 
-def _run_pip(spec: str, index_url: str | None = None, log=print, runner=None) -> bool:
+def _run_pip(spec: str, index_url: str | None = None, log=print, runner=None,
+             extra_index_url: str | None = None, prefer_binary: bool = False) -> bool:
     cmd = [sys.executable, "-m", "pip", "install", spec]
     if index_url:
         cmd += ["--index-url", index_url]
-    log(f"[deps] installing {spec}" + (f"  ({index_url})" if index_url else ""))
+    if extra_index_url:
+        cmd += ["--extra-index-url", extra_index_url]
+    if prefer_binary:
+        cmd += ["--prefer-binary"]
+    shown = index_url or extra_index_url
+    log(f"[deps] installing {spec}" + (f"  ({shown})" if shown else ""))
     try:
         r = (runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=3600)
     except Exception as exc:  # noqa: BLE001
@@ -106,6 +158,49 @@ def _save(cfg, out: dict) -> None:
         save_json(p, {"history": hist[-50:]})
     except Exception:  # noqa: BLE001
         pass
+
+
+def _pip_uninstall(pkg: str, log=print, runner=None) -> bool:
+    cmd = [sys.executable, "-m", "pip", "uninstall", "-y", pkg]
+    log(f"[deps] removing {pkg}")
+    try:
+        r = (runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=600)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[deps] pip uninstall failed for {pkg}: {exc}")
+        return False
+    importlib.invalidate_caches()
+    return getattr(r, "returncode", 1) == 0
+
+
+def _probe_import(module: str, timeout: float = 180.0) -> bool:
+    """Can `module` really be imported in this interpreter? A CUDA/Metal llama.cpp wheel can pip-install
+    fine and still fail to load (missing CUDA runtime DLLs), so installation is verified, not assumed."""
+    try:
+        r = subprocess.run([sys.executable, "-c", f"import {module}"], capture_output=True, text=True, timeout=timeout)
+        return r.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _install_one(mod: str, spec: str, info: dict | None, log, runner, min_vram_gb: float = 0.0) -> bool:
+    """Install one missing module. llama-cpp-python tries a prebuilt wheel index first (no compiler needed)
+    and verifies the wheel actually loads - a broken CUDA/Metal wheel is replaced by the CPU wheel."""
+    if mod == "llama_cpp":
+        w = llama_wheel(info, min_vram_gb=min_vram_gb)
+        if _run_pip(w["spec"], None, log, runner, extra_index_url=w["index_url"], prefer_binary=True):
+            if _probe_import("llama_cpp"):
+                return True
+            log(f"[deps] the {w['flavor']} llama.cpp build does not load on this machine (CUDA/Metal runtime "
+                f"missing?) - reinstalling the CPU wheel")
+            _pip_uninstall("llama-cpp-python", log, runner)
+            cpu = {"flavor": "cpu", "index_url": LLAMA_INDEX["cpu"], "spec": "llama-cpp-python>=0.3"}
+            if _run_pip(cpu["spec"], None, log, runner, extra_index_url=cpu["index_url"], prefer_binary=True) \
+                    and _probe_import("llama_cpp"):
+                return True
+        else:
+            log(f"[deps] prebuilt {w['flavor']} llama.cpp wheel not available - trying a plain pip install")
+        return _run_pip(spec, None, log, runner)
+    return _run_pip(spec, None, log, runner)
 
 
 def ensure(cfg, stages, log=print, runner=None, info: dict | None = None) -> dict:
@@ -134,11 +229,18 @@ def ensure(cfg, stages, log=print, runner=None, info: dict | None = None) -> dic
         out["skipped"].append("gpu-torch")
     hardware.resolve(cfg, info)                  # authoritative per-stage plan for this job
 
-    for _mod, spec in missing(required(stages, cfg)):
-        if _run_pip(spec, None, log, runner):
+    llm_min = llama_min_vram_gb(cfg)
+    for mod, spec in missing(required(stages, cfg)):
+        if _install_one(mod, spec, info, log, runner, min_vram_gb=llm_min):
             out["installed"].append(spec)
         else:
             out["failed"].append(spec)
+
+    if any(s.startswith(("llama-cpp-python", "torch")) for s in out["installed"]):
+        # a freshly installed llama.cpp / torch changes the hardware plan - never keep the stale probe
+        hardware.detect.cache_clear()
+        info = hardware.detect()
+        hardware.resolve(cfg, info)
 
     if out["installed"] or out["failed"]:
         _save(cfg, out)

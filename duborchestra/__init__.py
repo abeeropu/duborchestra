@@ -18,3 +18,16 @@ Every model is open-source and runs locally:
 """
 
 __version__ = "0.2.0"
+
+
+def python_cmd(*args: str) -> list[str]:
+    """Command that runs `python -m duborchestra ...` in a child process without the current working
+    directory shadowing the package: a folder named `duborchestra` in cwd (for example a clone of the
+    repo root) would otherwise be imported as an empty namespace package instead of the installed one.
+
+    `-P` (Python 3.11+) keeps cwd off sys.path; `-I` does the same on 3.10 and also ignores PYTHON* env vars.
+    """
+    import sys
+
+    flag = ["-P"] if sys.version_info >= (3, 11) else ["-I"]
+    return [sys.executable, *flag, "-m", "duborchestra", *args]

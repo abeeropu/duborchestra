@@ -1,0 +1,471 @@
+"""One-line bootstrap: make this machine ready, then start DubOrchestra.
+
+The repo-root `quickstart.py` (fetched and executed by the README one-liner) installs the
+package and then runs `python -m duborchestra.bootstrap [args]`. This module:
+
+    1. loads HF_TOKEN from Kaggle / Colab notebook secrets when it is not in the environment;
+    2. makes sure ffmpeg + ffprobe exist (downloads a static build into <home>/tools if missing);
+    3. provisions every package the planned pipeline needs - hardware-aware: GPU PyTorch wheel
+       when the card is worth it, a prebuilt llama-cpp-python wheel (CUDA / Metal / CPU, no
+       compiler), voxcpm or edge-tts, gradio, faster-whisper, pyannote, scenedetect;
+    4. puts a `duborchestra` command on PATH (local installs);
+    5. runs the CLI:
+         (no args)              -> web UI (opens in your browser; public link on Kaggle/Colab)
+         run <video|url> [...]  -> dub that video (a YouTube link is imported first)
+         anything else          -> passed straight to the CLI (doctor, ui, fetch, update, langs ...)
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import stat
+import sys
+import tarfile
+import tempfile
+import urllib.request
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+
+from . import cli, deps, fetch, hardware, update
+from .config import Config
+from .pipeline import STAGES
+
+# static ffmpeg builds (BtbN/FFmpeg-Builds, GPL) for machines that have no ffmpeg on PATH
+FFMPEG_BUILDS = {
+    ("win32", "amd64"): "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+    ("linux", "x86_64"): "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
+    ("linux", "amd64"): "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
+    ("linux", "aarch64"): "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linuxarm64-gpl.tar.xz",
+    ("linux", "arm64"): "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linuxarm64-gpl.tar.xz",
+}
+COMMANDS = ("ui", "run", "fetch", "update", "doctor", "stages", "langs")
+CLOUD_KEYS = {
+    "colab": ("COLAB_RELEASE_TAG", "COLAB_GPU", "COLAB_TPU_ADDR", "COLAB_JUPYTER_IP"),
+    "kaggle": ("KAGGLE_KERNEL_RUN_TYPE", "KAGGLE_URL_BASE", "KAGGLE_NOTEBOOK_ID", "KAGGLE_DATA_PROXY_URL"),
+}
+DEFAULT_WORKDIRS = {"kaggle": "/kaggle/temp/work", "colab": "/content/work"}
+EXPORT_DIRS = {"kaggle": "/kaggle/working/out", "colab": "/content/out"}
+
+
+# ------------------------------------------------------------------ places
+def env_kind(env=None) -> str:
+    """'kaggle' | 'colab' | 'local' - where are we running?"""
+    env = os.environ if env is None else env
+    for kind in ("colab", "kaggle"):
+        if any(k in env for k in CLOUD_KEYS[kind]):
+            return kind
+    return "local"
+
+
+def home_dir(env=None) -> Path:
+    env = os.environ if env is None else env
+    if env.get("DUBORCHESTRA_HOME"):
+        return Path(env["DUBORCHESTRA_HOME"]).expanduser()
+    try:
+        return Path.home() / ".duborchestra"
+    except RuntimeError:                       # no HOME / USERPROFILE in a stripped environment
+        return Path(env.get("USERPROFILE") or env.get("HOME") or os.getcwd()) / ".duborchestra"
+
+
+def default_workdir(kind: str, home) -> Path:
+    if kind in DEFAULT_WORKDIRS:
+        return Path(DEFAULT_WORKDIRS[kind])
+    return Path(home) / "work"
+
+
+def export_dir(kind: str) -> Path | None:
+    """Where finished files are copied after a headless run on a notebook host (kept as output)."""
+    return Path(EXPORT_DIRS[kind]) if kind in EXPORT_DIRS else None
+
+
+# ------------------------------------------------------------------ secrets
+def load_cloud_secrets(log=print, env=None) -> str | None:
+    """Put HF_TOKEN into the environment from Kaggle / Colab notebook secrets. Returns its source or None."""
+    env = os.environ if env is None else env
+    if env.get("HF_TOKEN"):
+        return "env"
+    if any(k in env for k in CLOUD_KEYS["kaggle"]):
+        try:
+            from kaggle_secrets import UserSecretsClient  # type: ignore
+
+            val = UserSecretsClient().get_secret("HF_TOKEN")
+            if val:
+                env["HF_TOKEN"] = str(val)
+                log("[setup] HF token loaded from Kaggle secrets")
+                return "kaggle"
+        except Exception:  # noqa: BLE001 - not on Kaggle, or no secret named HF_TOKEN
+            pass
+    try:
+        from google.colab import userdata  # type: ignore
+
+        val = userdata.get("HF_TOKEN")
+        if val:
+            env["HF_TOKEN"] = str(val)
+            log("[setup] HF token loaded from Colab secrets")
+            return "colab"
+    except Exception:  # noqa: BLE001 - not on Colab
+        pass
+    return None
+
+
+# ------------------------------------------------------------------ ffmpeg
+def _exe(name: str) -> str:
+    return name + ".exe" if os.name == "nt" else name
+
+
+def ffmpeg_tools_dir(home) -> Path:
+    return Path(home) / "tools" / "ffmpeg" / "bin"
+
+
+def ffmpeg_build_url(platform_name: str | None = None, machine: str | None = None) -> str | None:
+    plat = (platform_name or sys.platform).lower()
+    if plat.startswith("win"):
+        plat = "win32"
+    if machine is None:
+        if hasattr(os, "uname"):
+            machine = os.uname().machine
+        else:
+            import platform as _platform
+
+            machine = os.environ.get("PROCESSOR_ARCHITECTURE") or _platform.machine()
+            if not machine and plat == "win32":
+                machine = "amd64"            # stripped environment: every Windows PC we ship to is x64
+    return FFMPEG_BUILDS.get((plat, (machine or "").lower()))
+
+
+def _download(url: str, dst: Path) -> None:
+    req = urllib.request.Request(url, headers={"User-Agent": "duborchestra-quickstart"})
+    with urllib.request.urlopen(req, timeout=120) as r, open(dst, "wb") as f:
+        shutil.copyfileobj(r, f, length=1 << 20)
+
+
+def _prepend_path(d: Path) -> None:
+    cur = os.environ.get("PATH", "")
+    if str(d) not in cur.split(os.pathsep):
+        os.environ["PATH"] = str(d) + os.pathsep + cur
+
+
+def _extract_binaries(archive: Path, tools: Path, names: tuple[str, ...]) -> None:
+    """Copy just ffmpeg/ffprobe out of a static-build archive (zip or tar.xz) into `tools`."""
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive) as z:
+            for member in z.namelist():
+                base = Path(member).name
+                if base in names and not member.endswith("/"):
+                    with z.open(member) as src, open(tools / base, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+    else:
+        with tarfile.open(archive, "r:xz") as t:
+            for m in t.getmembers():
+                base = Path(m.name).name
+                if m.isfile() and base in names:
+                    src = t.extractfile(m)
+                    if src is not None:
+                        with src, open(tools / base, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+    for n in names:
+        p = tools / n
+        if p.exists():
+            try:
+                p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            except OSError:
+                pass
+
+
+def ensure_ffmpeg(home, log=print, downloader=None, platform_name: str | None = None) -> str | None:
+    """Make ffmpeg + ffprobe available. Returns the directory to keep on PATH, or None when nothing to do."""
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        return None
+    tools = ffmpeg_tools_dir(home)
+    names = (_exe("ffmpeg"), _exe("ffprobe"))
+    if all((tools / n).exists() for n in names):
+        _prepend_path(tools)
+        return str(tools)
+    url = ffmpeg_build_url(platform_name)
+    if not url:
+        log("[setup] ffmpeg not found - install it once (macOS: brew install ffmpeg | Linux: sudo apt install ffmpeg | "
+            "Windows: winget install Gyan.FFmpeg) and run the line again")
+        return None
+    log("[setup] ffmpeg not found - downloading a static build (~120 MB, once)...")
+    tmp = Path(tempfile.mkdtemp(prefix="dub-ffmpeg-"))
+    try:
+        tools.mkdir(parents=True, exist_ok=True)
+        arc = tmp / ("ffmpeg.zip" if url.endswith(".zip") else "ffmpeg.tar.xz")
+        (downloader or _download)(url, arc)
+        _extract_binaries(arc, tools, names)
+        if not all((tools / n).exists() for n in names):
+            raise RuntimeError("archive did not contain ffmpeg/ffprobe")
+        _prepend_path(tools)
+        log(f"[setup] ffmpeg ready: {tools}")
+        return str(tools)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[setup] ffmpeg download failed ({exc}) - install ffmpeg manually and run the line again")
+        return None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ PATH / shim
+def merge_path(existing: str, entry: str, sep: str = os.pathsep, case_insensitive: bool | None = None) -> str:
+    """Append `entry` to a PATH-like string unless it is already there (pure)."""
+    if case_insensitive is None:
+        case_insensitive = os.name == "nt"
+    existing = existing or ""
+
+    def norm(s: str) -> str:
+        s = s.strip().strip('"').rstrip("\\/")
+        return s.lower() if case_insensitive else s
+
+    parts = [p for p in existing.split(sep) if p]
+    if any(norm(p) == norm(entry) for p in parts):
+        return existing
+    return (existing + sep + entry) if existing else entry
+
+
+def _add_windows_path(entry: str, log=print, env=None) -> bool:
+    env = os.environ if env is None else env
+    if any(p.strip('"').rstrip("\\/").lower() == entry.rstrip("\\/").lower()
+           for p in env.get("PATH", "").split(os.pathsep) if p):
+        return False
+    try:
+        import winreg
+
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ | winreg.KEY_SET_VALUE)
+        try:
+            cur, typ = winreg.QueryValueEx(key, "Path")
+        except FileNotFoundError:
+            cur, typ = "", winreg.REG_EXPAND_SZ
+        new = merge_path(cur, entry, sep=";", case_insensitive=True)
+        if new != cur:
+            winreg.SetValueEx(key, "Path", 0, typ, new)
+            try:
+                import ctypes
+
+                ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000, None)
+            except Exception:  # noqa: BLE001 - the registry value is written; new terminals pick it up anyway
+                pass
+        winreg.CloseKey(key)
+        if new != cur:
+            log(f"[setup] added {entry} to your user PATH (open a new terminal to use `duborchestra`)")
+            return True
+        return False
+    except Exception as exc:  # noqa: BLE001 - never break the launch because of PATH
+        log(f"[setup] could not update PATH ({exc}) - run `{entry}\\duborchestra` directly")
+        return False
+
+
+def add_to_path(bin_dir, log=print, platform_name: str | None = None, env=None) -> bool:
+    """Persist <bin_dir> on the user PATH (Windows: HKCU\\Environment; POSIX: shell rc file). Best effort."""
+    plat = (platform_name or sys.platform).lower()
+    env = os.environ if env is None else env
+    entry = str(bin_dir)
+    if plat.startswith("win"):
+        return _add_windows_path(entry, log, env)
+    if any(p.rstrip("/") == entry.rstrip("/") for p in env.get("PATH", "").split(os.pathsep) if p):
+        return False
+    home = Path(env.get("HOME") or str(Path.home()))
+    line = f'export PATH="{entry}:$PATH"  # duborchestra'
+    rc_files = [home / n for n in (".bashrc", ".zshrc", ".profile") if (home / n).exists()]
+    if not rc_files:
+        rc_files = [home / (".zshrc" if plat == "darwin" else ".bashrc")]
+    touched = False
+    for rc in rc_files:
+        try:
+            txt = rc.read_text(encoding="utf-8", errors="ignore") if rc.exists() else ""
+            if "# duborchestra" not in txt:
+                sep = "\n" if txt and not txt.endswith("\n") else ""
+                rc.write_text(txt + sep + line + "\n", encoding="utf-8")
+            touched = True
+        except OSError:
+            pass
+    if touched:
+        log(f"[setup] added {entry} to PATH (open a new terminal to use `duborchestra`)")
+    return touched
+
+
+def install_shim(home, log=print, platform_name: str | None = None, python_exe: str | None = None) -> Path:
+    """Write the `duborchestra` launcher into <home>/bin and put that directory on PATH (best effort).
+
+    The launcher runs a tiny script next to it (not `-m duborchestra`): with a script, sys.path[0] is the
+    bin folder, so a `duborchestra` folder in the user's current directory can never shadow the package.
+    """
+    bin_dir = Path(home) / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    py = python_exe or sys.executable
+    launcher = bin_dir / "_duborchestra.py"
+    launcher.write_text(
+        "import sys\n"
+        "from duborchestra.bootstrap import main\n"
+        "if __name__ == '__main__':\n"
+        "    sys.exit(main(sys.argv[1:]))\n",
+        encoding="utf-8")
+    if (platform_name or sys.platform).lower().startswith("win"):
+        shim = bin_dir / "duborchestra.cmd"
+        shim.write_text(f'@"{py}" "{launcher}" %*\r\n', encoding="utf-8")
+    else:
+        shim = bin_dir / "duborchestra"
+        shim.write_text(f'#!/bin/sh\nexec "{py}" "{launcher}" "$@"\n', encoding="utf-8")
+        try:
+            shim.chmod(0o755)
+        except OSError:
+            pass
+    add_to_path(bin_dir, log=log, platform_name=platform_name)
+    return shim
+
+
+# ------------------------------------------------------------------ provisioning
+def provision(cfg=None, log=print, runner=None, info=None, stages=None) -> dict:
+    """pip-install everything the planned pipeline needs. Never raises; returns a summary dict."""
+    cfg = cfg if cfg is not None else Config.load(None)
+    res = deps.ensure(cfg, list(stages or (["ui"] + list(STAGES))), log=log, runner=runner, info=info)
+    prof = hardware.describe(hardware.resolve(cfg))
+    return {"summary": res, "profile": prof}
+
+
+# ------------------------------------------------------------------ argv mapping
+def _looks_like_input(s: str, cwd: str | None = None) -> bool:
+    if re.match(r"^https?://", s or "", flags=re.I):
+        return True
+    p = Path(s).expanduser()
+    if not p.is_absolute() and cwd:
+        p = Path(cwd) / p
+    return p.exists()
+
+
+def resolve_argv(argv, cwd: str | None = None) -> list[str]:
+    """Map the friendly one-liner arguments onto the real CLI.
+
+    []                         -> ["ui"]
+    ["run", "ep.mp4", ...]     -> ["run", "--input", "ep.mp4", ...]
+    ["ep.mp4"] / ["<url>"]     -> ["run", "--input", <that>]
+    anything else              -> unchanged (doctor, ui --port 8080, fetch <url>, update, langs, --version ...)
+    """
+    args = list(argv or [])
+    if not args:
+        return ["ui"]
+    first = args[0]
+    if first in COMMANDS or first.startswith("-"):
+        if first == "run" and len(args) >= 2 and not args[1].startswith("-") \
+                and "--input" not in args and "-i" not in args:
+            return ["run", "--input", args[1]] + args[2:]
+        return args
+    if _looks_like_input(first, cwd):
+        return ["run", "--input", first] + args[1:]
+    return args
+
+
+def _opt(argv, names) -> str | None:
+    """Value of an option like --config X / --config=X, or None."""
+    for i, a in enumerate(argv):
+        if a in names and i + 1 < len(argv):
+            return argv[i + 1]
+        for n in names:
+            if n.startswith("--") and a.startswith(n + "="):
+                return a.split("=", 1)[1]
+    return None
+
+
+def _input_of(argv) -> str | None:
+    if argv[:1] != ["run"]:
+        return None
+    return _opt(argv, ("--input", "-i"))
+
+
+def _replace_input(argv, new_input: str) -> list[str]:
+    out = list(argv)
+    for i, a in enumerate(out):
+        if a in ("--input", "-i") and i + 1 < len(out):
+            out[i + 1] = new_input
+            return out
+        if a.startswith("--input="):
+            out[i] = "--input=" + new_input
+            return out
+    return out
+
+
+def export_outputs(workdir, dest, names=("final.mp4", "dub.srt", "timing_report.json")) -> list[Path]:
+    """Copy the finished render files into `dest` (notebook output folder). Returns the copied paths."""
+    src = Path(workdir) / "09_render"
+    dest = Path(dest)
+    if not src.exists():
+        return []
+    copied: list[Path] = []
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        for n in names:
+            f = src / n
+            if f.exists():
+                shutil.copy2(f, dest / n)
+                copied.append(dest / n)
+    except OSError:
+        pass
+    return copied
+
+
+# ------------------------------------------------------------------ main
+def main(argv=None, log=print) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    os.environ.setdefault("PYTHONSAFEPATH", "1")     # child `python -m duborchestra ...` jobs ignore cwd (3.11+)
+    kind = env_kind()
+    home = home_dir()
+    log("")
+    log("DubOrchestra - one-line setup")
+    log(f"[setup] machine: {kind} | python {sys.version.split()[0]} | home: {home}")
+
+    load_cloud_secrets(log)
+    if not os.environ.get("HF_TOKEN"):
+        log("[setup] note: HF_TOKEN is not set - speaker diarization needs a free Hugging Face token "
+            "(README: 'Hugging Face token'); everything else works without it")
+
+    if not os.environ.get("DUBORCHESTRA_WORKDIR"):
+        os.environ["DUBORCHESTRA_WORKDIR"] = str(default_workdir(kind, home))
+
+    ensure_ffmpeg(home, log)
+
+    cfg = cli._load_cfg(SimpleNamespace(config=_opt(argv, ("--config", "-c")), workdir=_opt(argv, ("--workdir", "-w"))))
+    workdir = Path(cfg.get("workdir", "work"))
+    if not workdir.is_absolute():
+        workdir = update.project_root() / workdir
+    cfg.set("workdir", str(workdir))
+
+    res = provision(cfg, log=log)
+    s = res["summary"]
+    log(f"[setup] plan: {res['profile']}")
+    if s.get("installed"):
+        log(f"[setup] installed: {', '.join(s['installed'])}")
+    if s.get("failed"):
+        log(f"[setup] WARNING: could not install {', '.join(s['failed'])} - the job will retry before it starts")
+
+    if kind == "local" and sys.prefix != getattr(sys, "base_prefix", sys.prefix):
+        try:
+            install_shim(home, log)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[setup] could not create the `duborchestra` command ({exc})")
+
+    argv2 = resolve_argv(argv)
+    inp = _input_of(argv2)
+    if inp and re.match(r"^https?://", inp, flags=re.I):
+        log(f"[setup] importing {inp} ...")
+        got = fetch.fetch(inp, workdir, log=log, max_height=int(cfg.get("import.max_height", 0) or 0))
+        if not got.get("ok"):
+            log(f"[setup] could not import that link: {got.get('error')}")
+            return 1
+        argv2 = _replace_input(argv2, str(got["path"]))
+
+    log(f"[setup] starting: duborchestra {' '.join(argv2)}")
+    rc = cli.main(argv2)
+    if argv2[:1] == ["run"] and rc == 0:
+        dest = export_dir(kind)
+        if dest is not None:
+            for p in export_outputs(workdir, dest):
+                log(f"[setup] saved {p}")
+        else:
+            log(f"[setup] result: {workdir / '09_render' / 'final.mp4'}")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

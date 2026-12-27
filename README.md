@@ -3,7 +3,7 @@
 [![tests](https://github.com/abeeropu/duborchestra/actions/workflows/tests.yml/badge.svg)](https://github.com/abeeropu/duborchestra/actions/workflows/tests.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![python 3.10 | 3.11 | 3.12](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](pyproject.toml)
-[![100% local](https://img.shields.io/badge/100%25-local%20%7C%20no%20API%20keys-brightgreen.svg)](#install-one-command)
+[![100% local](https://img.shields.io/badge/100%25-local%20%7C%20no%20API%20keys-brightgreen.svg)](#one-line-any-machine)
 
 **Open, fully local universal dubbing machine.** Feed it a video in any of 99 languages, of **any duration**, and get back a dub with cloned voices, matched timing, the original music bed, subtitles and the original format preserved. Long videos are cut after sentences (at quiet pauses) into 5–6 minute pieces, dubbed one by one, and stitched back into one video. No API keys, no paid services, every model open-source and runnable on a free Kaggle T4.
 
@@ -86,29 +86,34 @@ Disable with `--no-chunk` or `chunk.enabled: false`.
 
 Honest limits: cuts are placed by an audio-only rule (longest pause in the 5–6 min window), which in normal speech is a sentence boundary, but it does not read punctuation — a speaker who pauses mid-sentence for longer than they pause between sentences can still get cut there; a very long unbroken stretch with no pause at all still gets a hard cut at 6 min; translation is done per piece, so a sentence split across a boundary loses a little context; audio joins can carry a few ms of AAC priming discontinuity. `pyannote/embedding` is downloaded on first chunked job (or pre-fetch it with `python scripts/download_models.py --only embedding`).
 
-## Install (one command)
+## One line. Any machine.
 
-**Windows (PowerShell)**
-```powershell
-git clone https://github.com/abeeropu/duborchestra; cd duborchestra
-.\install.ps1
-```
+| Where | Paste this one line |
+|---|---|
+| **Windows** (PowerShell) | `irm https://raw.githubusercontent.com/abeeropu/duborchestra/main/quickstart.ps1 \| iex` |
+| **Linux / macOS / WSL** | `curl -fsSL https://raw.githubusercontent.com/abeeropu/duborchestra/main/quickstart.sh \| sh` |
+| **Kaggle / Colab** (one notebook cell) | `!curl -fsSL https://raw.githubusercontent.com/abeeropu/duborchestra/main/quickstart.sh \| sh` |
+| **Anywhere with Python 3.10+** (the same thing in one universal form) | `python -c "import urllib.request as u;exec(u.urlopen('https://raw.githubusercontent.com/abeeropu/duborchestra/main/quickstart.py').read())"` |
+| **Docker (GPU)** | `docker compose up --build` → http://localhost:7860 |
 
-**Linux / macOS**
-```bash
-git clone https://github.com/abeeropu/duborchestra && cd duborchestra
-./install.sh
-```
+That is the whole install. The line clones the code, creates a private environment (local machines) or uses the notebook's own (Kaggle / Colab), installs DubOrchestra, installs ffmpeg if it is missing, picks the right PyTorch + llama.cpp wheels for your GPU (prebuilt — no compiler needed; a wheel that installs but fails to load is swapped for the CPU build automatically), and **starts the app**:
 
-Both scripts check Python 3.10–3.12 + ffmpeg, create `.venv`, **pick the PyTorch wheel for your GPU**
-(NVIDIA Pascal/Volta → cu126, Turing+ → cu128, AMD Linux → ROCm, Intel → XPU, Apple/CPU → default),
-install the extras (`asr,diarize,translate,tts,draft,shots,ui`), and copy `config.example.yaml` → `config.yaml`.
+- **no arguments** → the web UI: your browser opens locally, a public `https://….trycloudflare.com` link is printed on Kaggle, a tab opens on Colab;
+- **`run <video>`** → dub a file headless: `… | sh -s -- run episode.mp4` · PowerShell: `iex "& { $(irm https://raw.githubusercontent.com/abeeropu/duborchestra/main/quickstart.ps1) } run episode.mp4"` · Python form: append `run episode.mp4` after the `-c "…"`. On a home PC a YouTube link works in place of a path.
+
+Run the same line again any time: it updates the code, skips what is already installed and starts the app. The one-liner also puts a `duborchestra` command on your PATH, so from a new terminal `duborchestra` (UI), `duborchestra run -i ep.mp4`, `duborchestra doctor` work directly.
+
+**Where things live:** app + virtualenv in `~/.duborchestra/` (`app/`, `venv/`, `work/`); results in `~/.duborchestra/work/09_render/final.mp4` (+ `dub.srt`, `timing_report.json`). On Kaggle work files live in `/kaggle/temp/work` and finished files are copied to `/kaggle/working/out/`; on Colab to `/content/out/`. Nothing is installed into your system Python.
+
+**Hugging Face token (one-time, free):** speaker diarization uses the gated `pyannote/speaker-diarization-community-1` model. Accept its terms at https://huggingface.co/pyannote/speaker-diarization-community-1, create a **Read** token at https://huggingface.co/settings/tokens, then either `export HF_TOKEN=hf_xxx` (PowerShell: `$env:HF_TOKEN = "hf_xxx"`) or save it as a Kaggle / Colab secret named `HF_TOKEN` — the one-liner picks it up automatically.
 
 ## Plug and play
 
 ```bash
 duborchestra            # no command = opens the web UI at http://127.0.0.1:7860
 ```
+
+(installed by the one-liner — running the one-liner again does the same thing)
 
 A person just runs it. **Before every job** (every `run`, every UI job, because each UI job is its own
 `duborchestra run` process) the system automatically:
@@ -127,33 +132,23 @@ A person just runs it. **Before every job** (every `run`, every UI job, because 
 And **the UI shows up wherever you start it** — local browser, Colab tab, or a public HTTPS link on
 Kaggle (see "The UI auto-opens everywhere" below). No flag, no extra cell, no manual tunnel.
 
-Model weights are downloaded on first use (or pre-fetch with `scripts/download_models.py`).
+Model weights (~12 GB) download automatically on the first job — nothing to do. To pre-fetch them now:
+`~/.duborchestra/venv/bin/python ~/.duborchestra/app/scripts/download_models.py` (Windows:
+`%USERPROFILE%\.duborchestra\venv\Scripts\python.exe %USERPROFILE%\.duborchestra\app\scripts\download_models.py`;
+on Kaggle / Colab: `python /kaggle/working/duborchestra/scripts/download_models.py`).
 GPU **drivers** are never installed automatically — `duborchestra doctor` tells you if one is missing.
-
-Then fetch the weights once (optional, recommended):
-
-```bash
-export HF_TOKEN=hf_xxx     # accept pyannote/speaker-diarization-community-1 terms on HF first
-                           # Windows PowerShell: $env:HF_TOKEN = "hf_xxx"
-python scripts/download_models.py           # pre-fetch everything (~11 GB)
-python scripts/download_models.py --check   # show what is already cached
-python scripts/download_models.py --only hy-mt3 voxcpm2
-```
-
-Optional GPU build for llama.cpp (otherwise it compiles on first install):
-`pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cu124`
 
 ## Quickstart per setup
 
 | Setup | How | Notes |
 |---|---|---|
-| **Any PC (plug and play)** | `duborchestra` | opens the web UI; auto-update + auto-install + per-stage hardware plan run before each job |
+| **Any PC (plug and play)** | the one-liner above → `duborchestra` | opens the web UI; auto-update + auto-install + per-stage hardware plan run before each job |
 | **PC with NVIDIA GPU (≥8 GB VRAM)** | `duborchestra run -i ep.mp4` | full clone stack (VoxCPM2 + Hy-MT3-7B) auto-selected |
 | **Old / small NVIDIA (2–6 GB)** | `duborchestra run -i ep.mp4` | GPU ASR + diarize, **partial** translator offload (e.g. 24/28 blocks on 6 GB, 13/28 on 4 GB), **VoxCPM2 clone on the CPU in system RAM** (slow, needs ≥ 12 GB RAM), else Edge draft |
 | **AMD / Intel / Apple GPU** | `duborchestra run -i ep.mp4` | llama.cpp on Vulkan/Metal, PyTorch stages on ROCm/XPU/MPS where installed; ASR stays CPU (CTranslate2 limit) |
 | **PC, CPU only (draft)** | `duborchestra run -i ep.mp4` | auto-falls back to Edge-TTS draft + int8 ASR — nothing to configure |
-| **Free Kaggle T4** | open `notebooks/kaggle_runner.ipynb` | clones the repo from GitHub itself, Run all; **Option A** = UI auto-exposed through a public tunnel, **Option B** = headless run |
-| **Free Colab T4** | open `notebooks/colab_runner.ipynb` | one command `duborchestra` → the UI opens in a Colab proxy tab automatically |
+| **Free Kaggle T4** | open `notebooks/kaggle_runner.ipynb` | one cell: the quickstart line → public UI link printed (or the `run` line for headless / Commit mode) |
+| **Free Colab T4** | open `notebooks/colab_runner.ipynb` | one cell: the quickstart line → the UI opens in a Colab tab |
 | **Docker (GPU)** | `docker compose up --build` → http://localhost:7860 | weights cached in the `hf_cache` volume |
 
 ## Auto-adapts to your machine (per-stage plan)
@@ -369,7 +364,8 @@ duborchestra/
 ├── duborchestra/
 │   ├── config.py        defaults + YAML merge
 │   ├── hardware.py      GPU vendor/VRAM/compute-cap + torch/llama probes -> per-stage plan, partial offload, wheel_plan
-│   ├── deps.py          auto-install missing stage packages / GPU PyTorch wheel into the venv
+│   ├── deps.py          auto-install missing stage packages / GPU PyTorch wheel / prebuilt llama.cpp wheel
+│   ├── bootstrap.py     one-line setup: cloud secrets, ffmpeg, hardware-aware provisioning, PATH shim, argv mapping
 │   ├── update.py        guarded auto-update (git fast-forward + self-check + rollback) + job lock
 │   ├── fetch.py         YouTube-only link import via yt-dlp (URL whitelist, quality pick, plain-word errors)
 │   ├── models.py        Word / AsrSegment / DiarTurn / Line
@@ -391,13 +387,16 @@ duborchestra/
 │   ├── test_fetch_format.py     19 tests (YouTube-only whitelist, yt-dlp command + retry, error mapping, rotation-aware probe, subtitle scale, UI import stream)
 │   ├── test_languages_subtitles.py  35 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, SRT-file vs burn render modes, UI subtitle options)
 │   ├── test_universal.py        36 tests (5-6 min sentence-pause planning: longest pause wins, short breaths skipped, hard max, stub tail absorbed, hard-cut fallback; silence detection; real cut + stitch; SpeakerBank identity + degradation; speaker bank in segments/tts; UniversalDubber chunk/stitch/merged SRT/resume/force/partial-stage run; force or new input re-cuts pieces; --no-chunk)
+│   ├── test_quickstart.py       42 tests (one-line setup: quickstart env/app-dir/zip fallback + reuse/venv/install skip/old-python guard, cwd-shadow-proof hand-over; bootstrap argv mapping, ffmpeg bootstrap, cloud secrets, provisioning stages, workdir/export per host, shim launcher only in a venv; prebuilt llama.cpp wheel matrix + fallback, load-probe self-heal of a broken CUDA wheel, CPU wheel on small GPUs, cwd-safe child commands; DUBORCHESTRA_WORKDIR precedence)
 │   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed; burns subtitles, then SRT-file mode)
 ├── .github/workflows/tests.yml   GitHub Actions: test suite + smoke render on every push (no GPU, no models)
-├── install.sh / install.ps1   one-command setup (venv + deps + config)
+├── quickstart.py              the one-liner bootstrapper (stdlib only: clone/update, private venv, editable install, hand-over)
+├── quickstart.sh              one-line launcher for Linux / macOS / WSL / Kaggle / Colab
+├── quickstart.ps1             one-line launcher for Windows PowerShell
 ├── scripts/download_models.py pre-fetch weights + cache report
 ├── Dockerfile / docker-compose.yml
-├── notebooks/kaggle_runner.ipynb   Kaggle: UI auto-tunnel (Option A) + headless run (Option B)
-├── notebooks/colab_runner.ipynb    Colab: one command -> UI opens in a Colab proxy tab
+├── notebooks/kaggle_runner.ipynb   Kaggle: one cell - the quickstart line (UI tunnel) or `run` headless
+├── notebooks/colab_runner.ipynb    Colab: one cell - the quickstart line opens the UI in a Colab tab
 ├── config.example.yaml
 └── LICENSE (MIT)
 ```
@@ -405,7 +404,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 172 tests, no GPU
+python -m unittest discover -s tests -v     # 214 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 

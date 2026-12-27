@@ -321,7 +321,9 @@ class TestUiImportStream(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = Config({"workdir": td})
             cmd = ui_app._fetch_command(cfg, "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
-        self.assertEqual(cmd[:4], [sys.executable, "-m", "duborchestra", "fetch"])
+        self.assertEqual(cmd[0], sys.executable)
+        self.assertEqual(cmd[cmd.index("-m"):cmd.index("-m") + 5],
+                         ["-m", "duborchestra", "fetch", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "--workdir"])
         self.assertIn("--workdir", cmd)
         self.assertEqual(cmd[cmd.index("--workdir") + 1], td)
 

@@ -25,7 +25,7 @@ from pathlib import Path
 
 import yaml
 
-from .. import update
+from .. import python_cmd, update
 from ..languages import dub_choices, dub_label, source_choices
 from . import hostenv, tunnel
 
@@ -93,7 +93,7 @@ def subtitle_options_enabled(value) -> bool:
 
 def _job_command(cfg_path: Path, input_path: str) -> list[str]:
     """Command for one UI job. A fresh `duborchestra run` process updates + installs deps before starting."""
-    return [sys.executable, "-m", "duborchestra", "run", "--input", str(input_path), "--config", str(cfg_path)]
+    return python_cmd("run", "--input", str(input_path), "--config", str(cfg_path))
 
 
 def _job_env() -> dict:
@@ -108,7 +108,7 @@ def _fetch_command(cfg, url: str) -> list[str]:
     wd = Path(cfg.get("workdir", "work"))
     if not wd.is_absolute():
         wd = _project_root() / wd
-    return [sys.executable, "-m", "duborchestra", "fetch", str(url), "--workdir", str(wd)]
+    return python_cmd("fetch", str(url), "--workdir", str(wd))
 
 
 def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
