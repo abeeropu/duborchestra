@@ -152,7 +152,7 @@ Optional GPU build for llama.cpp (otherwise it compiles on first install):
 | **Old / small NVIDIA (2–6 GB)** | `duborchestra run -i ep.mp4` | GPU ASR + diarize, **partial** translator offload (e.g. 24/28 blocks on 6 GB, 13/28 on 4 GB), **VoxCPM2 clone on the CPU in system RAM** (slow, needs ≥ 12 GB RAM), else Edge draft |
 | **AMD / Intel / Apple GPU** | `duborchestra run -i ep.mp4` | llama.cpp on Vulkan/Metal, PyTorch stages on ROCm/XPU/MPS where installed; ASR stays CPU (CTranslate2 limit) |
 | **PC, CPU only (draft)** | `duborchestra run -i ep.mp4` | auto-falls back to Edge-TTS draft + int8 ASR — nothing to configure |
-| **Free Kaggle T4** | open `notebooks/kaggle_runner.ipynb` | upload the repo as a Kaggle dataset, Run all; **Option A** = UI auto-exposed through a public tunnel, **Option B** = headless run |
+| **Free Kaggle T4** | open `notebooks/kaggle_runner.ipynb` | clones the repo from GitHub itself, Run all; **Option A** = UI auto-exposed through a public tunnel, **Option B** = headless run |
 | **Free Colab T4** | open `notebooks/colab_runner.ipynb` | one command `duborchestra` → the UI opens in a Colab proxy tab automatically |
 | **Docker (GPU)** | `docker compose up --build` → http://localhost:7860 | weights cached in the `hf_cache` volume |
 

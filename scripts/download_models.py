@@ -90,7 +90,6 @@ def main() -> int:
             print("   FAILED:", exc)
             if name == "pyannote":
                 print("   hint: accept the model terms at", PYANNOTE_URL, "and set HF_TOKEN.")
-                print("   (or set diarize.backend: none / sortformer in config.yaml to skip the gated model)")
             elif name == "embedding":
                 print("   hint: optional - long videos then fall back to per-piece speaker ids (cloning still works)")
             failed.append(name)
