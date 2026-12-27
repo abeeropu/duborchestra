@@ -1,0 +1,462 @@
+"""Tests for dub languages (Chinese, Bengali, alphabetical lists), English subtitles,
+the "SRT file" mode and the UI wiring of the subtitle options.
+
+Run:  python -m unittest discover -s tests -v   (from the duborchestra/ folder)
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import yaml  # noqa: E402
+
+from duborchestra import cli, hardware  # noqa: E402
+from duborchestra.config import Config  # noqa: E402
+from duborchestra.languages import (  # noqa: E402
+    DUB_LANGS, EDGE_VOICES, VOXCPM2_LANGS, WHISPER_LANGS, clone_supported, dub_choices, dub_label,
+    source_choices, summary,
+)
+from duborchestra.stages import render as render_mod  # noqa: E402
+from duborchestra.stages import translate as tr_mod  # noqa: E402
+from duborchestra.stages import tts as tts_mod  # noqa: E402
+from duborchestra.ui import app as ui_app  # noqa: E402
+
+
+# --------------------------------------------------------------------------- languages
+class TestDubLanguages(unittest.TestCase):
+    def test_bengali_and_chinese_in_source_and_dub_lists(self):
+        self.assertIn("bn", WHISPER_LANGS)
+        self.assertIn("zh", WHISPER_LANGS)
+        self.assertIn("bn", DUB_LANGS)
+        self.assertIn("zh", DUB_LANGS)
+        self.assertEqual(len(DUB_LANGS), 31)                     # 30 VoxCPM2 clone targets + Bengali
+        self.assertTrue(set(VOXCPM2_LANGS) <= set(DUB_LANGS))
+        src = source_choices()
+        self.assertEqual(len(src), 99)
+        self.assertIn("bn - Bengali", src)
+        self.assertIn("zh - Chinese", src)
+        dub = dub_choices()
+        self.assertIn("bn - Bengali (draft voice, no clone)", dub)
+        self.assertIn("zh - Chinese", dub)
+
+    def test_both_lists_are_alphabetical(self):
+        for choices in (dub_choices(), source_choices()):
+            names = [c.split(" - ", 1)[1] for c in choices]
+            self.assertEqual(names, sorted(names, key=str.lower))
+            self.assertEqual(len(names), len(set(names)))
+        dub_names = [c.split(" - ", 1)[1] for c in dub_choices()]
+        self.assertLess(dub_names.index("Bengali (draft voice, no clone)"), dub_names.index("Chinese"))
+        self.assertEqual(dub_names[0], "Arabic")
+        self.assertEqual(source_choices()[0].split(" - ", 1)[1], "Afrikaans")
+
+    def test_clone_support_and_labels(self):
+        self.assertFalse(clone_supported("bn"))
+        self.assertTrue(clone_supported("zh"))
+        self.assertTrue(clone_supported("HI"))
+        self.assertEqual(dub_label("zh"), "zh - Chinese")
+        self.assertEqual(dub_label("bn"), "bn - Bengali (draft voice, no clone)")
+        self.assertEqual(dub_label("hi"), "hi - Hindi")
+
+    def test_edge_voices_cover_every_dub_language(self):
+        self.assertEqual(set(EDGE_VOICES), set(DUB_LANGS))
+        for code, voices in EDGE_VOICES.items():
+            self.assertEqual(len(voices), 2, code)
+            self.assertEqual(len(set(voices)), 2, code)
+        self.assertTrue(EDGE_VOICES["bn"][0].startswith("bn-IN-"))
+        self.assertTrue(EDGE_VOICES["zh"][0].startswith("zh-CN-"))
+        self.assertTrue(EDGE_VOICES["hi"][0].startswith("hi-IN-"))
+
+    def test_summary_counts(self):
+        s = summary()
+        self.assertIn("dub languages: 31", s)
+        self.assertIn("30 voice-cloned + 1 draft voice", s)
+
+
+# --------------------------------------------------------------------------- hardware / tts
+def _info(vendor="nvidia", vram=12.0, cc="8.6", tdev="cuda", build="cuda", llama=True, ram=16.0):
+    backend = "cuda" if (vendor == "nvidia" and llama) else "cpu"
+    return {
+        "os": "Test", "machine": "x", "python": "3.11", "cpu_count": 8, "ram_gb": ram,
+        "gpu": {"vendor": vendor, "name": "Test GPU" if vendor != "none" else "", "vram_gb": vram,
+                "compute_cap": cc, "driver_ok": True},
+        "torch": {"installed": True, "version": "2.10.0", "cuda": "12.6" if build == "cuda" else None,
+                  "hip": None, "xpu": None, "build": build, "device": tdev},
+        "llama": {"installed": llama, "gpu_offload": llama, "backend": backend},
+    }
+
+
+class TestHardwareTts(unittest.TestCase):
+    def test_auto_tts_uses_edge_for_bengali_even_on_a_big_gpu(self):
+        p = hardware.resolve(Config({"target_lang": "bn"}), _info())
+        self.assertEqual(p["device"], "cuda")
+        self.assertEqual(p["tts_backend"], "edge")            # VoxCPM2 has no Bengali -> draft voice
+
+    def test_auto_tts_uses_voxcpm_for_clone_languages(self):
+        self.assertEqual(hardware.resolve(Config({"target_lang": "hi"}), _info())["tts_backend"], "voxcpm")
+        self.assertEqual(hardware.resolve(Config({"target_lang": "zh"}), _info())["tts_backend"], "voxcpm")
+
+
+class TestTtsEdgeVoices(unittest.TestCase):
+    def test_voice_selection_by_target_language(self):
+        self.assertEqual(tts_mod.edge_voices_for(Config({"target_lang": "bn"})),
+                         ["bn-IN-TanishaaNeural", "bn-IN-BashkarNeural"])
+        self.assertEqual(tts_mod.edge_voices_for(Config({"target_lang": "zh"}))[0], "zh-CN-XiaoxiaoNeural")
+        self.assertEqual(tts_mod.edge_voices_for(Config({"target_lang": "hi"}))[0], "hi-IN-SwaraNeural")
+
+    def test_config_override_and_fallback(self):
+        cfg = Config({"target_lang": "hi", "tts": {"edge_voices_by_lang": {"hi": ["v1", "v2"]}}})
+        self.assertEqual(tts_mod.edge_voices_for(cfg), ["v1", "v2"])
+        cfg2 = Config({"target_lang": "xx"})
+        self.assertEqual(tts_mod.edge_voices_for(cfg2), ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"])
+
+    def _run(self, target, backend="voxcpm"):
+        import wave
+
+        seen = {}
+
+        class FakeBackend:
+            def synth(self, text, out_path, ref=None, speaker_index=0):
+                with wave.open(str(out_path), "wb") as w:       # 0.15 s of silence, no ffmpeg call
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(16000)
+                    w.writeframes(b"\x00\x00" * 2400)
+
+        def fake_make(cfg):
+            seen["backend"] = cfg.get("tts.backend")
+            seen["voices"] = tts_mod.edge_voices_for(cfg)
+            return FakeBackend()
+
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(tts_mod, "make_backend", fake_make), \
+             contextlib.redirect_stdout(buf):
+            out = tts_mod.run_tts(
+                [{"id": 0, "speaker": "S0", "text": "হ্যালো", "flags": []}], {},
+                Config({"target_lang": target, "tts": {"backend": backend}}), Path(d), Path(d) / "06_tts.json",
+            )
+        return seen, out, buf.getvalue()
+
+    def test_run_tts_bengali_switches_voxcpm_to_edge(self):
+        seen, out, log = self._run("bn")
+        self.assertEqual(seen["backend"], "edge")
+        self.assertEqual(seen["voices"][0], "bn-IN-TanishaaNeural")
+        self.assertIn("not a VoxCPM2 clone language", log)
+        self.assertGreater(out[0]["audio_dur"], 0)
+
+    def test_run_tts_hindi_keeps_voxcpm(self):
+        seen, _out, log = self._run("hi")
+        self.assertEqual(seen["backend"], "voxcpm")
+        self.assertNotIn("not a VoxCPM2 clone language", log)
+
+
+# --------------------------------------------------------------------------- translate (English pass)
+def _items_from(prompt: str) -> list[dict]:
+    return json.loads(prompt.split("Segments JSON:\n", 1)[1])
+
+
+class _FakeTranslator:
+    def __init__(self, fail_english=False):
+        self.prompts: list[str] = []
+        self.fail_english = fail_english
+
+    def chat(self, prompt: str) -> str:
+        self.prompts.append(prompt)
+        english = " to English." in prompt
+        if english and self.fail_english:
+            return "not json at all"
+        tag = "EN" if english else "HI"
+        return json.dumps([{"id": it["id"], "text": f"{tag}:{it['text']}"} for it in _items_from(prompt)])
+
+
+def _tlines():
+    return [{"id": 0, "speaker": "S0", "start": 0.0, "end": 2.0, "text": "Merhaba", "flags": []},
+            {"id": 1, "speaker": "S1", "start": 2.0, "end": 4.0, "text": "Nasilsin", "flags": []}]
+
+
+class TestEnglishSubtitlesTranslate(unittest.TestCase):
+    def _run(self, cfg, fake, sink=None):
+        sink = sink if sink is not None else io.StringIO()
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(tr_mod, "make_translator", lambda c: fake), \
+             contextlib.redirect_stdout(sink):
+            out = tr_mod.run_translate(_tlines(), cfg, Path(d) / "05_translate.json")
+            saved = json.loads((Path(d) / "05_translate.json").read_text(encoding="utf-8"))
+        return out, saved
+
+    def test_english_subtitles_add_a_second_pass(self):
+        fake = _FakeTranslator()
+        cfg = Config({"source_lang": "tr", "target_lang": "hi", "subtitles": {"language": "english"},
+                      "translate": {"backend": "llama_cpp"}})
+        out, saved = self._run(cfg, fake)
+        self.assertEqual(len(fake.prompts), 2)
+        self.assertIn("Turkish to Hindi.", fake.prompts[0])
+        self.assertIn("Turkish to English.", fake.prompts[1])
+        self.assertEqual(out[0]["translation"], "HI:Merhaba")
+        self.assertEqual(out[0]["translation_en"], "EN:Merhaba")
+        self.assertEqual(saved[0]["translation_en"], "EN:Merhaba")
+        self.assertEqual(out[1]["translation_en"], "EN:Nasilsin")
+        self.assertEqual(out[0]["flags"], [])
+
+    def test_no_english_pass_unless_requested(self):
+        fake = _FakeTranslator()
+        cfg = Config({"source_lang": "tr", "target_lang": "hi", "subtitles": {"language": "target"},
+                      "translate": {"backend": "llama_cpp"}})
+        out, _saved = self._run(cfg, fake)
+        self.assertEqual(len(fake.prompts), 1)
+        self.assertNotIn("translation_en", out[0])
+
+    def test_english_source_is_reused_without_extra_pass(self):
+        fake = _FakeTranslator()
+        cfg = Config({"source_lang": "en", "target_lang": "hi", "subtitles": {"language": "english"},
+                      "translate": {"backend": "llama_cpp"}})
+        out, _saved = self._run(cfg, fake)
+        self.assertEqual(len(fake.prompts), 1)
+        self.assertEqual(out[0]["translation_en"], "Merhaba")
+        self.assertEqual(out[0]["translation"], "HI:Merhaba")
+
+    def test_english_dub_reuses_translation(self):
+        fake = _FakeTranslator()
+        cfg = Config({"source_lang": "tr", "target_lang": "en", "subtitles": {"language": "english"},
+                      "translate": {"backend": "llama_cpp"}})
+        out, _saved = self._run(cfg, fake)
+        self.assertEqual(len(fake.prompts), 1)
+        self.assertEqual(out[0]["translation_en"], out[0]["translation"])
+
+    def test_identity_backend_sets_english_text(self):
+        cfg = Config({"source_lang": "tr", "target_lang": "hi", "subtitles": {"language": "english"},
+                      "translate": {"backend": "identity"}})
+        out, _saved = self._run(cfg, None)
+        self.assertEqual(out[0]["translation_en"], "Merhaba")
+        self.assertEqual(out[0]["translation"], "Merhaba")
+
+    def test_failed_english_pass_falls_back_to_source_text_and_flags(self):
+        fake = _FakeTranslator(fail_english=True)
+        cfg = Config({"source_lang": "tr", "target_lang": "hi", "subtitles": {"language": "english"},
+                      "translate": {"backend": "llama_cpp"}})
+        buf = io.StringIO()
+        out, _saved = self._run(cfg, fake, sink=buf)
+        self.assertEqual(out[0]["translation_en"], "Merhaba")
+        self.assertIn("en_translate_failed", out[0]["flags"])
+        self.assertNotIn("translate_failed", out[0]["flags"])
+        self.assertIn("second pass", buf.getvalue())
+
+
+# --------------------------------------------------------------------------- subtitles + render modes
+def _timeline():
+    lines = [
+        {"id": 0, "speaker": "S0", "start": 0.0, "end": 2.0, "new_start": 0.0, "new_end": 2.0,
+         "text": "Merhaba", "translation": "नमस्ते", "translation_en": "Hello", "flags": []},
+        {"id": 1, "speaker": "S1", "start": 2.0, "end": 4.0, "new_start": 2.0, "new_end": 4.0,
+         "text": "Nasilsin", "translation": "कैसे हो", "translation_en": "How are you", "flags": []},
+    ]
+    return {"lines": lines, "shots": [{"start": 0.0, "end": 4.0, "speed": 1.0}], "total_orig": 4.0,
+            "total_new": 4.0, "summary": {"lines": 2, "needs_review": 0}}
+
+
+class TestSubtitleSelection(unittest.TestCase):
+    def test_english_pick(self):
+        from duborchestra.utils.ass import subtitle_lines
+        tl = _timeline()["lines"]
+        self.assertEqual([s["text"] for s in subtitle_lines(tl, "english")], ["Hello", "How are you"])
+        self.assertEqual([s["text"] for s in subtitle_lines(tl, "target")], ["नमस्ते", "कैसे हो"])
+        self.assertEqual([s["text"] for s in subtitle_lines(tl, "source")], ["Merhaba", "Nasilsin"])
+
+    def test_english_has_no_fallback_to_dub_text(self):
+        from duborchestra.utils.ass import subtitle_lines
+        tl = [{"new_start": 0.0, "new_end": 1.0, "text": "Merhaba", "translation": "नमस्ते"}]
+        self.assertEqual(subtitle_lines(tl, "english"), [])
+
+
+class TestRenderSubtitleModes(unittest.TestCase):
+    def _render(self, cfg, tl=None):
+        tl = tl or _timeline()
+        calls = {"burn": 0}
+
+        def fake_mux(_v, _a, final):
+            Path(final).write_bytes(b"muxed")
+
+        def fake_burn(final, ass_name, burned, cwd=None, crf=18, preset="fast"):
+            calls["burn"] += 1
+            calls["ass"] = (Path(cwd) / ass_name).read_text(encoding="utf-8")
+            Path(burned).write_bytes(b"burned")
+
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            with mock.patch.object(render_mod, "retime_video", lambda *a, **k: d / "v.mp4"), \
+                 mock.patch.object(render_mod, "build_audio", lambda *a, **k: d / "a.wav"), \
+                 mock.patch.object(render_mod, "mux", fake_mux), \
+                 mock.patch.object(render_mod, "burn_subtitles", fake_burn), \
+                 mock.patch.object(render_mod, "probe", lambda p: {"duration": 4.0}):
+                out = render_mod.run_render("in.mp4", {"width": 1920, "height": 1080}, tl, cfg, d / "out", d)
+            srt = Path(out["srt"]).read_text(encoding="utf-8")
+            final = Path(out["final"]).read_bytes()
+            ass_exists = (d / "out" / "dub.ass").exists()
+        return out["report"]["subtitles"], srt, final, calls, ass_exists
+
+    def test_srt_file_mode_does_not_burn(self):
+        cfg = Config({"subtitles": {"language": "english", "burn": False}})
+        info, srt, final, calls, ass_exists = self._render(cfg)
+        self.assertEqual(info, {"language": "english", "burned": False, "mode": "file", "lines": 2})
+        self.assertEqual(calls["burn"], 0)
+        self.assertFalse(ass_exists)
+        self.assertEqual(final, b"muxed")
+        self.assertIn("Hello", srt)
+        self.assertIn("How are you", srt)
+        self.assertNotIn("नमस्ते", srt)
+
+    def test_burn_mode_burns_chosen_language(self):
+        cfg = Config({"subtitles": {"language": "english", "burn": True}})
+        info, srt, final, calls, ass_exists = self._render(cfg)
+        self.assertEqual(info, {"language": "english", "burned": True, "mode": "burn", "lines": 2})
+        self.assertEqual(calls["burn"], 1)
+        self.assertTrue(ass_exists)
+        self.assertEqual(final, b"burned")
+        self.assertIn("Hello", calls["ass"])
+        self.assertIn("Hello", srt)                  # the delivered .srt matches the burned text
+
+    def test_none_keeps_default_dub_srt_and_no_burn(self):
+        cfg = Config({"subtitles": {"language": "none", "burn": True}})
+        info, srt, final, calls, ass_exists = self._render(cfg)
+        self.assertEqual(info, {"language": "none", "burned": False, "mode": "off", "lines": 0})
+        self.assertEqual(calls["burn"], 0)
+        self.assertFalse(ass_exists)
+        self.assertEqual(final, b"muxed")
+        self.assertIn("नमस्ते", srt)                  # default SRT = dub language, every line
+
+    def test_off_alias_is_none(self):
+        cfg = Config({"subtitles": {"language": "off", "burn": True}})
+        info, _srt, _final, _calls, _ass = self._render(cfg)
+        self.assertEqual((info["language"], info["mode"]), ("none", "off"))
+
+
+# --------------------------------------------------------------------------- UI wiring
+class _FakeGr:
+    class Error(Exception):
+        pass
+
+    @staticmethod
+    def update(**kw):
+        return dict(kw)
+
+
+JOB_SCRIPT = (
+    "import json, sys, yaml\n"
+    "from pathlib import Path\n"
+    "cfg = yaml.safe_load(Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
+    "out = Path(cfg['workdir']) / '09_render'\n"
+    "out.mkdir(parents=True, exist_ok=True)\n"
+    "print('[1/9] run extract')\n"
+    "print('[9/9] run render')\n"
+    "(out / 'final.mp4').write_bytes(b'x')\n"
+    "(out / 'dub.srt').write_text('1\\n00:00:00,000 --> 00:00:01,000\\nHello\\n', encoding='utf-8')\n"
+    "(out / 'timing_report.json').write_text(json.dumps({'summary': {'lines': 1, 'needs_review': 0}}), encoding='utf-8')\n"
+)
+
+
+class TestUiSubtitleOptions(unittest.TestCase):
+    def test_subtitle_dropdown_order_and_values(self):
+        self.assertEqual(list(ui_app.SUB_LANG_MAP), ["None", "English", "Original language", "Dub language"])
+        self.assertEqual(list(ui_app.SUB_LANG_MAP.values()), ["none", "english", "source", "target"])
+        self.assertEqual(ui_app.SUB_LANG_REVERSE["english"], "English")
+
+    def test_grey_out_only_when_none(self):
+        self.assertFalse(ui_app.subtitle_options_enabled("None"))
+        for label in ("English", "Original language", "Dub language"):
+            self.assertTrue(ui_app.subtitle_options_enabled(label))
+
+    def _job(self, opts, cfg_extra=None):
+        with tempfile.TemporaryDirectory() as td:
+            video = Path(td) / "in.mp4"
+            video.write_bytes(b"x")
+            cfg = Config({"workdir": td, **(cfg_extra or {})})
+            frames = []
+            with mock.patch.object(ui_app, "_job_command",
+                                   lambda cfg_path, input_path: [sys.executable, "-c", JOB_SCRIPT, str(cfg_path)]):
+                for fr in ui_app.job_stream(_FakeGr, cfg, str(video), "Auto (detect language)", "hi - Hindi", opts):
+                    frames.append(fr)
+            job_cfg = yaml.safe_load(next(Path(td).glob("job_*/job_config.yaml")).read_text(encoding="utf-8"))
+        return frames, job_cfg
+
+    def test_job_stream_maps_english_srt_file(self):
+        frames, job_cfg = self._job({"subs_lang": "english", "srt_file": True})
+        self.assertEqual(job_cfg["subtitles"]["language"], "english")
+        self.assertIs(job_cfg["subtitles"]["burn"], False)         # SRT file ON -> not burned in
+        self.assertEqual(len(frames[-1]), 6)
+        console = frames[0][0]["value"]
+        self.assertIn("--subtitles english --srt-file", console)
+        self.assertIn("Done", frames[-1][1])
+        self.assertIn("dub.srt", frames[-1][3])
+
+    def test_job_stream_maps_burn_mode(self):
+        frames, job_cfg = self._job({"subs_lang": "target", "srt_file": False})
+        self.assertEqual(job_cfg["subtitles"]["language"], "target")
+        self.assertIs(job_cfg["subtitles"]["burn"], True)          # SRT file OFF -> burned in
+        console = frames[0][0]["value"]
+        self.assertIn("--subtitles target", console)
+        self.assertNotIn("--srt-file", console)
+
+    def test_job_stream_defaults_and_invalid_language(self):
+        _frames, job_cfg = self._job({})
+        self.assertEqual(job_cfg["subtitles"]["language"], "none")
+        self.assertIs(job_cfg["subtitles"]["burn"], True)
+        _frames, job_cfg = self._job({"subs_lang": "klingon", "srt_file": True})
+        self.assertEqual(job_cfg["subtitles"]["language"], "none")
+        self.assertIs(job_cfg["subtitles"]["burn"], False)
+
+    def test_job_stream_sets_dub_language_from_label(self):
+        # Bengali is a valid dub target (draft voice) and must reach the job config.
+        with tempfile.TemporaryDirectory() as td:
+            video = Path(td) / "in.mp4"
+            video.write_bytes(b"x")
+            cfg = Config({"workdir": td})
+            with mock.patch.object(ui_app, "_job_command",
+                                   lambda cfg_path, input_path: [sys.executable, "-c", JOB_SCRIPT, str(cfg_path)]):
+                list(ui_app.job_stream(_FakeGr, cfg, str(video), "tr - Turkish", dub_label("bn"), {}))
+            job_cfg = yaml.safe_load(next(Path(td).glob("job_*/job_config.yaml")).read_text(encoding="utf-8"))
+        self.assertEqual(job_cfg["target_lang"], "bn")
+        self.assertEqual(job_cfg["source_lang"], "tr")
+
+
+class TestCliRunFlags(unittest.TestCase):
+    """The UI console prints `duborchestra run ... --subtitles english --srt-file`; those flags are real."""
+
+    def test_parser_defaults(self):
+        args = cli.build_parser().parse_args(["run", "-i", "x.mp4"])
+        self.assertIsNone(args.subtitles)
+        self.assertIsNone(args.target)
+        self.assertFalse(args.srt_file)
+        self.assertFalse(args.remove_bg)
+
+    def test_overrides_applied_to_config(self):
+        args = cli.build_parser().parse_args([
+            "run", "-i", "x.mp4", "--source", "tr", "--target", "bn", "--remove-bg",
+            "--subtitles", "english", "--srt-file",
+        ])
+        cfg = Config()
+        cli._apply_run_overrides(cfg, args)
+        self.assertEqual((cfg.get("source_lang"), cfg.get("target_lang")), ("tr", "bn"))
+        self.assertEqual(cfg.get("render.bed"), "none")
+        self.assertEqual(cfg.get("subtitles.language"), "english")
+        self.assertIs(cfg.get("subtitles.burn"), False)
+
+    def test_without_flags_config_untouched(self):
+        args = cli.build_parser().parse_args(["run", "-i", "x.mp4"])
+        cfg = Config({"source_lang": "auto", "target_lang": "hi"})
+        cli._apply_run_overrides(cfg, args)
+        self.assertEqual(cfg.get("subtitles.language"), "none")
+        self.assertIs(cfg.get("subtitles.burn"), True)
+        self.assertEqual(cfg.get("render.bed"), "original")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

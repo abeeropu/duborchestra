@@ -1,7 +1,8 @@
 """Gradio UI (localhost): HeyGen-style dubbing flow.
 
     upload video -> video language (Auto by default) -> dub language
-    -> "Remove background sound" toggle -> Subtitles (None / dub / original + style)
+    -> "Remove background sound" toggle
+    -> Subtitles (None / English / Original language / Dub language) + "SRT file" toggle + style
     -> Start -> terminal-style live console -> final video + SRT + timing report
 
 Lip-sync is on by default (no toggle); speaker count is always auto-detected.
@@ -24,13 +25,13 @@ from pathlib import Path
 import yaml
 
 from .. import update
-from ..languages import VOXCPM2_LANGS, WHISPER_LANG_NAMES, WHISPER_LANGS
+from ..languages import dub_choices, dub_label, source_choices
 from . import hostenv, tunnel
 
 AUTO_LABEL = "Auto (detect language)"
 
-# Subtitle dropdown label -> cfg value
-SUB_LANG_MAP = {"None": "none", "Dub language": "target", "Original language": "source"}
+# Subtitle dropdown label -> cfg value (dropdown order: None, English, original, dub language)
+SUB_LANG_MAP = {"None": "none", "English": "english", "Original language": "source", "Dub language": "target"}
 SUB_LANG_REVERSE = {v: k for k, v in SUB_LANG_MAP.items()}
 
 # Style presets (Netflix-style = bold white, black outline, soft drop shadow, bottom centre)
@@ -84,6 +85,11 @@ def _project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def subtitle_options_enabled(value) -> bool:
+    """True unless Subtitles is set to 'None' (then the SRT toggle + style controls are greyed out)."""
+    return str(value) != "None"
+
+
 def _job_command(cfg_path: Path, input_path: str) -> list[str]:
     """Command for one UI job. A fresh `duborchestra run` process updates + installs deps before starting."""
     return [sys.executable, "-m", "duborchestra", "run", "--input", str(input_path), "--config", str(cfg_path)]
@@ -130,11 +136,14 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
     # "Remove background sound": ON -> dubbed voices only (no bed); OFF -> keep the config bed.
     c.set("render.bed", "none" if opts.get("remove_bg") else cfg.get("render.bed", "original"))
 
-    # Subtitles: none (default) | target (dub language) | source (original language) + style.
+    # Subtitles: none (default) | english | source (original language) | target (dub language)
     sub_lang = str(opts.get("subs_lang") or cfg.get("subtitles.language", "none") or "none").lower()
-    if sub_lang not in ("none", "target", "source"):
+    if sub_lang not in ("none", "english", "target", "source"):
         sub_lang = "none"
     c.set("subtitles.language", sub_lang)
+    # "SRT file" toggle: ON -> subtitles delivered as a separate .srt file (not burned in);
+    # OFF -> subtitles burned into the video.
+    c.set("subtitles.burn", not bool(opts.get("srt_file")))
     if opts.get("subs_font"):
         c.set("subtitles.font", str(opts["subs_font"]))
     for key, okey in (("subtitles.primary_color", "subs_color"),
@@ -181,8 +190,10 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
 
     lines = [
         f'$ duborchestra run --input "{Path(path).name}" --source {c.get("source_lang")} '
-        f'--target {c.get("target_lang")} --remove-bg {str(bool(opts.get("remove_bg"))).lower()} '
-        f'--subtitles {c.get("subtitles.language")}',
+        f'--target {c.get("target_lang")}'
+        + (" --remove-bg" if opts.get("remove_bg") else "")
+        + f' --subtitles {c.get("subtitles.language")}'
+        + (" --srt-file" if opts.get("srt_file") else ""),
         "",
     ]
     t0 = time.time()
@@ -348,10 +359,12 @@ def import_stream(gr, cfg, url):
 def launch(cfg) -> None:
     import gradio as gr
 
-    src_choices = [AUTO_LABEL] + [f"{c} - {WHISPER_LANG_NAMES.get(c, c)}" for c in WHISPER_LANGS]
-    tgt_choices = [f"{c} - {name}" for c, name in VOXCPM2_LANGS.items()]
-    tgt_code = cfg.get("target_lang", "hi")
-    tgt_default = f"{tgt_code} - {VOXCPM2_LANGS.get(tgt_code, '')}".strip(" -")
+    # Alphabetical lists; both include Chinese and Bengali (source: all 99 Whisper languages,
+    # dub: 30 VoxCPM2 clone targets + Bengali as a draft-voice target).
+    src_choices = [AUTO_LABEL] + source_choices()
+    tgt_choices = dub_choices()
+    tgt_code = str(cfg.get("target_lang", "hi") or "hi").strip().lower()
+    tgt_default = dub_label(tgt_code)
     if tgt_default not in tgt_choices:
         tgt_default = tgt_choices[0]
 
@@ -366,13 +379,17 @@ def launch(cfg) -> None:
         )
 
     def toggle_subs(value):
-        return gr.update(visible=str(value) != "None")
+        # Subtitles = None -> SRT toggle + every subtitle style control stay visible but greyed out
+        # and unclickable. Any other subtitle choice enables them.
+        enabled = subtitle_options_enabled(value)
+        return [gr.update(interactive=enabled) for _ in range(8)]
 
-    def run_job(video, src, tgt, remove_bg, subs, sub_font, sub_color, sub_ocolor,
+    def run_job(video, src, tgt, remove_bg, subs, srt_file, sub_font, sub_color, sub_ocolor,
                 sub_size, sub_outline, sub_shadow):
         opts = {
             "remove_bg": bool(remove_bg),
             "subs_lang": SUB_LANG_MAP.get(str(subs), "none"),
+            "srt_file": bool(srt_file),
             "subs_font": sub_font,
             "subs_color": sub_color,
             "subs_outline_color": sub_ocolor,
@@ -406,6 +423,8 @@ def launch(cfg) -> None:
         launch_kw["show_api"] = False
 
     sub_default_lang = SUB_LANG_REVERSE.get(str(cfg.get("subtitles.language", "none") or "none").lower(), "None")
+    subs_on = sub_default_lang != "None"          # None -> subtitle options start greyed out / unclickable
+    srt_default = not bool(cfg.get("subtitles.burn", True))  # SRT file toggle ON = .srt only (not burned in)
     sub_font_default = str(cfg.get("subtitles.font", "Noto Sans"))
     if sub_font_default not in SUB_FONTS:
         SUB_FONTS.append(sub_font_default)
@@ -453,23 +472,30 @@ def launch(cfg) -> None:
                 )
                 subs = gr.Dropdown(
                     choices=list(SUB_LANG_MAP), value=sub_default_lang, label="Subtitles",
-                    info="Burn subtitles into the video — None by default",
+                    info="None / English / Original language / Dub language — None by default",
                 )
-                with gr.Group(visible=sub_default_lang != "None") as subs_box:
-                    sub_preset = gr.Dropdown(choices=list(SUB_PRESETS), value="Netflix", label="Subtitle style")
-                    sub_font = gr.Dropdown(choices=SUB_FONTS, value=sub_font_default, label="Font")
+                srt_file = gr.Checkbox(
+                    value=srt_default, label="SRT file",
+                    info="ON = subtitles come as a separate .srt file (not burned in) · OFF = subtitles burned into the video",
+                    elem_classes="switch", interactive=subs_on,
+                )
+                with gr.Group():
+                    sub_preset = gr.Dropdown(choices=list(SUB_PRESETS), value="Netflix", label="Subtitle style",
+                                             interactive=subs_on)
+                    sub_font = gr.Dropdown(choices=SUB_FONTS, value=sub_font_default, label="Font",
+                                           interactive=subs_on)
                     with gr.Row():
                         sub_color = gr.ColorPicker(value=str(cfg.get("subtitles.primary_color", "#FFFFFF")),
-                                                   label="Text color")
+                                                   label="Text color", interactive=subs_on)
                         sub_ocolor = gr.ColorPicker(value=str(cfg.get("subtitles.outline_color", "#000000")),
-                                                    label="Outline color")
+                                                    label="Outline color", interactive=subs_on)
                     sub_size = gr.Slider(24, 96, value=float(cfg.get("subtitles.font_size", 56)), step=2,
-                                         label="Font size (at 1080p)")
+                                         label="Font size (at 1080p)", interactive=subs_on)
                     with gr.Row():
                         sub_outline = gr.Slider(0, 8, value=float(cfg.get("subtitles.outline", 3)), step=0.5,
-                                                label="Outline width")
+                                                label="Outline width", interactive=subs_on)
                         sub_shadow = gr.Slider(0, 8, value=float(cfg.get("subtitles.shadow", 2)), step=0.5,
-                                               label="Shadow")
+                                               label="Shadow", interactive=subs_on)
                 btn = gr.Button("Start dubbing", variant="primary", elem_id="start-btn")
 
         status = gr.Markdown("", elem_id="status-line")
@@ -486,14 +512,17 @@ def launch(cfg) -> None:
         def run_import(url):
             yield from import_stream(gr, cfg, url)
 
-        subs.change(toggle_subs, inputs=subs, outputs=subs_box)
+        subs.change(
+            toggle_subs, inputs=subs,
+            outputs=[srt_file, sub_preset, sub_font, sub_color, sub_ocolor, sub_size, sub_outline, sub_shadow],
+        )
         link_btn.click(run_import, inputs=link_in, outputs=[term, link_status, video_in])
         link_in.submit(run_import, inputs=link_in, outputs=[term, link_status, video_in])
         sub_preset.change(apply_preset, inputs=sub_preset,
                           outputs=[sub_color, sub_ocolor, sub_size, sub_outline, sub_shadow])
         btn.click(
             run_job,
-            inputs=[video_in, src, tgt, remove_bg, subs, sub_font, sub_color, sub_ocolor,
+            inputs=[video_in, src, tgt, remove_bg, subs, srt_file, sub_font, sub_color, sub_ocolor,
                     sub_size, sub_outline, sub_shadow],
             outputs=[term, status, video_out, srt_out, report_out, result_row],
         )

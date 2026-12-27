@@ -11,7 +11,7 @@ video.mp4
    ├─ 4  diarize     pyannote.audio community-1          (MIT)         who spoke when
    ├─ 5  segments    speaker-attributed lines + merge
    ├─ 6  translate   Hy-MT3-7B GGUF via llama.cpp        (Apache-2.0)  102 languages, duration-aware
-   ├─ 7  tts         VoxCPM2 zero-shot cloning           (Apache-2.0)  30 languages, auto reference clips
+   ├─ 7  tts         VoxCPM2 zero-shot cloning           (Apache-2.0)  30 languages (+ Bengali draft voice)
    ├─ 8  align       4-layer timing solver               (pure Python) "dynamic duration"
    ├─ 9  render      per-shot retime + mix + mux + SRT   (ffmpeg)
    └─ (10) lipsync   shot-aware lip-sync routing        (experimental, v0.2)
@@ -24,11 +24,14 @@ video.mp4
 | **Source (ASR)** | faster-whisper large-v3-turbo | **99** |
 | **Translation** | Hy-MT3-7B (Apache-2.0) | **102** (includes Turkish + Hindi) |
 | **Dub voice (clone)** | VoxCPM2 (Apache-2.0) | **30** + 9 Chinese dialects |
-| Draft voice (no clone) | Edge-TTS | 75+ locales |
+| Draft voice (no clone) | Edge-TTS | per-language locale voices for all 31 dub languages |
 
-**Matrix: any of 99 source languages → any of 30 voice-cloned target languages** (every pair inside Hy-MT3's 102-language set).
+**Matrix: any of 99 source languages → any of 31 dub languages** (30 voice-cloned + Bengali as a draft voice; every pair inside Hy-MT3's 102-language set).
 
 VoxCPM2 targets: `ar my zh da nl en fi fr de el he hi id it ja km ko lo ms no pl pt ru es sw sv tl th tr vi`
+Draft-only dub target: `bn` (Bengali) — VoxCPM2 has no Bengali, so it is voiced by Edge-TTS `bn-IN-TanishaaNeural` / `bn-IN-BashkarNeural` (no voice cloning; labelled `(draft voice, no clone)` in the UI, and `tts.backend: auto` picks Edge for it automatically).
+
+Both UI dropdowns (Video language, Dub language) are sorted **alphabetically by language name** and include **Chinese and Bengali**.
 
 ```bash
 duborchestra langs     # prints the full list
@@ -195,6 +198,10 @@ duborchestra ui --tunnel off
 # full pipeline
 duborchestra run --input episode.mp4
 
+# same options the UI uses: languages, background removal, subtitles + SRT-file mode
+duborchestra run -i episode.mp4 --source auto --target hi --subtitles english --srt-file
+duborchestra run -i episode.mp4 --target bn --remove-bg --subtitles target   # burn dub-language subs
+
 # import a YouTube video first (YouTube links only; on Kaggle upload the file instead)
 duborchestra fetch "https://www.youtube.com/watch?v=…"
 
@@ -209,7 +216,7 @@ duborchestra doctor --install-gpu     # pip-install the PyTorch wheel for this G
 duborchestra update --check
 ```
 
-Outputs in `<workdir>/09_render/`: `final.mp4`, `dub_audio.wav`, `dub.srt`, `timing_report.json`.
+Outputs in `<workdir>/09_render/`: `final.mp4`, `dub_audio.wav`, `dub.srt` (in the chosen subtitle language; dub language by default), `timing_report.json`.
 
 ## Web UI — auto-opens wherever you run it
 
@@ -238,9 +245,13 @@ The UI flow is the same as HeyGen dubbing:
 
 1. **Upload video** (drag & drop box) — **or paste a YouTube link** into the "…or paste a YouTube link" field and press **Import link** (YouTube only, see "YouTube link import" below).
 2. **Video language** — defaults to **Auto (detect language)**: Whisper detects the source language and the console prints it (e.g. `detected language: tr (98% confidence)`). Pick a language from the dropdown to force one.
-3. **Dub language** — any of the 30 voice-cloned target languages.
+3. **Dub language** — any of the 31 dub languages (30 voice-cloned + Bengali draft voice), alphabetical.
 4. **Remove background sound** toggle — ON keeps only the dubbed voices (`render.bed: none`); OFF keeps the original music bed ducked under the dub (`render.bed: original`).
-5. **Subtitles** — `None` (default), `Dub language`, or `Original language`. When enabled, subtitles are burned into the video Netflix-style: pick a preset (`Netflix`, `Classic yellow`, `Bold`, `Minimal`) and fine-tune font, text colour, outline colour, outline width, shadow and size (authored at 1080p, auto-scaled to the video).
+5. **Subtitles** — `None` (default), `English`, `Original language` or `Dub language`.
+   - **SRT file** toggle: **ON** = subtitles come as a separate `dub.srt` file, **not** burned into the video (`subtitles.burn: false`); **OFF** = subtitles are burned into the video Netflix-style (`subtitles.burn: true`) — pick a preset (`Netflix`, `Classic yellow`, `Bold`, `Minimal`) and fine-tune font, text colour, outline colour, outline width, shadow and size (authored at 1080p, auto-scaled to the short side of the video).
+   - `English` subtitles translate to English even when the dub language is not English (a second translation pass into `translation_en`; costs nothing when another subtitle choice is active). If the source is already English it reuses the transcript; if the dub language is English it reuses the dub translation.
+   - While **Subtitles = None**, the SRT toggle and all style controls stay visible but are **greyed out / unclickable**.
+   - `dub.srt` always matches the chosen subtitle language; with `None` it stays the default dub-language SRT of every line.
 6. **Start dubbing** — a terminal-style console streams the pipeline live (`[3/9] run asr`, detected language, speakers auto-detected, background/subtitle lines, …) with a stage status line.
 7. When it finishes, the dubbed video, SRT and timing report appear below.
 
@@ -303,7 +314,8 @@ tts:
 | `translate.glossary` | names/terms to keep exact |
 | `translate.n_gpu_layers` | `auto` (default) → `-1` if all blocks + KV cache fit, else the number of blocks that fit, else `0` (CPU) |
 | `asr.compute_type` | `auto` (default) → `float16` on CUDA, `int8_float16` below 4 GB VRAM, `int8` on CPU |
-| `tts.backend` / `fallback_to_edge` | `auto` (default: `voxcpm` clone with enough GPU memory, else `edge` draft) \| `voxcpm` \| `edge`; clone load failure drops to edge |
+| `tts.backend` / `fallback_to_edge` | `auto` (default: `voxcpm` clone with enough GPU memory **and** a VoxCPM2 language, else `edge` draft — Bengali always uses edge) \| `voxcpm` \| `edge`; clone load failure drops to edge |
+| `tts.edge_voices_by_lang` | optional per-language draft-voice override, e.g. `{bn: ["bn-IN-TanishaaNeural", "bn-IN-BashkarNeural"]}`; built-in locale voices exist for all 31 dub languages (`tts.edge_voices` is only the fallback) |
 | `timing.max_audio_stretch` | default 0.05 (+5%) |
 | `timing.min_video_speed` / `max_video_speed` | default 0.90 / 1.12 |
 | `render.bed` | `original` (duck original track), `demucs` (music-only bed), `none` (voices only — the UI's "Remove background sound") |
@@ -312,8 +324,9 @@ tts:
 | `ui.port` / `inbrowser` | local UI port (7860) and whether to open the browser tab on a desktop |
 | `ui.tunnel` | how the UI is exposed: `auto` (default: browser locally, Colab proxy, cloudflared tunnel on Kaggle, SSH hint on headless) \| `off` \| `cloudflared` \| `share`; env `DUBORCHESTRA_TUNNEL` overrides |
 | `ui.share` | `true` = Gradio share link (public) |
-| `subtitles.language` | `none` (default), `target` (dub language) or `source` (original language) |
-| `subtitles.font` / `font_size` / `primary_color` / `outline_color` / `outline` / `shadow` / `margin_v` | burned-in subtitle style (Netflix-style default: bold white, black outline 3, shadow 2, bottom-centre; sizes at 1080p) |
+| `subtitles.language` | `none` (default), `english`, `target` (dub language) or `source` (original language) |
+| `subtitles.burn` | `true` (default) = subtitles burned into the video; `false` = delivered as `dub.srt` only, not burned in (the UI's "SRT file" toggle) |
+| `subtitles.font` / `font_size` / `primary_color` / `outline_color` / `outline` / `shadow` / `margin_v` | burned-in subtitle style (Netflix-style default: bold white, black outline 3, shadow 2, bottom-centre; sizes at 1080p, scaled by the short side) |
 
 ## Project layout
 
@@ -339,7 +352,8 @@ duborchestra/
 │   ├── test_core.py     24 unit tests (timing solver, segments, prompt, srt, ass subtitles, routing)
 │   ├── test_update_hardware.py  58 tests (per-stage hardware plans, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel)
 │   ├── test_fetch_format.py     19 tests (YouTube-only whitelist, yt-dlp command + retry, error mapping, rotation-aware probe, subtitle scale, UI import stream)
-│   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed)
+│   ├── test_languages_subtitles.py  29 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, SRT-file vs burn render modes, UI subtitle options)
+│   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed; burns subtitles, then SRT-file mode)
 ├── install.sh / install.ps1   one-command setup (venv + deps + config)
 ├── scripts/download_models.py pre-fetch weights + cache report
 ├── Dockerfile / docker-compose.yml
@@ -352,7 +366,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 101 tests, no GPU
+python -m unittest discover -s tests -v     # 130 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 

@@ -8,6 +8,7 @@ the timing solver barely has to touch anything.
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from pathlib import Path
@@ -141,19 +142,13 @@ def make_translator(cfg):
     raise ValueError(f"unknown translate backend: {backend}")
 
 
-def run_translate(lines: list[dict], cfg, out_path: str | Path) -> list[dict]:
-    lines = [dict(ln) for ln in lines]
-    for ln in lines:
-        ln.setdefault("flags", [])
-        ln["max_chars"] = budget_chars(float(ln["end"]) - float(ln["start"]), cfg)
+def wants_english_subtitles(cfg) -> bool:
+    """True when the user asked for English subtitles (a second translation pass to English)."""
+    return str(cfg.get("subtitles.language", "none") or "none").strip().lower() == "english"
 
-    if cfg.get("translate.backend", "llama_cpp") == "identity":
-        for ln in lines:
-            ln["translation"] = ln["text"]
-        save_json(out_path, lines)
-        return lines
 
-    translator = make_translator(cfg)
+def _translate_into(translator, lines: list[dict], cfg, key: str = "translation", flag_prefix: str = "") -> None:
+    """Translate `lines` with `cfg`'s source/target language into lines[i][key] (in place)."""
     batch_size = max(1, int(cfg.get("translate.batch_size", 8)))
     for i in range(0, len(lines), batch_size):
         batch = lines[i:i + batch_size]
@@ -176,10 +171,44 @@ def run_translate(lines: list[dict], cfg, out_path: str | Path) -> list[dict]:
                     text = ""
             if not text:
                 text = ln["text"]
-                ln["flags"].append("translate_failed")
-            ln["translation"] = text
-            if len(text) > ln["max_chars"] * 1.35:
+                ln["flags"].append(f"{flag_prefix}translate_failed")
+            ln[key] = text
+            if not flag_prefix and len(text) > ln["max_chars"] * 1.35:
                 ln["flags"].append("over_budget")
+
+
+def run_translate(lines: list[dict], cfg, out_path: str | Path) -> list[dict]:
+    lines = [dict(ln) for ln in lines]
+    for ln in lines:
+        ln.setdefault("flags", [])
+        ln["max_chars"] = budget_chars(float(ln["end"]) - float(ln["start"]), cfg)
+
+    if cfg.get("translate.backend", "llama_cpp") == "identity":
+        for ln in lines:
+            ln["translation"] = ln["text"]
+            if wants_english_subtitles(cfg):
+                ln["translation_en"] = ln["text"]
+        save_json(out_path, lines)
+        return lines
+
+    translator = make_translator(cfg)
+    _translate_into(translator, lines, cfg, "translation")
+
+    # English subtitles: the dub translation is the dub language, so English needs its own pass.
+    if wants_english_subtitles(cfg):
+        src = str(cfg.get("source_lang", "") or "").strip().lower()
+        tgt = str(cfg.get("target_lang", "") or "").strip().lower()
+        if src == "en":
+            for ln in lines:
+                ln["translation_en"] = ln["text"]
+        elif tgt == "en":
+            for ln in lines:
+                ln["translation_en"] = ln["translation"]
+        else:
+            print("[translate] English subtitles requested: translating a second pass to English")
+            en_cfg = copy.deepcopy(cfg)
+            en_cfg.set("target_lang", "en")
+            _translate_into(translator, lines, en_cfg, "translation_en", flag_prefix="en_")
 
     save_json(out_path, lines)
     return lines

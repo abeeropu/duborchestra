@@ -156,6 +156,9 @@ class Pipeline:
         sub = out.get("report", {}).get("subtitles", {})
         if sub.get("burned"):
             self.log(f"[render] subtitles burned in: {sub.get('language')} ({sub.get('lines', 0)} lines)")
+        elif sub.get("mode") == "file":
+            self.log(f"[render] subtitles as SRT file (not burned in): {sub.get('language')} "
+                     f"({sub.get('lines', 0)} lines) -> {out.get('srt')}")
         else:
             self.log("[render] subtitles: off")
         summary = timeline.get("summary", {})

@@ -21,6 +21,69 @@ VOXCPM2_LANGS: dict[str, str] = {
     "sv": "Swedish", "tl": "Tagalog", "th": "Thai", "tr": "Turkish", "vi": "Vietnamese",
 }
 
+# Dub (target) languages offered in the UI: the 30 VoxCPM2 clone languages + Bengali.
+# VoxCPM2 does not cover Bengali, so bn is voiced by the Edge draft voice (bn-IN) instead of cloning.
+DUB_LANGS: dict[str, str] = {**VOXCPM2_LANGS, "bn": "Bengali"}
+
+# Edge-TTS draft voices per dub language: [female, male] (checked against edge_tts.list_voices()).
+EDGE_VOICES: dict[str, list[str]] = {
+    "ar": ["ar-EG-SalmaNeural", "ar-EG-ShakirNeural"],
+    "bn": ["bn-IN-TanishaaNeural", "bn-IN-BashkarNeural"],
+    "my": ["my-MM-NilarNeural", "my-MM-ThihaNeural"],
+    "zh": ["zh-CN-XiaoxiaoNeural", "zh-CN-YunjianNeural"],
+    "da": ["da-DK-ChristelNeural", "da-DK-JeppeNeural"],
+    "nl": ["nl-NL-ColetteNeural", "nl-NL-MaartenNeural"],
+    "en": ["en-US-AvaNeural", "en-US-AndrewNeural"],
+    "fi": ["fi-FI-NooraNeural", "fi-FI-HarriNeural"],
+    "fr": ["fr-FR-YvetteNeural", "fr-FR-YvesNeural"],
+    "de": ["de-DE-TanjaNeural", "de-DE-ChristophNeural"],
+    "el": ["el-GR-AthinaNeural", "el-GR-NestorasNeural"],
+    "he": ["he-IL-HilaNeural", "he-IL-AvriNeural"],
+    "hi": ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"],
+    "id": ["id-ID-GadisNeural", "id-ID-ArdiNeural"],
+    "it": ["it-IT-IsabellaNeural", "it-IT-DiegoNeural"],
+    "ja": ["ja-JP-NanamiNeural", "ja-JP-KeitaNeural"],
+    "km": ["km-KH-SreymomNeural", "km-KH-PisethNeural"],
+    "ko": ["ko-KR-SunHiNeural", "ko-KR-HyunsuMultilingualNeural"],
+    "lo": ["lo-LA-KeomanyNeural", "lo-LA-ChanthavongNeural"],
+    "ms": ["ms-MY-YasminNeural", "ms-MY-OsmanNeural"],
+    "no": ["nb-NO-PernilleNeural", "nb-NO-FinnNeural"],
+    "pl": ["pl-PL-ZofiaNeural", "pl-PL-MarekNeural"],
+    "pt": ["pt-BR-FranciscaNeural", "pt-BR-AntonioNeural"],
+    "ru": ["ru-RU-SvetlanaNeural", "ru-RU-DmitryNeural"],
+    "es": ["es-ES-XimenaNeural", "es-ES-AlvaroNeural"],
+    "sw": ["sw-KE-ZuriNeural", "sw-KE-RafikiNeural"],
+    "sv": ["sv-SE-SofieNeural", "sv-SE-MattiasNeural"],
+    "tl": ["fil-PH-BlessicaNeural", "fil-PH-AngeloNeural"],
+    "th": ["th-TH-PremwadeeNeural", "th-TH-NiwatNeural"],
+    "tr": ["tr-TR-EmelNeural", "tr-TR-AhmetNeural"],
+    "vi": ["vi-VN-HoaiMyNeural", "vi-VN-NamMinhNeural"],
+}
+
+
+def clone_supported(code: str) -> bool:
+    """True if VoxCPM2 voice cloning covers this dub language (Bengali is draft-only)."""
+    return str(code or "").strip().lower() in VOXCPM2_LANGS
+
+
+def dub_label(code: str) -> str:
+    """Dropdown label: 'hi - Hindi', or 'bn - Bengali (draft voice, no clone)' for draft-only languages."""
+    c = str(code or "").strip().lower()
+    name = DUB_LANGS.get(c, c)
+    return f"{c} - {name}" if clone_supported(c) else f"{c} - {name} (draft voice, no clone)"
+
+
+def dub_choices() -> list[str]:
+    """Dub-language dropdown choices, alphabetical by language name (Arabic, Bengali, ..., Chinese, ...)."""
+    return sorted((dub_label(c) for c in DUB_LANGS), key=lambda s: s.split(" - ", 1)[1].lower())
+
+
+def source_choices() -> list[str]:
+    """Video-language dropdown choices (without the Auto entry), alphabetical by language name."""
+    items = [f"{c} - {WHISPER_LANG_NAMES.get(c, c)}" for c in WHISPER_LANGS]
+    return sorted(items, key=lambda s: s.split(" - ", 1)[1].lower())
+
+
 # Whisper large-v3: 99 source languages (ISO 639-1 codes used by faster-whisper).
 WHISPER_LANGS: list[str] = [
     "af", "am", "ar", "as", "az", "ba", "be", "bg", "bn", "bo", "br", "bs", "ca", "cs",
@@ -64,5 +127,6 @@ def summary() -> str:
     return (
         f"source languages (Whisper): {len(WHISPER_LANGS)} | "
         f"translation (Hy-MT3-7B): {HYMT3_LANG_COUNT} | "
-        f"voice-cloned targets (VoxCPM2): {len(VOXCPM2_LANGS)}"
+        f"dub languages: {len(DUB_LANGS)} ({len(VOXCPM2_LANGS)} voice-cloned + "
+        f"{len(set(DUB_LANGS) - set(VOXCPM2_LANGS))} draft voice)"
     )

@@ -81,7 +81,8 @@ DEFAULTS: dict = {
         "seed": 42,
         "ref_min_seconds": 8,
         "ref_max_seconds": 20,
-        "edge_voices": ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"],
+        "edge_voices": ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"],   # fallback when the target has no locale map
+        "edge_voices_by_lang": {},   # optional per-language override, e.g. {"bn": ["bn-IN-TanishaaNeural", "bn-IN-BashkarNeural"]}
     },
     "shots": {"detect": True, "min_shot_seconds": 0.6, "threshold": 27.0},
     "timing": {
@@ -106,7 +107,8 @@ DEFAULTS: dict = {
         "min_shot_seconds": 0.6,
     },
     "subtitles": {
-        "language": "none",      # none | target (dub language) | source (original language)
+        "language": "none",      # none | english | target (dub language) | source (original language)
+        "burn": True,            # True = burned into the video | False = delivered as dub.srt only (not burned in)
         "font": "Noto Sans",
         "font_size": 56,         # px at 1080p, auto-scaled to the video height
         "primary_color": "#FFFFFF",

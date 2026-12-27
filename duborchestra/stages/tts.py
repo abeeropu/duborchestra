@@ -13,6 +13,7 @@ import concurrent.futures
 from collections import defaultdict
 from pathlib import Path
 
+from ..languages import EDGE_VOICES, clone_supported
 from ..utils import audio_duration, cut_audio, load_json, save_json
 
 
@@ -110,6 +111,17 @@ class VoxCPMBackend:
         sf.write(str(out_path), wav, self.sr)
 
 
+def edge_voices_for(cfg) -> list[str]:
+    """Draft voices for the target language: config by-lang map -> built-in locale map -> tts.edge_voices."""
+    target = str(cfg.get("target_lang", "hi") or "hi").strip().lower()
+    by_lang = cfg.get("tts.edge_voices_by_lang") or {}
+    if isinstance(by_lang, dict) and by_lang.get(target):
+        return list(by_lang[target])
+    if target in EDGE_VOICES:
+        return list(EDGE_VOICES[target])
+    return list(cfg.get("tts.edge_voices") or ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"])
+
+
 class EdgeBackend:
     """Edge-TTS draft voices: CPU, free, no cloning. Good for a first client preview."""
 
@@ -117,7 +129,7 @@ class EdgeBackend:
         import edge_tts  # noqa: F401
 
         self.cfg = cfg
-        self.voices = list(cfg.get("tts.edge_voices") or ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"])
+        self.voices = edge_voices_for(cfg)
 
     def synth(self, text: str, out_path: Path, ref: dict | None = None, speaker_index: int = 0) -> None:
         import edge_tts
@@ -151,6 +163,10 @@ def run_tts(lines: list[dict], refs: dict, cfg, workdir: Path, out_path: str | P
     workdir = Path(workdir)
     wav_dir = workdir / "tts"
     wav_dir.mkdir(parents=True, exist_ok=True)
+    target = str(cfg.get("target_lang", "hi") or "hi").strip().lower()
+    if str(cfg.get("tts.backend", "auto")).strip().lower() == "voxcpm" and target and not clone_supported(target):
+        print(f"[tts] '{target}' is not a VoxCPM2 clone language - using Edge draft voices for it")
+        cfg = _cfg_with(cfg, "tts.backend", "edge")
     try:
         backend = make_backend(cfg)
     except Exception as exc:  # noqa: BLE001 - clone model cannot load on this GPU build -> edge draft

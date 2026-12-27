@@ -60,9 +60,9 @@ def main() -> int:
         write_wav(tone(660, 3.6), 48000, a1)   # overflows -> +5% stretch + ripple
 
         lines = [
-            {"id": 0, "speaker": "S0", "start": 0.4, "end": 1.6, "text": "a", "translation": "a",
+            {"id": 0, "speaker": "S0", "start": 0.4, "end": 1.6, "text": "src-a", "translation": "dub-a",
              "audio_path": str(a0), "audio_dur": 1.5, "flags": []},
-            {"id": 1, "speaker": "S1", "start": 4.5, "end": 5.8, "text": "b", "translation": "b",
+            {"id": 1, "speaker": "S1", "start": 4.5, "end": 5.8, "text": "src-b", "translation": "dub-b",
              "audio_path": str(a1), "audio_dur": 3.6, "flags": []},
         ]
         shots = [{"start": 0.0, "end": 4.0}, {"start": 4.0, "end": 8.0}]
@@ -100,6 +100,20 @@ def main() -> int:
         assert abs(finfo2["duration"] - tl["total_new"]) < 0.25, f"subbed duration {finfo2['duration']}"
         assert finfo2["has_audio"] and finfo2["has_video"]
         print("subtitles burn OK:", out2["report"]["subtitles"], "| duration:", finfo2["duration"])
+
+        # third pass: "SRT file" mode (subtitles NOT burned in) in the original language
+        cfg3 = Config({"workdir": str(tmp / "work3"), "render": {"bed": "none"},
+                       "subtitles": {"language": "source", "burn": False}})
+        out3 = run_render(src, meta, tl, cfg3, tmp / "work3" / "09_render", tmp / "work3")
+        final3 = Path(out3["final"])
+        assert final3.exists() and final3.stat().st_size > 1000
+        assert out3["report"]["subtitles"] == {"language": "source", "burned": False, "mode": "file", "lines": 2}
+        assert not (tmp / "work3" / "09_render" / "dub.ass").exists(), "SRT-file mode must not build/burn ASS"
+        srt3 = Path(out3["srt"]).read_text(encoding="utf-8")
+        assert "src-a" in srt3 and "src-b" in srt3 and "dub-a" not in srt3, srt3
+        finfo3 = probe(final3)
+        assert abs(finfo3["duration"] - tl["total_new"]) < 0.25, f"srt-mode duration {finfo3['duration']}"
+        print("subtitles SRT-file OK:", out3["report"]["subtitles"], "| duration:", finfo3["duration"])
         print("SMOKE TEST OK")
     return 0
 

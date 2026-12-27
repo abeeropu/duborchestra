@@ -37,7 +37,8 @@ def ass_escape(text: str) -> str:
 
 
 def subtitle_lines(lines: list[dict], language: str) -> list[dict]:
-    """Pick subtitle text for `language`: 'target' = translation, 'source' = original text."""
+    """Pick subtitle text for `language`: 'target' = translation (dub language), 'source' = original
+    text, 'english' = the English translation (lines[i]['translation_en'])."""
     lang = str(language or "none").strip().lower()
     if lang in ("none", "off", ""):
         return []
@@ -45,6 +46,8 @@ def subtitle_lines(lines: list[dict], language: str) -> list[dict]:
     for ln in lines:
         if lang == "source":
             text = str(ln.get("text") or "").strip()
+        elif lang == "english":
+            text = str(ln.get("translation_en") or "").strip()
         else:
             text = str(ln.get("translation") or ln.get("text") or "").strip()
         if not text:

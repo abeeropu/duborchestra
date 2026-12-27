@@ -28,7 +28,7 @@ from pathlib import Path
 
 from . import __version__, deps, hardware, update
 from .config import Config
-from .languages import VOXCPM2_LANGS, WHISPER_LANGS, summary
+from .languages import DUB_LANGS, VOXCPM2_LANGS, WHISPER_LANGS, summary
 from .pipeline import STAGES, Pipeline
 
 
@@ -49,6 +49,14 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--to-stage", dest="to_stage", choices=STAGES, default=None)
     r.add_argument("--only", choices=STAGES, default=None, help="run a single stage")
     r.add_argument("--force", action="store_true", help="ignore cached artifacts")
+    r.add_argument("--source", default=None, help="source language code (default: config source_lang, usually auto)")
+    r.add_argument("--target", default=None, help="dub language code, e.g. hi, zh, bn (default: config target_lang)")
+    r.add_argument("--remove-bg", dest="remove_bg", action="store_true",
+                   help="keep only the dubbed voices (render.bed: none)")
+    r.add_argument("--subtitles", choices=("none", "english", "source", "target"), default=None,
+                   help="subtitle language: none | english | source (original) | target (dub language)")
+    r.add_argument("--srt-file", dest="srt_file", action="store_true",
+                   help="deliver subtitles as dub.srt only - do not burn them into the video")
 
     u = sub.add_parser("ui", help="launch the Gradio web UI (default when no command is given)")
     u.add_argument("--config", "-c", default=None)
@@ -91,6 +99,20 @@ def _load_cfg(args) -> Config:
     if path:
         cfg.resolve_paths(Path(path).resolve().parent)
     return cfg
+
+
+def _apply_run_overrides(cfg, args) -> None:
+    """Apply the `run` CLI flags that mirror the UI options (language, background, subtitles, SRT file)."""
+    if getattr(args, "source", None):
+        cfg.set("source_lang", args.source)
+    if getattr(args, "target", None):
+        cfg.set("target_lang", args.target)
+    if getattr(args, "remove_bg", False):
+        cfg.set("render.bed", "none")
+    if getattr(args, "subtitles", None):
+        cfg.set("subtitles.language", args.subtitles)
+    if getattr(args, "srt_file", False):
+        cfg.set("subtitles.burn", False)
 
 
 def _selected_stages(args) -> list[str]:
@@ -200,6 +222,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "langs":
         print(summary())
         print("voice-cloned targets:", ", ".join(f"{k}={v}" for k, v in VOXCPM2_LANGS.items()))
+        extra = {k: v for k, v in DUB_LANGS.items() if k not in VOXCPM2_LANGS}
+        if extra:
+            print("draft-voice dub languages (no clone):", ", ".join(f"{k}={v}" for k, v in extra.items()))
         print(f"whisper source languages ({len(WHISPER_LANGS)}):", " ".join(WHISPER_LANGS))
         return 0
 
@@ -230,6 +255,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.cmd == "run":
+        _apply_run_overrides(cfg, args)
         stages = _selected_stages(args)
         _before_job(cfg, raw_argv, stages)
         hardware.resolve(cfg)

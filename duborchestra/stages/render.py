@@ -139,14 +139,23 @@ def run_render(
     final = out_dir / "final.mp4"
     mux(video, audio, final)
     srt_path = out_dir / "dub.srt"
-    write_srt(timeline["lines"], srt_path)
 
-    # optional burned-in subtitles ("Netflix-style": font, colour, outline, shadow)
+    # subtitles: none | english | target (dub language) | source (original language)
+    # burn: True -> burned into the video (Netflix-style) | False -> delivered as dub.srt only
     sub_lang = str(cfg.get("subtitles.language", "none") or "none").strip().lower()
-    sub_info = {"language": sub_lang, "burned": False, "lines": 0}
-    if sub_lang not in ("none", "off", ""):
-        subs = subtitle_lines(timeline["lines"], sub_lang)
-        if subs:
+    if sub_lang in ("off", ""):
+        sub_lang = "none"
+    subs = subtitle_lines(timeline["lines"], sub_lang)
+    if subs:
+        # dub.srt carries the chosen subtitle language, so "SRT file" mode delivers the same text
+        rows = [{"new_start": s["start"], "new_end": s["end"], "text": s["text"]} for s in subs]
+        write_srt(rows, srt_path, text_key="text")
+    else:
+        write_srt(timeline["lines"], srt_path)      # default: dub-language SRT of every line
+    sub_info = {"language": sub_lang, "burned": False, "mode": "off", "lines": len(subs)}
+
+    if subs:
+        if bool(cfg.get("subtitles.burn", True)):
             width = int(meta.get("width") or 1920)
             height = int(meta.get("height") or 1080)
             scale = subtitle_scale(width, height)   # style sizes are authored at 1080p (short side)
@@ -166,7 +175,9 @@ def run_render(
             burn_subtitles(final, ass_path.name, burned, cwd=out_dir,
                            crf=int(cfg.get("render.crf", 18)), preset=str(cfg.get("render.preset", "fast")))
             burned.replace(final)
-            sub_info.update({"burned": True, "lines": len(subs)})
+            sub_info.update({"burned": True, "mode": "burn"})
+        else:
+            sub_info.update({"burned": False, "mode": "file"})
 
     report = {
         "summary": timeline.get("summary", {}),

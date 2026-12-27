@@ -30,6 +30,8 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
+from .languages import clone_supported
+
 # PyTorch wheel indexes per vendor. Pascal/Volta (compute < 7.0) were dropped from
 # cu128+ wheels, so those cards need the cu126 build; Turing and newer take cu128.
 TORCH_INDEX = {
@@ -314,10 +316,11 @@ def resolve(cfg, info: dict | None = None) -> dict:
     if dia_dev == "auto":
         dia_dev = device if (device != "cpu" and mem >= dia_min) else "cpu"
 
-    # TTS: zero-shot clone needs a real GPU with enough memory, else Edge draft
+    # TTS: zero-shot clone needs a real GPU with enough memory AND a VoxCPM2 language, else Edge draft
     tts = str(cfg.get("tts.backend", "auto") or "auto").strip().lower()
+    target = str(cfg.get("target_lang", "hi") or "hi").strip().lower()
     if tts == "auto":
-        tts = "voxcpm" if (device != "cpu" and mem >= clone_min) else "edge"
+        tts = "voxcpm" if (device != "cpu" and mem >= clone_min and clone_supported(target)) else "edge"
 
     # Translator (llama.cpp): its own GPU probe; full or partial layer offload
     llm_ok = bool(llama.get("gpu_offload")) and vendor != "none" and mem > 0

@@ -74,7 +74,8 @@ tts:
   seed: 42
   ref_min_seconds: 8        # auto-extracted speaker reference clip window
   ref_max_seconds: 20
-  edge_voices: ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural", "hi-IN-SwaraNeural"]
+  edge_voices: ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural", "hi-IN-SwaraNeural"]   # fallback when the target has no built-in locale map
+  edge_voices_by_lang: {}   # optional overrides, e.g. {bn: ["bn-IN-TanishaaNeural", "bn-IN-BashkarNeural"]}
 
 shots:
   detect: true              # PySceneDetect camera-cut detection
@@ -103,7 +104,8 @@ lipsync:
   min_shot_seconds: 0.6
 
 subtitles:
-  language: none            # none | target (dub language) | source (original language)
+  language: none            # none | english | target (dub language) | source (original language)
+  burn: true                # true = burned into the video | false = delivered as dub.srt only (not burned in)
   font: "Noto Sans"         # Hindi needs a Devanagari font (Noto Sans Devanagari / Nirmala UI)
   font_size: 56             # px at 1080p, auto-scaled to the video height
   primary_color: "#FFFFFF"  # Netflix-style: bold white, black outline, soft drop shadow
