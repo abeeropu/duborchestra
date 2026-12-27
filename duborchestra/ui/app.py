@@ -50,6 +50,8 @@ CSS = """
             background: var(--block-background-fill); align-items: stretch; }
 #start-btn { font-size: 16px; font-weight: 700; min-height: 48px; }
 #status-line { min-height: 24px; font-weight: 600; }
+#link-status { min-height: 0; font-size: 13px; }
+#link-status p { margin: 4px 0 0; }
 #update-banner { padding: 8px 14px; border-radius: 10px; border: 1px solid var(--border-color-primary);
     background: var(--block-background-fill); font-size: 14px; }
 #console-box textarea { background: #0b0f17 !important; color: #c9d1d9 !important;
@@ -92,6 +94,14 @@ def _job_env() -> dict:
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     return env
+
+
+def _fetch_command(cfg, url: str) -> list[str]:
+    """Command for one YouTube import (validated URL only). The child updates + installs yt-dlp."""
+    wd = Path(cfg.get("workdir", "work"))
+    if not wd.is_absolute():
+        wd = _project_root() / wd
+    return [sys.executable, "-m", "duborchestra", "fetch", str(url), "--workdir", str(wd)]
 
 
 def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
@@ -155,6 +165,10 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
             box["proc"] = proc
             for line in proc.stdout:
                 q.put(line.rstrip("\r\n"))
+            try:
+                proc.stdout.close()
+            except Exception:  # noqa: BLE001
+                pass
             box["rc"] = proc.wait()
         except Exception as exc:  # noqa: BLE001 - surfaced in the console
             box["error"] = f"{type(exc).__name__}: {exc}"
@@ -233,6 +247,104 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
     )
 
 
+def import_stream(gr, cfg, url):
+    """Generator for the 'Import link' button: yields (console, link_status, video).
+
+    Only YouTube links pass validation (everything else is rejected on the spot); the download
+    itself runs in a `duborchestra fetch` subprocess (update check + yt-dlp install happen there)
+    whose output streams into the terminal console. On success the video preview is filled with
+    the downloaded file, so the normal options + Start dubbing flow continues unchanged.
+    """
+    from ..fetch import LinkRejected, validate_url
+
+    raw = str(url or "").strip()
+    try:
+        canon = validate_url(raw)
+    except LinkRejected as exc:
+        msg = str(exc)
+        yield (gr.update(visible=True, value=f'$ duborchestra fetch "{raw}"\n\n[fetch] rejected: {msg}'),
+               f"**Rejected:** {msg}", gr.update())
+        return
+
+    q: queue.Queue = queue.Queue()
+    box: dict = {}
+
+    def worker() -> None:
+        try:
+            kw = {}
+            if sys.platform == "win32":
+                kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.Popen(
+                _fetch_command(cfg, canon), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
+                env=_job_env(), cwd=str(_project_root()), **kw,
+            )
+            for line in proc.stdout:
+                q.put(line.rstrip("\r\n"))
+            try:
+                proc.stdout.close()
+            except Exception:  # noqa: BLE001
+                pass
+            box["rc"] = proc.wait()
+        except Exception as exc:  # noqa: BLE001 - surfaced in the console
+            box["error"] = f"{type(exc).__name__}: {exc}"
+            box["rc"] = -1
+        finally:
+            q.put(None)
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    lines = [f'$ duborchestra fetch "{canon}"', ""]
+    t0 = time.time()
+    imported = None
+
+    def screen(tail: str = "") -> str:
+        body = "\n".join(lines[-300:])
+        return f"{body}\n{tail}" if tail else body
+
+    yield (gr.update(visible=True, value=screen("▌")), "Fetching from YouTube…", gr.update())
+    last_beat = time.time()
+    while True:
+        try:
+            msg = q.get(timeout=0.2)
+        except queue.Empty:
+            if not t.is_alive() and q.empty():
+                break
+            now = time.time()
+            if now - last_beat >= 1.0:
+                last_beat = now
+                yield (gr.update(value=screen(f"… {now - t0:5.1f}s ▌")), "Fetching from YouTube…", gr.update())
+            continue
+        if msg is None:
+            break
+        lines.append(msg)
+        last_beat = time.time()
+        if msg.startswith("IMPORTED "):
+            imported = msg[len("IMPORTED "):].strip()
+        yield (gr.update(value=screen("▌")), "Fetching from YouTube…", gr.update())
+
+    elapsed = time.time() - t0
+    if "error" in box:
+        lines += ["", f"[error] {box['error']}"]
+        yield (gr.update(value=screen()), f"**Import failed:** {box['error']}", gr.update())
+        return
+    if box.get("rc", 1) != 0 or not imported:
+        lines += ["", f"[error] fetch exited with code {box.get('rc')}"]
+        err_line = next((l for l in reversed(lines) if l.startswith("[fetch] error:")), "")
+        why = err_line.split("[fetch] error:", 1)[-1].strip() if err_line else "see the console for details"
+        yield (gr.update(value=screen()), f"**Import failed:** {why}", gr.update())
+        return
+    info = ""
+    for l in reversed(lines):
+        if l.startswith("[fetch] source "):
+            info = l[len("[fetch] source "):].strip()
+            break
+    lines += ["", f"Imported in {elapsed:.1f}s -> {imported}"]
+    status = (f"**Imported** — {info}. Pick your options and press Start dubbing." if info
+              else "**Imported.** Pick your options and press Start dubbing.")
+    yield (gr.update(value=screen("$ ")), status, gr.update(value=imported))
+
+
 def launch(cfg) -> None:
     import gradio as gr
 
@@ -306,6 +418,11 @@ def launch(cfg) -> None:
     elif last.get("status") in ("needs_manual", "update_available"):
         banner_md = f"**Update available** — {last.get('message', '')}"
 
+    # YouTube link import: YouTube only; on Kaggle the file upload is the advised route
+    link_info = "YouTube links only - Facebook, Instagram, TikTok and other sites are rejected."
+    if hostenv.detect_env() == "kaggle":
+        link_info += " On Kaggle, upload the video file instead (mostly advised: YouTube often blocks datacenter IPs)."
+
     with gr.Blocks(**blocks_kw) as demo:
         with gr.Column(elem_id="hero"):
             gr.Markdown(
@@ -318,6 +435,12 @@ def launch(cfg) -> None:
         with gr.Row(elem_id="dub-card"):
             with gr.Column(scale=6, min_width=320):
                 video_in = gr.Video(label="Upload video", sources=["upload"], height=300)
+                with gr.Row():
+                    link_in = gr.Textbox(label="…or paste a YouTube link", scale=5,
+                                         placeholder="https://www.youtube.com/watch?v=…",
+                                         info=link_info)
+                    link_btn = gr.Button("Import link", scale=1, min_width=110)
+                link_status = gr.Markdown("", elem_id="link-status")
             with gr.Column(scale=5, min_width=300):
                 src = gr.Dropdown(choices=src_choices, value=AUTO_LABEL, label="Video language",
                                   info="Auto = detected by the model")
@@ -360,7 +483,12 @@ def launch(cfg) -> None:
                 srt_out = gr.File(label="Subtitles (SRT)")
                 report_out = gr.Code(label="Timing report", language="json")
 
+        def run_import(url):
+            yield from import_stream(gr, cfg, url)
+
         subs.change(toggle_subs, inputs=subs, outputs=subs_box)
+        link_btn.click(run_import, inputs=link_in, outputs=[term, link_status, video_in])
+        link_in.submit(run_import, inputs=link_in, outputs=[term, link_status, video_in])
         sub_preset.change(apply_preset, inputs=sub_preset,
                           outputs=[sub_color, sub_ocolor, sub_size, sub_outline, sub_shadow])
         btn.click(

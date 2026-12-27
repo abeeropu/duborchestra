@@ -32,6 +32,7 @@ STAGE_SPECS: dict[str, list[tuple[str, str]]] = {
     "asr": [("faster_whisper", "faster-whisper>=1.1")],
     "diarize": [("pyannote.audio", "pyannote.audio>=4.0")],
     "ui": [("gradio", "gradio>=5.0")],
+    "fetch": [("yt_dlp", "yt-dlp")],          # YouTube link import (only YouTube is allowed)
 }
 
 

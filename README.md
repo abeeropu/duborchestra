@@ -195,6 +195,9 @@ duborchestra ui --tunnel off
 # full pipeline
 duborchestra run --input episode.mp4
 
+# import a YouTube video first (YouTube links only; on Kaggle upload the file instead)
+duborchestra fetch "https://www.youtube.com/watch?v=…"
+
 # only one stage, or a range (artifacts are cached)
 duborchestra run -i episode.mp4 --only translate
 duborchestra run -i episode.mp4 --from-stage tts --force
@@ -233,7 +236,7 @@ running** (`ui/hostenv.py` decides, `ui/tunnel.py` opens the tunnel):
 
 The UI flow is the same as HeyGen dubbing:
 
-1. **Upload video** (drag & drop box).
+1. **Upload video** (drag & drop box) — **or paste a YouTube link** into the "…or paste a YouTube link" field and press **Import link** (YouTube only, see "YouTube link import" below).
 2. **Video language** — defaults to **Auto (detect language)**: Whisper detects the source language and the console prints it (e.g. `detected language: tr (98% confidence)`). Pick a language from the dropdown to force one.
 3. **Dub language** — any of the 30 voice-cloned target languages.
 4. **Remove background sound** toggle — ON keeps only the dubbed voices (`render.bed: none`); OFF keeps the original music bed ducked under the dub (`render.bed: original`).
@@ -242,6 +245,39 @@ The UI flow is the same as HeyGen dubbing:
 7. When it finishes, the dubbed video, SRT and timing report appear below.
 
 Lip-sync is on by default (no toggle). Speaker count is always auto-detected (`diarize.num_speakers: null`); there is no speakers option. Each job is cached under `work/job_<timestamp>/` and runs as its own `duborchestra run` process (`job_config.yaml` is written there), so the update check + dependency install happen before the job starts, never during it, and the next job always picks up the newest code.
+
+### YouTube link import (YouTube only)
+
+Next to the upload box there is a **"…or paste a YouTube link"** field + **Import link** button.
+
+- **YouTube only:** `youtube.com`, `m.youtube.com`, `music.youtube.com`, `youtu.be`, `youtube-nocookie.com` — watch, shorts, live, embed links. **Facebook, Instagram, TikTok, X, Vimeo and every other site are rejected** before anything is downloaded. One video per link: playlists, channels and live streams are rejected.
+- **Engine:** [yt-dlp](https://github.com/yt-dlp/yt-dlp) — open-source, local, no API key. Auto-installed before the first import; if a download fails it is updated (`pip install -U yt-dlp`) and retried once, because sites change.
+- **Quality:** the best YouTube serves for that video (`bv*+ba/b`, sorted `res,fps`, merged to mp4 with ffmpeg) — 1080p if that is the top, 1440p/2160p if offered, vertical Shorts stay vertical, fps kept. `import.max_height: 0` = no cap; set e.g. `1080` to cap huge 4K sources.
+- **Flow:** the download runs as `duborchestra fetch <url>` in a subprocess, streams into the console, then fills the video preview — pick options and press Start dubbing as usual. Cached at `<workdir>/imports/<video_id>/source.mp4` (re-importing the same link reuses it; `--force` re-downloads).
+- **On Kaggle, do not use the YouTube link — upload the video file instead (mostly advised).** YouTube often refuses datacenter IPs with *"Sign in to confirm you're not a bot"*; the UI shows that warning on Kaggle and the file-upload route is the reliable one. On a home PC the link works. Same advice for Colab.
+- Errors are translated into plain words in the UI: bot check, private video, age-restricted, members-only, live stream, geo-blocked, unavailable, network error.
+
+```bash
+duborchestra fetch "https://www.youtube.com/watch?v=…" --config config.yaml   # CLI equivalent
+```
+
+### Output keeps the input's shape
+
+No stage scales, crops or pads the picture — whatever geometry goes in comes out:
+
+| Input | Dubbed output |
+|---|---|
+| Vertical 1080×1920 (Shorts / Reels / phone) | **1080×1920**, 9:16 |
+| Horizontal 1920×1080 | **1920×1080**, 16:9 |
+| Phone clip stored landscape with rotation metadata | **upright**, rotation applied, dimensions swapped |
+| 1280×720 / 720×1280 | **1280×720** / **720×1280** |
+| 30 / 29.97 / 60 fps | same fps (`render.fps: null` = keep source) |
+
+- `probe()` reads the display matrix, so the reported size and the subtitle canvas are the real upright frame; subtitle sizes scale with the **short side** (`min(w, h) / 1080`), so a vertical video gets the same text proportion as a horizontal one.
+- Odd widths/heights are rounded down 1 px to an even number (H.264 requirement); anamorphic pixel aspect ratios are kept.
+- Container is always `.mp4` (H.264 yuv420p + AAC 48 kHz mono) — geometry is preserved, the codec is normalised for compatibility.
+- HDR / 10-bit sources are converted to 8-bit SDR without tone mapping — colours may look slightly flatter.
+- 4K sources stay 4K: correct, but slow to re-encode (hours for a long video on 4 vCPUs) — `import.max_height` caps imports if needed.
 
 ### Quick draft without a GPU
 
@@ -272,6 +308,7 @@ tts:
 | `timing.min_video_speed` / `max_video_speed` | default 0.90 / 1.12 |
 | `render.bed` | `original` (duck original track), `demucs` (music-only bed), `none` (voices only — the UI's "Remove background sound") |
 | `lipsync.enabled` | default `true` (no UI toggle); v0.1 logs a notice and delivers the timing-matched dub |
+| `import.max_height` | YouTube import resolution cap: `0` (default) = highest YouTube serves, never downscaled; e.g. `1080` caps 4K sources. Orientation / aspect ratio / fps are always kept as-is |
 | `ui.port` / `inbrowser` | local UI port (7860) and whether to open the browser tab on a desktop |
 | `ui.tunnel` | how the UI is exposed: `auto` (default: browser locally, Colab proxy, cloudflared tunnel on Kaggle, SSH hint on headless) \| `off` \| `cloudflared` \| `share`; env `DUBORCHESTRA_TUNNEL` overrides |
 | `ui.share` | `true` = Gradio share link (public) |
@@ -287,6 +324,7 @@ duborchestra/
 │   ├── hardware.py      GPU vendor/VRAM/compute-cap + torch/llama probes -> per-stage plan, partial offload, wheel_plan
 │   ├── deps.py          auto-install missing stage packages / GPU PyTorch wheel into the venv
 │   ├── update.py        guarded auto-update (git fast-forward + self-check + rollback) + job lock
+│   ├── fetch.py         YouTube-only link import via yt-dlp (URL whitelist, quality pick, plain-word errors)
 │   ├── models.py        Word / AsrSegment / DiarTurn / Line
 │   ├── languages.py     language coverage
 │   ├── pipeline.py      stage runner with caching
@@ -300,6 +338,7 @@ duborchestra/
 ├── tests/
 │   ├── test_core.py     24 unit tests (timing solver, segments, prompt, srt, ass subtitles, routing)
 │   ├── test_update_hardware.py  58 tests (per-stage hardware plans, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel)
+│   ├── test_fetch_format.py     19 tests (YouTube-only whitelist, yt-dlp command + retry, error mapping, rotation-aware probe, subtitle scale, UI import stream)
 │   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed)
 ├── install.sh / install.ps1   one-command setup (venv + deps + config)
 ├── scripts/download_models.py pre-fetch weights + cache report
@@ -313,7 +352,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 82 tests, no GPU
+python -m unittest discover -s tests -v     # 101 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 

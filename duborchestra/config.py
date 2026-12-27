@@ -116,6 +116,9 @@ DEFAULTS: dict = {
         "bold": True,
         "margin_v": 48,
     },
+    "import": {
+        "max_height": 0,         # YouTube import: 0 = highest resolution YouTube offers (no downscale); e.g. 1080 to cap
+    },
     "ui": {
         "port": 7860,
         "share": False,

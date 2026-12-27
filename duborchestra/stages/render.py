@@ -115,6 +115,13 @@ def build_audio(
 
 
 # ------------------------------------------------------------------------ stage
+def subtitle_scale(width: int, height: int) -> float:
+    """Style sizes are authored for 1080p on the SHORT side, so vertical and horizontal videos
+    get the same text proportion (1920x1080 -> 1.0, 1080x1920 -> 1.0, 1280x720 -> 0.667,
+    720x1280 -> 0.667, 3840x2160 -> 2.0)."""
+    return min(int(width or 1920), int(height or 1080)) / 1080.0
+
+
 def run_render(
     input_path: str | Path,
     meta: dict,
@@ -142,7 +149,7 @@ def run_render(
         if subs:
             width = int(meta.get("width") or 1920)
             height = int(meta.get("height") or 1080)
-            scale = height / 1080.0          # style sizes are authored at 1080p
+            scale = subtitle_scale(width, height)   # style sizes are authored at 1080p (short side)
             ass_path = write_ass(
                 subs, out_dir / "dub.ass",
                 width=width, height=height,

@@ -22,8 +22,33 @@ def run(cmd: list[str], capture: bool = False, cwd: str | Path | None = None) ->
     return subprocess.run(cmd, check=True, cwd=cwd)
 
 
+def rotation_of(stream: dict) -> int:
+    """Display rotation (0/90/180/270) of a video stream from the display matrix or the legacy rotate tag."""
+    rot = 0.0
+    for sd in stream.get("side_data_list") or []:
+        if isinstance(sd, dict) and sd.get("rotation") is not None:
+            try:
+                rot = float(sd["rotation"])
+            except (TypeError, ValueError):
+                rot = 0.0
+            break
+    else:
+        tag = (stream.get("tags") or {}).get("rotate")
+        if tag is not None:
+            try:
+                rot = float(tag)
+            except (TypeError, ValueError):
+                rot = 0.0
+    return int(round(rot)) % 360
+
+
 def probe(path: str | Path) -> dict:
-    """Return {duration, width, height, fps, has_video, has_audio, sample_rate}."""
+    """Return {duration, width, height, fps, rotation, has_video, has_audio, sample_rate}.
+
+    width/height are the DISPLAY dimensions: phone videos are often stored landscape with a
+    rotation flag, and ffmpeg auto-rotates them on decode, so the reported size is swapped
+    for 90/270 degree rotations (the size the rendered frames actually have).
+    """
     cmd = [
         bin_path("ffprobe"), "-v", "error", "-print_format", "json",
         "-show_format", "-show_streams", str(path),
@@ -31,15 +56,20 @@ def probe(path: str | Path) -> dict:
     data = json.loads(run(cmd, capture=True).stdout or "{}")
     out = {
         "duration": float((data.get("format") or {}).get("duration") or 0.0),
-        "width": None, "height": None, "fps": None,
+        "width": None, "height": None, "fps": None, "rotation": 0,
         "has_video": False, "has_audio": False, "sample_rate": None,
     }
     for s in data.get("streams", []):
         kind = s.get("codec_type")
         if kind == "video" and not out["has_video"]:
             out["has_video"] = True
-            out["width"] = s.get("width")
-            out["height"] = s.get("height")
+            w, h = s.get("width"), s.get("height")
+            rot = rotation_of(s)
+            out["rotation"] = rot
+            if rot in (90, 270) and w and h:
+                w, h = h, w
+            out["width"] = w
+            out["height"] = h
             rate = s.get("avg_frame_rate") or s.get("r_frame_rate") or "0/1"
             try:
                 n, d = rate.split("/")

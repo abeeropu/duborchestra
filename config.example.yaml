@@ -113,6 +113,10 @@ subtitles:
   bold: true
   margin_v: 48              # distance from the bottom edge (at 1080p)
 
+import:
+  max_height: 0              # YouTube link import: 0 = highest resolution YouTube serves (never downscaled/upscaled)
+                             # set e.g. 1080 to cap very large 4K sources; orientation/aspect/fps always kept as-is
+
 ui:
   port: 7860
   share: false

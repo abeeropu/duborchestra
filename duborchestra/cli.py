@@ -3,8 +3,9 @@
 Plug and play:
     duborchestra                 -> launches the localhost web UI (default command)
     duborchestra run -i ep.mp4   -> run the pipeline
+    duborchestra fetch <url>     -> import a YouTube video into the workdir (YouTube links only)
 
-Before EVERY job (run / ui, and each UI job in its own process) DubOrchestra:
+Before EVERY job (run / ui / fetch, and each UI job in its own process) DubOrchestra:
     1. checks for an update and applies it if safe (skipped while a job is running),
        then re-executes itself on the new code;
     2. pip-installs missing stage dependencies into this venv (opt-out with
@@ -56,6 +57,12 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("--tunnel", choices=("auto", "off", "cloudflared", "share"), default=None,
                    help="how to expose the UI: auto (browser / Colab proxy / cloudflared on Kaggle / hint), "
                         "off (local only), cloudflared (public HTTPS link), share (Gradio share link)")
+
+    f = sub.add_parser("fetch", help="import a YouTube video into the workdir for dubbing (YouTube links only)")
+    f.add_argument("url", help="YouTube video URL (watch / shorts / live / youtu.be)")
+    f.add_argument("--config", "-c", default=None)
+    f.add_argument("--workdir", "-w", default=None)
+    f.add_argument("--force", action="store_true", help="download again even if already imported")
 
     up = sub.add_parser("update", help="update DubOrchestra from its git remote (pulls + reinstalls deps if needed)")
     up.add_argument("--config", "-c", default=None)
@@ -207,6 +214,20 @@ def main(argv: list[str] | None = None) -> int:
         if res.get("status") == "updated":
             print("Restart any running DubOrchestra command to pick up the new code.")
         return 0
+
+    if args.cmd == "fetch":
+        from . import fetch as fetch_mod
+        _before_job(cfg, raw_argv, ["fetch"])
+        wd = Path(cfg.get("workdir", "work"))
+        if not wd.is_absolute():
+            wd = update.project_root() / wd
+        res = fetch_mod.fetch(args.url, wd, log=print, max_height=int(cfg.get("import.max_height", 0) or 0),
+                              force=bool(args.force))
+        if res.get("ok"):
+            print(f"IMPORTED {res['path']}")
+            return 0
+        print(f"[fetch] {res.get('error')}")
+        return 1
 
     if args.cmd == "run":
         stages = _selected_stages(args)
