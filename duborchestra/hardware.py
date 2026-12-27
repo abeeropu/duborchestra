@@ -316,11 +316,31 @@ def resolve(cfg, info: dict | None = None) -> dict:
     if dia_dev == "auto":
         dia_dev = device if (device != "cpu" and mem >= dia_min) else "cpu"
 
-    # TTS: zero-shot clone needs a real GPU with enough memory AND a VoxCPM2 language, else Edge draft
+    # TTS: zero-shot clone. Enough VRAM -> clone on the GPU. A real GPU that is too small for the clone
+    # (VRAM < clone_min) but enough system RAM -> clone on the CPU, weights live in RAM (slow, but the
+    # original voice is kept) instead of Edge draft. Non-VoxCPM2 language / too little RAM -> Edge draft.
     tts = str(cfg.get("tts.backend", "auto") or "auto").strip().lower()
     target = str(cfg.get("target_lang", "hi") or "hi").strip().lower()
+    ram = float(info.get("ram_gb") or 0.0)
+    ram_min = float(cfg.get("hardware.min_ram_clone_gb", 12.0))
+    cpu_clone = bool(cfg.get("tts.cpu_clone", True))
+    tts_dev_cfg = str(cfg.get("tts.device", "auto") or "auto").strip().lower()
+    tts_device = ""
+    gpu_clone = device != "cpu" and mem >= clone_min and clone_supported(target)
+    ram_clone = cpu_clone and clone_supported(target) and ram >= ram_min
     if tts == "auto":
-        tts = "voxcpm" if (device != "cpu" and mem >= clone_min and clone_supported(target)) else "edge"
+        if gpu_clone and tts_dev_cfg != "cpu":
+            tts, tts_device = "voxcpm", device
+        elif tts_dev_cfg == "cpu" and ram_clone:
+            tts, tts_device = "voxcpm", "cpu"                  # explicit opt-in (e.g. CPU-only PC with lots of RAM)
+        elif device != "cpu" and ram_clone:
+            tts, tts_device = "voxcpm", "cpu"                  # GPU too small for the clone -> run it in system RAM
+        else:
+            tts, tts_device = "edge", ""
+    elif tts == "voxcpm":
+        tts_device = "cpu" if tts_dev_cfg == "cpu" else device
+    else:
+        tts_device = ""
 
     # Translator (llama.cpp): its own GPU probe; full or partial layer offload
     llm_ok = bool(llama.get("gpu_offload")) and vendor != "none" and mem > 0
@@ -335,6 +355,7 @@ def resolve(cfg, info: dict | None = None) -> dict:
     cfg.set("asr.compute_type", asr_ct)
     cfg.set("diarize.device", dia_dev)
     cfg.set("tts.backend", tts)
+    cfg.set("tts.device", tts_device)
     cfg.set("translate.n_gpu_layers", layers)
 
     needs_gpu_install = bool(
@@ -343,7 +364,7 @@ def resolve(cfg, info: dict | None = None) -> dict:
     return {
         "device": device, "torch_build": ti.get("build", "cpu"),
         "asr_device": asr_dev, "asr_compute_type": asr_ct, "diarize_device": dia_dev,
-        "tts_backend": tts, "llm_gpu_layers": layers,
+        "tts_backend": tts, "tts_device": tts_device, "llm_gpu_layers": layers,
         "llm_backend": (llama.get("backend", "cpu") if llm_ok else "cpu"), "llm_gpu_offload": llm_ok,
         "vendor": vendor, "gpu_kind": vendor, "gpu_name": gpu.get("name", ""), "vram_gb": vram,
         "compute_cap": gpu.get("compute_cap"), "driver_ok": bool(gpu.get("driver_ok")),
@@ -362,9 +383,12 @@ def describe(p: dict) -> str:
         gpu = f"{p.get('gpu_name') or 'Apple Silicon'} ({p.get('ram_gb', 0):.0f} GB unified)"
     else:
         gpu = f"{p.get('gpu_name') or vendor} ({p.get('vram_gb', 0.0):.1f} GB)"
+    tts_txt = str(p["tts_backend"])
+    if p.get("tts_device") == "cpu" and p.get("device") != "cpu":
+        tts_txt += "(cpu-ram)"
     s = (f"device={p['device']} [{gpu}] | asr={p['asr_device']}/{p['asr_compute_type']} | "
          f"diarize={p['diarize_device']} | translate={p.get('llm_backend', 'cpu')} layers={p['llm_gpu_layers']} | "
-         f"tts={p['tts_backend']}")
+         f"tts={tts_txt}")
     if p.get("fallback"):
         s += " | requested device unavailable -> cpu"
     if p.get("needs_gpu_install"):

@@ -158,6 +158,110 @@ class TestTtsEdgeVoices(unittest.TestCase):
         self.assertEqual(seen["backend"], "voxcpm")
         self.assertNotIn("not a VoxCPM2 clone language", log)
 
+    def _chain(self, tts_cfg: dict):
+        """Run one line with a fake make_backend that fails for every voxcpm attempt except on the CPU."""
+        import wave
+
+        calls = []
+
+        class FakeBackend:
+            def synth(self, text, out_path, ref=None, speaker_index=0):
+                with wave.open(str(out_path), "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(16000)
+                    w.writeframes(b"\x00\x00" * 2400)
+
+        def fake_make(cfg):
+            calls.append((cfg.get("tts.backend"), cfg.get("tts.device")))
+            if cfg.get("tts.backend") == "voxcpm" and cfg.get("tts.device") != "cpu":
+                raise RuntimeError("CUDA out of memory")
+            return FakeBackend()
+
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(tts_mod, "make_backend", fake_make), \
+             contextlib.redirect_stdout(buf):
+            out = tts_mod.run_tts(
+                [{"id": 0, "speaker": "S0", "text": "नमस्ते", "flags": []}], {},
+                Config({"target_lang": "hi", "device": "cuda", "tts": dict(tts_cfg)}),
+                Path(d), Path(d) / "06_tts.json",
+            )
+        return calls, out, buf.getvalue()
+
+    def test_gpu_clone_failure_retries_in_ram_before_edge(self):
+        calls, out, log = self._chain({"backend": "voxcpm", "device": "cuda"})
+        self.assertEqual(calls, [("voxcpm", "cuda"), ("voxcpm", "cpu")])   # GPU OOM -> CPU/RAM clone, no Edge draft
+        self.assertIn("retrying on the CPU in system RAM", log)
+        self.assertNotIn("falling back to edge", log)
+        self.assertGreater(out[0]["audio_dur"], 0)
+
+    def test_clone_failure_everywhere_falls_back_to_edge(self):
+        # the fake fails voxcpm on GPU, then succeeds on CPU -> force the CPU attempt to fail too
+        import wave
+
+        calls = []
+
+        class FakeBackend:
+            def synth(self, text, out_path, ref=None, speaker_index=0):
+                with wave.open(str(out_path), "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(16000)
+                    w.writeframes(b"\x00\x00" * 2400)
+
+        def fake_make(cfg):
+            calls.append((cfg.get("tts.backend"), cfg.get("tts.device")))
+            if cfg.get("tts.backend") == "voxcpm":
+                raise RuntimeError("cannot load")
+            return FakeBackend()
+
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(tts_mod, "make_backend", fake_make), \
+             contextlib.redirect_stdout(buf):
+            out = tts_mod.run_tts(
+                [{"id": 0, "speaker": "S0", "text": "नमस्ते", "flags": []}], {},
+                Config({"target_lang": "hi", "device": "cuda", "tts": {"backend": "voxcpm", "device": "cuda"}}),
+                Path(d), Path(d) / "06_tts.json",
+            )
+        log = buf.getvalue()
+        self.assertEqual(calls, [("voxcpm", "cuda"), ("voxcpm", "cpu"), ("edge", "cpu")])
+        self.assertIn("CPU clone unavailable too", log)
+        self.assertIn("falling back to edge draft voices", log)
+        self.assertGreater(out[0]["audio_dur"], 0)
+
+    def test_cpu_clone_opt_out_skips_the_ram_attempt(self):
+        import wave
+
+        calls = []
+
+        class FakeBackend:
+            def synth(self, text, out_path, ref=None, speaker_index=0):
+                with wave.open(str(out_path), "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(16000)
+                    w.writeframes(b"\x00\x00" * 2400)
+
+        def fake_make(cfg):
+            calls.append((cfg.get("tts.backend"), cfg.get("tts.device")))
+            if cfg.get("tts.backend") == "voxcpm":
+                raise RuntimeError("CUDA out of memory")
+            return FakeBackend()
+
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(tts_mod, "make_backend", fake_make), \
+             contextlib.redirect_stdout(buf):
+            tts_mod.run_tts(
+                [{"id": 0, "speaker": "S0", "text": "नमस्ते", "flags": []}], {},
+                Config({"target_lang": "hi", "device": "cuda",
+                        "tts": {"backend": "voxcpm", "device": "cuda", "cpu_clone": False}}),
+                Path(d), Path(d) / "06_tts.json",
+            )
+        self.assertEqual(calls, [("voxcpm", "cuda"), ("edge", "cuda")])
+
 
 # --------------------------------------------------------------------------- translate (English pass)
 def _items_from(prompt: str) -> list[dict]:

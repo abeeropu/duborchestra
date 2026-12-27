@@ -144,7 +144,7 @@ Optional GPU build for llama.cpp (otherwise it compiles on first install):
 |---|---|---|
 | **Any PC (plug and play)** | `duborchestra` | opens the web UI; auto-update + auto-install + per-stage hardware plan run before each job |
 | **PC with NVIDIA GPU (≥8 GB VRAM)** | `duborchestra run -i ep.mp4` | full clone stack (VoxCPM2 + Hy-MT3-7B) auto-selected |
-| **Old / small NVIDIA (2–6 GB)** | `duborchestra run -i ep.mp4` | GPU ASR + diarize, **partial** translator offload (e.g. 24/28 blocks on 6 GB, 13/28 on 4 GB), Edge draft TTS |
+| **Old / small NVIDIA (2–6 GB)** | `duborchestra run -i ep.mp4` | GPU ASR + diarize, **partial** translator offload (e.g. 24/28 blocks on 6 GB, 13/28 on 4 GB), **VoxCPM2 clone on the CPU in system RAM** (slow, needs ≥ 12 GB RAM), else Edge draft |
 | **AMD / Intel / Apple GPU** | `duborchestra run -i ep.mp4` | llama.cpp on Vulkan/Metal, PyTorch stages on ROCm/XPU/MPS where installed; ASR stays CPU (CTranslate2 limit) |
 | **PC, CPU only (draft)** | `duborchestra run -i ep.mp4` | auto-falls back to Edge-TTS draft + int8 ASR — nothing to configure |
 | **Free Kaggle T4** | open `notebooks/kaggle_runner.ipynb` | upload the repo as a Kaggle dataset, Run all; **Option A** = UI auto-exposed through a public tunnel, **Option B** = headless run |
@@ -163,9 +163,9 @@ A stage only takes a GPU path the probe confirms — everything else stays on CP
 | Card | `device` | ASR | Diarize | Translate (28 blocks) | TTS |
 |---|---|---|---|---|---|
 | NVIDIA ≥ 7.5 GB + CUDA torch | cuda | cuda float16 | cuda | all on GPU (`-1`) | VoxCPM2 clone |
-| NVIDIA 6 GB (GTX 1660, RTX 2060) | cuda | cuda float16 | cuda | partial ~24/28 | Edge draft |
-| NVIDIA 4 GB (GTX 1650, RTX 3050 laptop) | cuda | cuda float16 | cuda | partial ~13/28 | Edge draft |
-| NVIDIA 2 GB (MX250) + CUDA torch | cuda | cuda int8_float16 | cpu | 0 (< 4 blocks not worth it) | Edge draft |
+| NVIDIA 6 GB (GTX 1660, RTX 2060) | cuda | cuda float16 | cuda | partial ~24/28 | VoxCPM2 clone in RAM (CPU) if RAM ≥ 12 GB, else Edge draft |
+| NVIDIA 4 GB (GTX 1650, RTX 3050 laptop) | cuda | cuda float16 | cuda | partial ~13/28 | VoxCPM2 clone in RAM (CPU) if RAM ≥ 12 GB, else Edge draft |
+| NVIDIA 2 GB (MX250) + CUDA torch | cuda | cuda int8_float16 | cpu | 0 (< 4 blocks not worth it) | VoxCPM2 clone in RAM (CPU) if RAM ≥ 12 GB, else Edge draft |
 | NVIDIA, CPU-only torch (e.g. MX250 default) | cpu | cpu int8 | cpu | 0 | Edge draft — `doctor --install-gpu` unlocks the row above |
 | AMD Linux + ROCm torch, ≥ 7.5 GB | cuda | cpu int8 | cuda | all (ROCm/HIP) | VoxCPM2 clone |
 | AMD Windows + CPU torch | cpu | cpu int8 | cpu | all on GPU via Vulkan | Edge draft |
@@ -174,8 +174,9 @@ A stage only takes a GPU path the probe confirms — everything else stays on CP
 | No GPU / CPU-only | cpu | cpu int8 | cpu | 0 | Edge draft |
 
 - **Partial offload**: `n_gpu_layers = (VRAM − reserve) / block_size`; full `-1` only when all blocks + KV cache fit. On this laptop (MX250 2 GB, CPU torch) the plan is `device=cpu | asr=cpu/int8 | diarize=cpu | translate=cpu layers=0 | tts=edge` — identical to the CPU profile; `duborchestra doctor --install-gpu` installs the cu126 torch build to get the 2 GB row.
-- **Clone fallback**: if VoxCPM2 fails to load on a non-CUDA GPU build, TTS drops back to Edge draft instead of failing the job (`tts.fallback_to_edge: true`).
-- Thresholds live under `hardware:` (`min_vram_asr_fp16_gb`, `min_vram_diarize_gb`, `min_vram_clone_gb`, `min_vram_gpu_gb`, `llm_layers/llm_layer_gb/llm_reserve_gb/llm_kv_gb/llm_min_layers`). Any explicit value (`device`, `asr.device`, `asr.compute_type`, `diarize.device`, `tts.backend`, `translate.n_gpu_layers`) always wins over `auto`.
+- **Clone fallback chain**: VoxCPM2 on the GPU → if it cannot start there (e.g. OOM), the clone is retried **on the CPU in system RAM** (`tts.cpu_clone: true`) → if that fails too, Edge draft voices (`tts.fallback_to_edge: true`); the job never dies over TTS.
+- **Small GPUs still get the cloned voice (RAM path)**: PyTorch cannot spill VRAM into RAM the way llama.cpp splits layers (`n_gpu_layers`) — a CUDA tensor is either in VRAM or you get an OOM, and VoxCPM2 is single-device by design (pre-allocated KV caches on its device). So a card below `min_vram_clone_gb` (7.5 GB: 6/4/2 GB cards) runs the clone **on the CPU with the weights in system RAM** when the PC has `hardware.min_ram_clone_gb` (12 GB) or more: same cloned voice, much slower (expect roughly 10–30× realtime → a 20-min video can take hours; the log shows `tts=voxcpm(cpu-ram)`). Set `tts.cpu_clone: false` to get Edge draft instead; CPU-only PCs default to Edge draft and can opt in with `tts.device: cpu`.
+- Thresholds live under `hardware:` (`min_vram_asr_fp16_gb`, `min_vram_diarize_gb`, `min_vram_clone_gb`, `min_ram_clone_gb`, `min_vram_gpu_gb`, `llm_layers/llm_layer_gb/llm_reserve_gb/llm_kv_gb/llm_min_layers`). Any explicit value (`device`, `asr.device`, `asr.compute_type`, `diarize.device`, `tts.backend`, `tts.device`, `tts.cpu_clone`, `translate.n_gpu_layers`) always wins over `auto`.
 - `duborchestra doctor` shows vendor, VRAM, compute capability, driver status, torch build, llama.cpp backend, packages, the plan, and the `gpu fix:` line when a PyTorch wheel would unlock the GPU.
 
 ## Auto-update (guarded, on by default)
@@ -322,7 +323,8 @@ tts:
 |---|---|
 | `source_lang` / `target_lang` | ISO codes, e.g. `tr` → `hi`; `source_lang: auto` lets Whisper detect the language |
 | `device` | `auto` (default) \| `cuda` \| `xpu` \| `mps` \| `cpu` — auto = the PyTorch device the detected GPU build supports, else CPU |
-| `hardware.min_vram_asr_fp16_gb` / `min_vram_diarize_gb` / `min_vram_clone_gb` | per-stage memory thresholds: ASR float16 (4.0), diarize on GPU (3.0), VoxCPM2 clone (7.5) |
+| `hardware.min_vram_asr_fp16_gb` / `min_vram_diarize_gb` / `min_vram_clone_gb` | per-stage memory thresholds: ASR float16 (4.0), diarize on GPU (3.0), VoxCPM2 clone on the card (7.5) |
+| `hardware.min_ram_clone_gb` | system RAM needed to run the VoxCPM2 clone on the CPU when the GPU is below `min_vram_clone_gb` (12.0) |
 | `hardware.min_vram_gpu_gb` | below this VRAM a GPU is not worth the automatic ~2.5 GB PyTorch download (3.0) |
 | `hardware.llm_layers` / `llm_layer_gb` / `llm_reserve_gb` / `llm_kv_gb` / `llm_min_layers` | partial translator offload: 28 blocks × 0.185 GB, 1.5 GB reserve, 1.2 GB KV cache for full fit, min 4 blocks |
 | `deps.auto_install` / `auto_gpu_torch` | auto pip-install missing stage packages / the vendor PyTorch wheel before a job (both `true`; opt out with `DUBORCHESTRA_NO_INSTALL=1`) |
@@ -333,7 +335,8 @@ tts:
 | `translate.glossary` | names/terms to keep exact |
 | `translate.n_gpu_layers` | `auto` (default) → `-1` if all blocks + KV cache fit, else the number of blocks that fit, else `0` (CPU) |
 | `asr.compute_type` | `auto` (default) → `float16` on CUDA, `int8_float16` below 4 GB VRAM, `int8` on CPU |
-| `tts.backend` / `fallback_to_edge` | `auto` (default: `voxcpm` clone with enough GPU memory **and** a VoxCPM2 language, else `edge` draft — Bengali always uses edge) \| `voxcpm` \| `edge`; clone load failure drops to edge |
+| `tts.backend` / `fallback_to_edge` | `auto` (default: `voxcpm` clone — on the GPU when VRAM ≥ 7.5 GB, else on the CPU in system RAM when RAM ≥ 12 GB, else `edge` draft; Bengali always uses edge) \| `voxcpm` \| `edge`; clone failure on GPU → CPU/RAM retry → edge |
+| `tts.device` / `cpu_clone` | `auto` (GPU for the clone) \| `cpu` (force the clone into system RAM, e.g. CPU-only PC with ≥ 12 GB RAM); `cpu_clone: true` = small-GPU RAM fallback on, `false` = Edge draft instead |
 | `tts.edge_voices_by_lang` | optional per-language draft-voice override, e.g. `{bn: ["bn-IN-TanishaaNeural", "bn-IN-BashkarNeural"]}`; built-in locale voices exist for all 31 dub languages (`tts.edge_voices` is only the fallback) |
 | `timing.max_audio_stretch` | default 0.05 (+5%) |
 | `timing.min_video_speed` / `max_video_speed` | default 0.90 / 1.12 |
@@ -379,9 +382,9 @@ duborchestra/
 │       └── tunnel.py    cloudflared quick tunnel: download once, start, parse the public https URL
 ├── tests/
 │   ├── test_core.py     23 unit tests (timing solver, segments, prompt, srt, ass subtitles, routing, config defaults)
-│   ├── test_update_hardware.py  58 tests (per-stage hardware plans, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel)
+│   ├── test_update_hardware.py  59 tests (per-stage hardware plans, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel)
 │   ├── test_fetch_format.py     19 tests (YouTube-only whitelist, yt-dlp command + retry, error mapping, rotation-aware probe, subtitle scale, UI import stream)
-│   ├── test_languages_subtitles.py  32 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, SRT-file vs burn render modes, UI subtitle options)
+│   ├── test_languages_subtitles.py  35 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, SRT-file vs burn render modes, UI subtitle options)
 │   ├── test_universal.py        36 tests (5-6 min sentence-pause planning: longest pause wins, short breaths skipped, hard max, stub tail absorbed, hard-cut fallback; silence detection; real cut + stitch; SpeakerBank identity + degradation; speaker bank in segments/tts; UniversalDubber chunk/stitch/merged SRT/resume/force/partial-stage run; force or new input re-cuts pieces; --no-chunk)
 │   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed; burns subtitles, then SRT-file mode)
 ├── install.sh / install.ps1   one-command setup (venv + deps + config)
@@ -396,7 +399,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 168 tests, no GPU
+python -m unittest discover -s tests -v     # 172 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 

@@ -16,7 +16,8 @@ DEFAULTS: dict = {
     "hardware": {
         "min_vram_asr_fp16_gb": 4.0,  # below this VRAM, GPU ASR uses int8_float16 instead of float16
         "min_vram_diarize_gb": 3.0,   # below this memory, diarization stays on CPU
-        "min_vram_clone_gb": 7.5,     # below this memory, voice cloning auto-falls back to edge draft TTS
+        "min_vram_clone_gb": 7.5,     # below this memory, the clone does not fit on the GPU (see tts.cpu_clone)
+        "min_ram_clone_gb": 12.0,     # system RAM needed to run the VoxCPM2 clone on the CPU (small-GPU fallback)
         "min_vram_gpu_gb": 3.0,       # below this, a GPU is not worth a 2.5 GB PyTorch download (auto-install)
         "llm_layers": 28,             # Hy-MT3-7B blocks (for partial GPU offload)
         "llm_layer_gb": 0.185,        # ~VRAM per block at Q4_K_M
@@ -73,8 +74,10 @@ DEFAULTS: dict = {
         "keep_latin": "proper nouns, brand names, English tech terms",
     },
     "tts": {
-        "backend": "auto",       # auto -> voxcpm (clone) with enough GPU memory, else edge (draft) | voxcpm | edge
-        "fallback_to_edge": True,  # if the clone model fails to load on this GPU build, drop back to edge draft
+        "backend": "auto",       # auto -> voxcpm (clone) on GPU, or on CPU/RAM when the GPU is too small | voxcpm | edge
+        "device": "auto",        # auto -> the GPU for the clone, "cpu" -> force the clone to run in system RAM (slow)
+        "cpu_clone": True,       # GPU below min_vram_clone_gb but RAM >= min_ram_clone_gb -> clone on the CPU instead of edge draft
+        "fallback_to_edge": True,  # if the clone cannot start on the GPU or on the CPU, drop back to edge draft
         "model": "openbmb/VoxCPM2",
         "cfg_value": 2.0,
         "inference_timesteps": 10,

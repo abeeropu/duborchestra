@@ -70,7 +70,9 @@ class TestHardwareProfile(unittest.TestCase):
 
     def test_nvidia_6gb_partial_llm(self):
         p = hardware.resolve(Config(), _info("nvidia", 6.0, cc="7.5", tdev="cuda", build="cuda", llama=True))
-        self.assertEqual(p["tts_backend"], "edge")          # 6 GB < 7.5 GB clone threshold
+        # 6 GB < 7.5 GB: the clone does not fit on the card -> it runs on the CPU in system RAM (16 GB here)
+        self.assertEqual((p["tts_backend"], p["tts_device"]), ("voxcpm", "cpu"))
+        self.assertIn("tts=voxcpm(cpu-ram)", hardware.describe(p))
         self.assertEqual(p["asr_compute_type"], "float16")
         self.assertGreater(p["llm_gpu_layers"], 15)         # partial offload (~24 of 28 blocks)
         self.assertLess(p["llm_gpu_layers"], 28)
@@ -81,14 +83,41 @@ class TestHardwareProfile(unittest.TestCase):
         self.assertEqual(p["asr_compute_type"], "float16")
         self.assertGreater(p["llm_gpu_layers"], 8)          # ~13 of 28 blocks
         self.assertLess(p["llm_gpu_layers"], 20)
-        self.assertEqual(p["tts_backend"], "edge")
+        self.assertEqual((p["tts_backend"], p["tts_device"]), ("voxcpm", "cpu"))   # clone in RAM, not Edge draft
 
     def test_nvidia_2gb_pascal(self):
         p = hardware.resolve(Config(), _info("nvidia", 2.0, cc="6.1", tdev="cuda", build="cuda", llama=True))
         self.assertEqual(p["device"], "cuda")
         self.assertEqual(p["asr_compute_type"], "int8_float16")
-        self.assertEqual(p["tts_backend"], "edge")
+        self.assertEqual((p["tts_backend"], p["tts_device"]), ("voxcpm", "cpu"))   # clone in RAM, not Edge draft
         self.assertEqual(p["llm_gpu_layers"], 0)            # < llm_min_layers -> not worth offloading
+
+    def test_clone_in_system_ram_when_gpu_is_too_small(self):
+        # 6 GB card + 16 GB RAM: clone on the CPU (weights in RAM) instead of Edge draft
+        p = hardware.resolve(Config(), _info("nvidia", 6.0, cc="7.5", tdev="cuda", build="cuda", llama=True, ram=16.0))
+        self.assertEqual((p["tts_backend"], p["tts_device"]), ("voxcpm", "cpu"))
+        # not enough system RAM for the CPU clone -> Edge draft
+        p2 = hardware.resolve(Config(), _info("nvidia", 6.0, cc="7.5", tdev="cuda", build="cuda", llama=True, ram=8.0))
+        self.assertEqual(p2["tts_backend"], "edge")
+        # opted out -> Edge draft even with plenty of RAM
+        p3 = hardware.resolve(Config({"tts": {"cpu_clone": False}}),
+                              _info("nvidia", 6.0, cc="7.5", tdev="cuda", build="cuda", llama=True, ram=32.0))
+        self.assertEqual(p3["tts_backend"], "edge")
+        # big GPU always clones on the card, never on the CPU
+        p4 = hardware.resolve(Config(), _info("nvidia", 12.0, cc="8.6", tdev="cuda", build="cuda", llama=True, ram=32.0))
+        self.assertEqual((p4["tts_backend"], p4["tts_device"]), ("voxcpm", "cuda"))
+        # CPU-only PC: Edge draft by default; CPU clone only when explicitly asked (tts.device: cpu)
+        self.assertEqual(hardware.resolve(Config(), _info(ram=32.0))["tts_backend"], "edge")
+        p6 = hardware.resolve(Config({"tts": {"device": "cpu"}}), _info(ram=32.0))
+        self.assertEqual((p6["tts_backend"], p6["tts_device"]), ("voxcpm", "cpu"))
+        # Bengali has no VoxCPM2 voice -> never cloned, not even in RAM
+        p7 = hardware.resolve(Config({"target_lang": "bn"}),
+                              _info("nvidia", 6.0, cc="7.5", tdev="cuda", build="cuda", llama=True, ram=32.0))
+        self.assertEqual(p7["tts_backend"], "edge")
+        # explicit tts.device: cpu on a big GPU forces the RAM clone
+        p8 = hardware.resolve(Config({"tts": {"device": "cpu"}}),
+                              _info("nvidia", 12.0, cc="8.6", tdev="cuda", build="cuda", llama=True, ram=16.0))
+        self.assertEqual((p8["tts_backend"], p8["tts_device"]), ("voxcpm", "cpu"))
 
     def test_nvidia_with_cpu_torch_needs_gpu_install(self):
         p = hardware.resolve(Config(), _info("nvidia", 6.0, cc="7.5", tdev="cpu", build="cpu", llama=False))

@@ -72,15 +72,21 @@ def _run_async(coro):
 
 
 class VoxCPMBackend:
-    """VoxCPM2 (Apache-2.0): zero-shot cloning, 30 languages, 48 kHz, ~8 GB VRAM."""
+    """VoxCPM2 (Apache-2.0): zero-shot cloning, 30 languages, 48 kHz, ~8 GB VRAM - or system RAM on the CPU."""
 
     def __init__(self, cfg):
         from voxcpm import VoxCPM
 
         self.cfg = cfg
-        self.model = VoxCPM.from_pretrained(cfg.get("tts.model", "openbmb/VoxCPM2"), load_denoiser=False)
+        dev = str(cfg.get("tts.device", "auto") or "auto").strip().lower()
+        if dev in ("", "auto"):
+            dev = str(cfg.get("device", "cpu") or "cpu").strip().lower()
+        self.device = dev
+        # voxcpm accepts cpu / cuda / mps explicitly; anything else (xpu) lets it pick, then .to() below
+        load_dev = "cuda" if dev.startswith("cuda") else (dev if dev in ("cpu", "mps") else None)
+        self.model = VoxCPM.from_pretrained(cfg.get("tts.model", "openbmb/VoxCPM2"), load_denoiser=False,
+                                            device=load_dev)
         self.sr = int(getattr(getattr(self.model, "tts_model", None), "sample_rate", 48000))
-        dev = str(cfg.get("device", "cpu") or "cpu").strip().lower()
         if dev in ("cuda", "xpu", "mps") and hasattr(self.model, "to"):
             try:
                 self.model.to(dev)          # best effort: some builds pick the device themselves
@@ -180,14 +186,27 @@ def run_tts(lines: list[dict], refs: dict, cfg, workdir: Path, out_path: str | P
         cfg = _cfg_with(cfg, "tts.backend", "edge")
     try:
         backend = make_backend(cfg)
-    except Exception as exc:  # noqa: BLE001 - clone model cannot load on this GPU build -> edge draft
-        if str(cfg.get("tts.backend", "auto")) == "voxcpm" and bool(cfg.get("tts.fallback_to_edge", True)):
-            print(f"[tts] voice clone unavailable on this machine ({type(exc).__name__}: {exc}); "
-                  f"falling back to edge draft voices")
-            cfg = _cfg_with(cfg, "tts.backend", "edge")
-            backend = make_backend(cfg)
-        else:
-            raise
+    except Exception as exc:  # noqa: BLE001 - clone could not start on the chosen device
+        backend = None
+        clone = str(cfg.get("tts.backend", "auto")) == "voxcpm"
+        cur_dev = str(cfg.get("tts.device", "") or cfg.get("device", "")).strip().lower()
+        if clone and bool(cfg.get("tts.cpu_clone", True)) and cur_dev != "cpu":
+            # PyTorch cannot spill VRAM to RAM like llama.cpp: either the model fits on the card or it does
+            # not. The RAM path is running the clone on the CPU (weights in system RAM) - slow, keeps the voice.
+            print(f"[tts] voice clone could not start on {cur_dev or 'the GPU'} ({type(exc).__name__}: {exc}); "
+                  f"retrying on the CPU in system RAM - slower, but the cloned voice is kept")
+            try:
+                cfg = _cfg_with(cfg, "tts.device", "cpu")
+                backend = make_backend(cfg)
+            except Exception as exc2:  # noqa: BLE001
+                print(f"[tts] CPU clone unavailable too ({type(exc2).__name__}: {exc2})")
+        if backend is None:
+            if clone and bool(cfg.get("tts.fallback_to_edge", True)):
+                print("[tts] voice clone unavailable on this machine; falling back to edge draft voices")
+                cfg = _cfg_with(cfg, "tts.backend", "edge")
+                backend = make_backend(cfg)
+            else:
+                raise exc
     speakers = sorted({ln["speaker"] for ln in lines})
     spk_index = speaker_indices(speakers)
 
