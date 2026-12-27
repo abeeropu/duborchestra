@@ -1,0 +1,21 @@
+services:
+  duborchestra:
+    build: .
+    image: duborchestra:latest
+    ports:
+      - "7860:7860"
+    volumes:
+      - ./work:/work
+      - hf_cache:/models
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  hf_cache:

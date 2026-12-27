@@ -1,0 +1,21 @@
+# Core (always needed)
+numpy>=1.24
+pyyaml>=6.0
+requests>=2.31
+
+# --- Stage backends (install what you need) ---
+# ASR: Turkish + 98 more languages
+faster-whisper>=1.1
+# Diarization: who spoke when (accept the model license on Hugging Face first)
+pyannote.audio>=4.0
+# Translation: Hy-MT3-7B GGUF in-process (Apache-2.0, 102 languages)
+llama-cpp-python>=0.3
+# Voice cloning TTS: VoxCPM2 (Apache-2.0, 30 languages, ~8 GB VRAM)
+voxcpm
+soundfile
+# Draft / CPU voice (no cloning) for quick previews
+edge-tts>=7.0
+# Optional: shot detection for shot-aware lip-sync routing
+scenedetect>=0.6
+# UI
+gradio>=5.0

@@ -1,0 +1,329 @@
+"""Gradio UI (localhost): HeyGen-style dubbing flow.
+
+    upload video -> video language (Auto by default) -> dub language
+    -> "Remove background sound" toggle -> Subtitles (None / dub / original + style)
+    -> Start -> terminal-style live console -> final video + SRT + timing report
+
+Lip-sync is on by default (no toggle); speaker count is always auto-detected.
+Run with:  duborchestra ui -c config.yaml     (opens http://127.0.0.1:7860)
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import queue
+import re
+import threading
+import time
+from pathlib import Path
+
+from .. import update
+from ..languages import VOXCPM2_LANGS, WHISPER_LANG_NAMES, WHISPER_LANGS
+from ..pipeline import Pipeline
+
+AUTO_LABEL = "Auto (detect language)"
+
+# Subtitle dropdown label -> cfg value
+SUB_LANG_MAP = {"None": "none", "Dub language": "target", "Original language": "source"}
+SUB_LANG_REVERSE = {v: k for k, v in SUB_LANG_MAP.items()}
+
+# Style presets (Netflix-style = bold white, black outline, soft drop shadow, bottom centre)
+SUB_PRESETS: dict[str, dict] = {
+    "Netflix": {"color": "#FFFFFF", "outline_color": "#000000", "size": 56, "outline": 3.0, "shadow": 2.0},
+    "Classic yellow": {"color": "#FFE600", "outline_color": "#000000", "size": 56, "outline": 3.0, "shadow": 1.5},
+    "Bold": {"color": "#FFFFFF", "outline_color": "#000000", "size": 68, "outline": 4.0, "shadow": 0.0},
+    "Minimal": {"color": "#FFFFFF", "outline_color": "#000000", "size": 48, "outline": 1.0, "shadow": 0.0},
+}
+SUB_FONTS = ["Noto Sans", "Noto Sans Devanagari", "Arial", "Segoe UI", "Roboto", "DejaVu Sans"]
+
+CSS = """
+.gradio-container { max-width: 1100px !important; margin: 0 auto !important; }
+#hero h1 { font-size: 32px; font-weight: 800; letter-spacing: -0.5px; margin-bottom: 2px; }
+#hero p { color: var(--body-text-color-subdued); margin-top: 0; }
+#dub-card { gap: 18px; padding: 18px; border-radius: 18px; border: 1px solid var(--border-color-primary);
+            background: var(--block-background-fill); align-items: stretch; }
+#start-btn { font-size: 16px; font-weight: 700; min-height: 48px; }
+#status-line { min-height: 24px; font-weight: 600; }
+#update-banner { padding: 8px 14px; border-radius: 10px; border: 1px solid var(--border-color-primary);
+    background: var(--block-background-fill); font-size: 14px; }
+#console-box textarea { background: #0b0f17 !important; color: #c9d1d9 !important;
+    font-family: "Cascadia Code", "JetBrains Mono", Consolas, "Courier New", monospace !important;
+    font-size: 13px !important; line-height: 1.55 !important; padding: 14px 16px !important;
+    border-radius: 12px !important; border: 1px solid #1f2937 !important; white-space: pre; }
+.switch input[type="checkbox"] { -webkit-appearance: none; appearance: none; width: 46px; height: 26px;
+    border-radius: 13px; background: #94a3b8; position: relative; cursor: pointer; transition: background .2s;
+    flex: none; margin: 0; border: none; }
+.switch input[type="checkbox"]:checked { background: #16a34a; }
+.switch input[type="checkbox"]::after { content: ""; position: absolute; top: 3px; left: 3px; width: 20px;
+    height: 20px; border-radius: 50%; background: #fff; transition: left .2s; }
+.switch input[type="checkbox"]:checked::after { left: 23px; }
+input[type="color"] { border: 1px solid var(--border-color-primary) !important; border-radius: 6px !important; }
+"""
+
+
+def _as_path(video) -> str | None:
+    """gr.Video gives a filepath (older versions: tuple / dict). Normalise to a path string."""
+    if not video:
+        return None
+    if isinstance(video, dict):
+        video = video.get("video") or video.get("path") or video.get("name")
+    elif isinstance(video, (tuple, list)):
+        video = video[0]
+    return str(video) if video else None
+
+
+def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
+    """Generator driving one dubbing job: yields (console, status, video, srt, report, result_row)."""
+    opts = opts or {}
+    path = _as_path(video)
+    if not path:
+        raise gr.Error("Upload a video first.")
+
+    c = copy.deepcopy(cfg)
+    c.set("source_lang", "auto" if str(src).startswith("Auto") else str(src).split(" ")[0])
+    c.set("target_lang", str(tgt).split(" ")[0])
+    c.set("diarize.num_speakers", None)          # speakers are always auto-detected
+    c.set("workdir", str(Path(c.get("workdir", "work")) / f"job_{time.strftime('%Y%m%d_%H%M%S')}"))
+
+    # "Remove background sound": ON -> dubbed voices only (no bed); OFF -> keep the config bed.
+    c.set("render.bed", "none" if opts.get("remove_bg") else cfg.get("render.bed", "original"))
+
+    # Subtitles: none (default) | target (dub language) | source (original language) + style.
+    sub_lang = str(opts.get("subs_lang") or cfg.get("subtitles.language", "none") or "none").lower()
+    if sub_lang not in ("none", "target", "source"):
+        sub_lang = "none"
+    c.set("subtitles.language", sub_lang)
+    if opts.get("subs_font"):
+        c.set("subtitles.font", str(opts["subs_font"]))
+    for key, okey in (("subtitles.primary_color", "subs_color"),
+                      ("subtitles.outline_color", "subs_outline_color")):
+        if opts.get(okey):
+            c.set(key, str(opts[okey]))
+    for key, okey in (("subtitles.font_size", "subs_size"), ("subtitles.outline", "subs_outline"),
+                      ("subtitles.shadow", "subs_shadow")):
+        if opts.get(okey) is not None:
+            c.set(key, float(opts[okey]))
+
+    q: queue.Queue = queue.Queue()
+    box: dict = {}
+
+    def log(msg) -> None:
+        q.put(str(msg))
+
+    def worker() -> None:
+        try:
+            pipe = Pipeline(c, path, log=log)
+            box["pipe"] = pipe
+            pipe.run()
+        except Exception as exc:  # noqa: BLE001 - surfaced in the console
+            box["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            q.put(None)
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+
+    lines = [
+        f'$ duborchestra run --input "{Path(path).name}" --source {c.get("source_lang")} '
+        f'--target {c.get("target_lang")} --remove-bg {str(bool(opts.get("remove_bg"))).lower()} '
+        f'--subtitles {c.get("subtitles.language")}',
+        "",
+    ]
+    t0 = time.time()
+
+    def screen(tail: str = "") -> str:
+        body = "\n".join(lines[-300:])
+        return f"{body}\n{tail}" if tail else body
+
+    def status_text() -> str:
+        for ln in reversed(lines):
+            m = re.match(r"\[(\d+)/(\d+)\] run\s+(\w+)", ln)
+            if m:
+                return f"Stage {m.group(1)}/{m.group(2)} · **{m.group(3)}** — working…"
+        return "Starting…"
+
+    idle = (gr.update(), gr.update(), gr.update(), gr.update())
+    yield (gr.update(visible=True, value=screen("▌")), "Starting…", *idle)
+
+    last_beat = time.time()
+    while True:
+        try:
+            msg = q.get(timeout=0.2)
+        except queue.Empty:
+            if not t.is_alive() and q.empty():
+                break
+            now = time.time()
+            if now - last_beat >= 1.0:
+                last_beat = now
+                yield (gr.update(value=screen(f"… {now - t0:5.1f}s ▌")), status_text(), *idle)
+            continue
+        if msg is None:
+            break
+        lines.append(msg)
+        last_beat = time.time()
+        yield (gr.update(value=screen("▌")), status_text(), *idle)
+
+    elapsed = time.time() - t0
+    if "error" in box:
+        lines.append("")
+        lines.append(f"[error] {box['error']}")
+        yield (gr.update(value=screen()), f"Failed after {elapsed:.1f}s — see console.", *idle)
+        return
+
+    pipe = box["pipe"]
+    out_dir = pipe.workdir / "09_render"
+    final, srt = out_dir / "final.mp4", out_dir / "dub.srt"
+    summary = json.loads((out_dir / "timing_report.json").read_text(encoding="utf-8")).get("summary", {})
+    lines.append("")
+    lines.append(f"Done in {elapsed:.1f}s -> {final}")
+    yield (
+        gr.update(value=screen("$ ")),
+        f"Done in {elapsed:.1f}s — **{summary.get('lines', '?')} lines**, "
+        f"{summary.get('needs_review', 0)} flagged for review.",
+        str(final),
+        str(srt),
+        json.dumps(summary, indent=2),
+        gr.update(visible=True),
+    )
+
+
+def launch(cfg) -> None:
+    import gradio as gr
+
+    src_choices = [AUTO_LABEL] + [f"{c} - {WHISPER_LANG_NAMES.get(c, c)}" for c in WHISPER_LANGS]
+    tgt_choices = [f"{c} - {name}" for c, name in VOXCPM2_LANGS.items()]
+    tgt_code = cfg.get("target_lang", "hi")
+    tgt_default = f"{tgt_code} - {VOXCPM2_LANGS.get(tgt_code, '')}".strip(" -")
+    if tgt_default not in tgt_choices:
+        tgt_default = tgt_choices[0]
+
+    def apply_preset(name):
+        p = SUB_PRESETS.get(str(name), SUB_PRESETS["Netflix"])
+        return (
+            gr.update(value=p["color"]),
+            gr.update(value=p["outline_color"]),
+            gr.update(value=p["size"]),
+            gr.update(value=p["outline"]),
+            gr.update(value=p["shadow"]),
+        )
+
+    def toggle_subs(value):
+        return gr.update(visible=str(value) != "None")
+
+    def run_job(video, src, tgt, remove_bg, subs, sub_font, sub_color, sub_ocolor,
+                sub_size, sub_outline, sub_shadow):
+        opts = {
+            "remove_bg": bool(remove_bg),
+            "subs_lang": SUB_LANG_MAP.get(str(subs), "none"),
+            "subs_font": sub_font,
+            "subs_color": sub_color,
+            "subs_outline_color": sub_ocolor,
+            "subs_size": sub_size,
+            "subs_outline": sub_outline,
+            "subs_shadow": sub_shadow,
+        }
+        yield from job_stream(gr, cfg, video, src, tgt, opts)
+
+    try:
+        theme = gr.themes.Soft(primary_hue="emerald", neutral_hue="slate")
+    except Exception:  # noqa: BLE001 - older gradio themes
+        theme = None
+
+    # Gradio 6 moved theme/css from Blocks() to launch() and dropped show_api; stay compatible with both.
+    try:
+        gr_major = int(str(gr.__version__).split(".")[0])
+    except Exception:  # noqa: BLE001
+        gr_major = 5
+    blocks_kw: dict = {"title": "DubOrchestra"}
+    launch_kw: dict = {
+        "server_name": "0.0.0.0",
+        "server_port": int(cfg.get("ui.port", 7860)),
+        "share": bool(cfg.get("ui.share", False)),
+        "inbrowser": bool(cfg.get("ui.inbrowser", True)),
+    }
+    if gr_major >= 6:
+        launch_kw.update({"theme": theme, "css": CSS})
+    else:
+        blocks_kw.update({"theme": theme, "css": CSS})
+        launch_kw["show_api"] = False
+
+    sub_default_lang = SUB_LANG_REVERSE.get(str(cfg.get("subtitles.language", "none") or "none").lower(), "None")
+    sub_font_default = str(cfg.get("subtitles.font", "Noto Sans"))
+    if sub_font_default not in SUB_FONTS:
+        SUB_FONTS.append(sub_font_default)
+
+    # update banner (result of the guarded auto-update that ran before the UI started)
+    last = update.get_last_result() or {}
+    banner_md = ""
+    if last.get("applied"):
+        banner_md = f"**Updated** — {last.get('message', '')}"
+    elif last.get("status") in ("needs_manual", "update_available"):
+        banner_md = f"**Update available** — {last.get('message', '')}"
+
+    with gr.Blocks(**blocks_kw) as demo:
+        with gr.Column(elem_id="hero"):
+            gr.Markdown(
+                "# DubOrchestra\n"
+                "Open-source video dubbing — clones every speaker's voice, bends the video to the audio, no API."
+            )
+            if banner_md:
+                gr.Markdown(banner_md, elem_id="update-banner")
+
+        with gr.Row(elem_id="dub-card"):
+            with gr.Column(scale=6, min_width=320):
+                video_in = gr.Video(label="Upload video", sources=["upload"], height=300)
+            with gr.Column(scale=5, min_width=300):
+                src = gr.Dropdown(choices=src_choices, value=AUTO_LABEL, label="Video language",
+                                  info="Auto = detected by the model")
+                tgt = gr.Dropdown(choices=tgt_choices, value=tgt_default, label="Dub language")
+                remove_bg = gr.Checkbox(
+                    value=str(cfg.get("render.bed", "original")) == "none",
+                    label="Remove background sound",
+                    info="Keep only the dubbed voices — strips music and noise",
+                    elem_classes="switch",
+                )
+                subs = gr.Dropdown(
+                    choices=list(SUB_LANG_MAP), value=sub_default_lang, label="Subtitles",
+                    info="Burn subtitles into the video — None by default",
+                )
+                with gr.Group(visible=sub_default_lang != "None") as subs_box:
+                    sub_preset = gr.Dropdown(choices=list(SUB_PRESETS), value="Netflix", label="Subtitle style")
+                    sub_font = gr.Dropdown(choices=SUB_FONTS, value=sub_font_default, label="Font")
+                    with gr.Row():
+                        sub_color = gr.ColorPicker(value=str(cfg.get("subtitles.primary_color", "#FFFFFF")),
+                                                   label="Text color")
+                        sub_ocolor = gr.ColorPicker(value=str(cfg.get("subtitles.outline_color", "#000000")),
+                                                    label="Outline color")
+                    sub_size = gr.Slider(24, 96, value=float(cfg.get("subtitles.font_size", 56)), step=2,
+                                         label="Font size (at 1080p)")
+                    with gr.Row():
+                        sub_outline = gr.Slider(0, 8, value=float(cfg.get("subtitles.outline", 3)), step=0.5,
+                                                label="Outline width")
+                        sub_shadow = gr.Slider(0, 8, value=float(cfg.get("subtitles.shadow", 2)), step=0.5,
+                                               label="Shadow")
+                btn = gr.Button("Start dubbing", variant="primary", elem_id="start-btn")
+
+        status = gr.Markdown("", elem_id="status-line")
+        term = gr.Textbox(show_label=False, lines=14, max_lines=14, interactive=False, visible=False,
+                          container=False, elem_id="console-box")
+
+        with gr.Row(visible=False) as result_row:
+            with gr.Column(scale=6, min_width=320):
+                video_out = gr.Video(label="Dubbed video", interactive=False, height=300)
+            with gr.Column(scale=5, min_width=300):
+                srt_out = gr.File(label="Subtitles (SRT)")
+                report_out = gr.Code(label="Timing report", language="json")
+
+        subs.change(toggle_subs, inputs=subs, outputs=subs_box)
+        sub_preset.change(apply_preset, inputs=sub_preset,
+                          outputs=[sub_color, sub_ocolor, sub_size, sub_outline, sub_shadow])
+        btn.click(
+            run_job,
+            inputs=[video_in, src, tgt, remove_bg, subs, sub_font, sub_color, sub_ocolor,
+                    sub_size, sub_outline, sub_shadow],
+            outputs=[term, status, video_out, srt_out, report_out, result_row],
+        )
+
+    demo.queue()
+    demo.launch(**launch_kw)

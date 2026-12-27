@@ -1,0 +1,245 @@
+"""Pure-Python unit tests for the DubOrchestra core (no GPU, no model downloads).
+
+Run:  python -m unittest discover -s tests -v   (from the duborchestra/ folder)
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from duborchestra.config import Config  # noqa: E402
+from duborchestra.languages import VOXCPM2_LANGS, WHISPER_LANGS, summary  # noqa: E402
+from duborchestra.stages.align import solve_timeline  # noqa: E402
+from duborchestra.stages.lipsync import is_talking_shot, shot_speaker_map  # noqa: E402
+from duborchestra.stages.segments import build_lines, dominant_speaker  # noqa: E402
+from duborchestra.stages.translate import budget_chars, build_prompt, parse_json_array  # noqa: E402
+from duborchestra.utils.srt import fmt_ts, write_srt  # noqa: E402
+
+TIMING = {"min_gap": 0.12, "max_audio_stretch": 0.05, "max_video_speed": 1.12, "min_video_speed": 0.90}
+
+
+def line(i, speaker, start, end, dur, text="x", translation="y"):
+    return {"id": i, "speaker": speaker, "start": start, "end": end, "text": text,
+            "translation": translation, "audio_path": "", "audio_dur": dur, "flags": []}
+
+
+class TestTimingSolver(unittest.TestCase):
+    def test_line_fits_slot(self):
+        tl = solve_timeline([line(0, "S0", 1.0, 4.0, 2.9)], [{"start": 0, "end": 10}], TIMING)
+        ln, shot = tl["lines"][0], tl["shots"][0]
+        self.assertAlmostEqual(ln["new_start"], 1.0, places=3)
+        self.assertAlmostEqual(ln["new_end"], 3.9, places=3)
+        self.assertEqual(ln["audio_speed"], 1.0)
+        self.assertEqual(shot["speed"], 1.0)
+        self.assertAlmostEqual(tl["total_new"], 10.0, places=3)
+        self.assertEqual(tl["summary"]["needs_review"], 0)
+
+    def test_pause_absorbs_overflow(self):
+        lines = [line(0, "S0", 1.0, 4.0, 3.1), line(1, "S1", 4.5, 7.0, 2.0)]
+        tl = solve_timeline(lines, [{"start": 0, "end": 10}], TIMING)
+        self.assertEqual(tl["lines"][0]["audio_speed"], 1.0)
+        self.assertAlmostEqual(tl["lines"][1]["new_start"], 4.5, places=3)
+        self.assertEqual(tl["shots"][0]["speed"], 1.0)
+
+    def test_micro_stretch_then_ripple(self):
+        lines = [line(0, "S0", 1.0, 4.0, 3.6), line(1, "S1", 4.5, 7.0, 2.0)]
+        tl = solve_timeline(lines, [{"start": 0, "end": 10}], TIMING)
+        l0, l1 = tl["lines"]
+        self.assertAlmostEqual(l0["audio_speed"], 1.05, places=4)      # capped at +5%
+        self.assertIn("stretched", l0["flags"])
+        self.assertIn("needs_rewrite", l0["flags"])                    # needed more than +5%
+        self.assertIn("pushed_after_stretch", l0["flags"])
+        new_dur = 3.6 / 1.05
+        self.assertAlmostEqual(l0["new_end"] - l0["new_start"], new_dur, places=2)
+        overflow = new_dur - (4.5 - 0.12 - 1.0)
+        self.assertAlmostEqual(l1["new_start"], 4.5 + overflow, places=2)   # ripple pushed it
+        shot = tl["shots"][0]
+        self.assertAlmostEqual(shot["new_end"], 10.0 + overflow, places=2)
+        self.assertLess(shot["speed"], 1.0)
+        self.assertIn("retimed", shot["flags"])
+
+    def test_shot_flagged_when_video_cannot_bend_enough(self):
+        lines = [line(0, "S0", 0.5, 2.0, 4.0)]
+        shots = [{"start": 0, "end": 3}, {"start": 3, "end": 10}]
+        tl = solve_timeline(lines, shots, TIMING)
+        s0 = tl["shots"][0]
+        self.assertLess(s0["speed"], 0.90)
+        self.assertIn("video_too_slow", s0["flags"])
+        # 1 line flagged needs_rewrite + 1 shot flagged video_too_slow
+        self.assertEqual(tl["summary"]["needs_review"], 2)
+
+    def test_short_line_keeps_natural_pause(self):
+        tl = solve_timeline([line(0, "S0", 1.0, 4.0, 1.0)], [{"start": 0, "end": 10}], TIMING)
+        self.assertAlmostEqual(tl["lines"][0]["new_end"], 2.0, places=3)
+        self.assertAlmostEqual(tl["total_new"], 10.0, places=3)
+
+    def test_ripple_crosses_shot_boundary(self):
+        lines = [line(0, "S0", 0.5, 1.0, 4.5), line(1, "S1", 4.2, 6.0, 1.5)]
+        shots = [{"start": 0, "end": 4}, {"start": 4, "end": 8}]
+        tl = solve_timeline(lines, shots, TIMING)
+        l0, l1 = tl["lines"]
+        s0, s1 = tl["shots"]
+        overflow = 4.5 / 1.05 - (4.0 - 0.12 - 0.5)          # what the +5% stretch could not absorb
+        self.assertAlmostEqual(overflow, 0.9057, places=3)
+        # the shot boundary moves with the ripple, and the two shots stay glued together
+        self.assertAlmostEqual(s0["new_end"], s1["new_start"], places=3)
+        self.assertAlmostEqual(s0["new_end"], 4.0 + overflow, places=2)
+        self.assertIn("video_too_slow", s0["flags"])           # 4 s shot stretched to ~4.9 s
+        self.assertAlmostEqual(s1["new_end"], 8.0 + overflow, places=2)
+        self.assertEqual(s1["speed"], 1.0)                     # second shot was long enough
+        self.assertAlmostEqual(l1["new_start"], 4.2 + overflow, places=2)
+        self.assertGreaterEqual(l1["new_start"] - l0["new_end"], 0.12 - 1e-6)   # min gap kept
+
+
+class TestSegments(unittest.TestCase):
+    def test_dominant_speaker_and_merge(self):
+        turns = [{"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"},
+                 {"start": 5.0, "end": 10.0, "speaker": "SPEAKER_01"}]
+        self.assertEqual(dominant_speaker(0.5, 2.0, turns), "SPEAKER_00")
+        self.assertEqual(dominant_speaker(5.2, 8.0, turns), "SPEAKER_01")
+        asr = [
+            {"id": 0, "start": 0.2, "end": 2.0, "text": "Merhaba"},
+            {"id": 1, "start": 2.1, "end": 4.0, "text": "nasilsin"},
+            {"id": 2, "start": 4.2, "end": 4.5, "text": "evet"},      # too short -> dropped
+            {"id": 3, "start": 5.5, "end": 7.5, "text": "Iyiyim"},
+        ]
+        lines = build_lines(asr, turns, Config())
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["speaker"], "SPEAKER_00")
+        self.assertEqual(lines[0]["text"], "Merhaba nasilsin")
+        self.assertEqual(lines[1]["speaker"], "SPEAKER_01")
+        self.assertEqual([ln["id"] for ln in lines], [0, 1])
+
+
+class TestTranslateHelpers(unittest.TestCase):
+    def test_budget(self):
+        cfg = Config()
+        self.assertEqual(budget_chars(2.0, cfg), int(round(2.0 * 15.0 * 1.08)))
+
+    def test_parse_fenced_json(self):
+        out = '```json\n[{"id": 1, "text": "नमस्ते"}, {"id": 2, "text": "कैसे हो"}]\n```'
+        arr = parse_json_array(out)
+        self.assertEqual(arr[1]["text"], "कैसे हो")
+
+    def test_parse_garbage_raises(self):
+        with self.assertRaises(ValueError):
+            parse_json_array("sorry I cannot do that")
+
+    def test_prompt_has_rules_and_json(self):
+        cfg = Config({"source_lang": "tr", "target_lang": "hi"})
+        p = build_prompt([{"id": 0, "start": 1.0, "end": 3.0, "text": "Merhaba"}], cfg)
+        self.assertIn("Turkish to Hindi", p)
+        self.assertIn("max_chars", p)
+        self.assertIn("Merhaba", p)
+
+
+class TestSrtAndRouting(unittest.TestCase):
+    def test_fmt_ts(self):
+        self.assertEqual(fmt_ts(3725.5), "01:02:05,500")
+        self.assertEqual(fmt_ts(0), "00:00:00,000")
+
+    def test_write_srt(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "a.srt"
+            write_srt([{"new_start": 1.0, "new_end": 2.5, "translation": "नमस्ते"}], p)
+            txt = p.read_text(encoding="utf-8")
+            self.assertIn("00:00:01,000 --> 00:00:02,500", txt)
+            self.assertIn("नमस्ते", txt)
+
+    def test_shot_speaker_map_and_gate(self):
+        shots = [{"orig_start": 0, "orig_end": 5}, {"orig_start": 5, "orig_end": 10}, {"orig_start": 10, "orig_end": 15}]
+        turns = [{"start": 0, "end": 5, "speaker": "S0"}, {"start": 5, "end": 6, "speaker": "S1"},
+                 {"start": 11, "end": 15, "speaker": "S0"}]
+        m = shot_speaker_map(shots, turns)
+        self.assertEqual(m[0]["speaker"], "S0")
+        self.assertAlmostEqual(m[0]["talk_ratio"], 1.0)
+        self.assertTrue(is_talking_shot(m[0]))
+        self.assertFalse(is_talking_shot(m[1]))     # cutaway / reaction shot -> skip lip-sync
+        self.assertTrue(is_talking_shot(m[2]))
+
+
+class TestLanguages(unittest.TestCase):
+    def test_counts(self):
+        self.assertEqual(len(WHISPER_LANGS), 99)
+        self.assertEqual(len(VOXCPM2_LANGS), 30)
+        self.assertIn("hi", VOXCPM2_LANGS)
+        self.assertIn("tr", VOXCPM2_LANGS)
+        self.assertIn("tr", WHISPER_LANGS)
+        self.assertIn("99", summary())
+
+
+class TestAutoDetect(unittest.TestCase):
+    def test_resolve_language(self):
+        from duborchestra.stages.asr import resolve_language
+        self.assertIsNone(resolve_language(Config()))                          # default: auto
+        self.assertIsNone(resolve_language(Config({"source_lang": "auto"})))
+        self.assertIsNone(resolve_language(Config({"source_lang": "Automatic"})))
+        self.assertEqual(resolve_language(Config({"source_lang": "tr"})), "tr")
+
+    def test_defaults_auto(self):
+        cfg = Config()
+        self.assertIsNone(cfg.get("diarize.num_speakers"))   # speakers always auto-detected by default
+        self.assertEqual(cfg.get("source_lang"), "auto")
+
+    def test_lang_names_cover_all_whisper_langs(self):
+        from duborchestra.languages import WHISPER_LANG_NAMES
+        from duborchestra.stages.translate import lang_name
+        self.assertEqual(set(WHISPER_LANG_NAMES), set(WHISPER_LANGS))
+        self.assertEqual(lang_name("sr"), "Serbian")
+        cfg = Config({"source_lang": "sr", "target_lang": "hi"})
+        self.assertIn("Serbian to Hindi", build_prompt([{"id": 0, "start": 0.0, "end": 2.0, "text": "Zdravo"}], cfg))
+
+    def test_pipeline_skip_log(self):
+        from duborchestra.pipeline import Pipeline
+        with tempfile.TemporaryDirectory() as d:
+            logs = []
+            pipe = Pipeline(Config({"workdir": d}), "dummy.mp4", log=logs.append)
+            pipe.art("extract").write_text("{}", encoding="utf-8")
+            pipe.run_stage("extract")
+            self.assertEqual(logs, ["[1/9] skip extract (cached)"])
+
+
+class TestSubtitles(unittest.TestCase):
+    def test_ass_color_bgr(self):
+        from duborchestra.utils.ass import ass_color
+        self.assertEqual(ass_color("#FFFFFF"), "&H00FFFFFF")
+        self.assertEqual(ass_color("#FFE600"), "&H0000E6FF")          # RGB -> BGR
+        self.assertEqual(ass_color("#000000", alpha=0x80), "&H80000000")
+
+    def test_fmt_ass_ts(self):
+        from duborchestra.utils.ass import fmt_ass_ts
+        self.assertEqual(fmt_ass_ts(3725.5), "1:02:05.50")
+        self.assertEqual(fmt_ass_ts(0), "0:00:00.00")
+
+    def test_subtitle_text_selection(self):
+        from duborchestra.utils.ass import subtitle_lines
+        lines = [{"new_start": 1.0, "new_end": 2.5, "translation": "नमस्ते", "text": "Merhaba"}]
+        self.assertEqual(subtitle_lines(lines, "target")[0]["text"], "नमस्ते")
+        self.assertEqual(subtitle_lines(lines, "source")[0]["text"], "Merhaba")
+        self.assertEqual(subtitle_lines(lines, "none"), [])
+
+    def test_write_ass(self):
+        from duborchestra.utils.ass import write_ass
+        lines = [{"start": 1.0, "end": 2.5, "text": "नमस्ते {x}\nदो"}]
+        with tempfile.TemporaryDirectory() as d:
+            p = write_ass(lines, Path(d) / "a.ass", width=1920, height=1080, font="Noto Sans", font_size=56)
+            txt = p.read_text(encoding="utf-8")
+            self.assertIn("PlayResY: 1080", txt)
+            self.assertIn("Style: Default,Noto Sans,56,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3.0,2.0,2,40,40,48,1", txt)
+            self.assertIn("Dialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,नमस्ते (x)\\Nदो", txt)
+
+    def test_config_defaults(self):
+        cfg = Config()
+        self.assertTrue(cfg.get("lipsync.enabled"))        # lip-sync is on by default, no UI toggle
+        self.assertEqual(cfg.get("subtitles.language"), "none")
+        self.assertEqual(cfg.get("render.bed"), "original")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

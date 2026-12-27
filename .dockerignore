@@ -1,0 +1,10 @@
+.venv/
+work/
+config.yaml
+__pycache__/
+*.pyc
+.pytest_cache/
+.git/
+notebooks/
+tests/
+*.egg-info/

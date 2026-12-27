@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "duborchestra"
+version = "0.1.0"
+description = "Open, fully local dubbing orchestrator: any-language video in, voice-cloned dub with matched timing (and optional shot-aware lip-sync) out."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.24",
+  "pyyaml>=6.0",
+  "requests>=2.31",
+]
+
+[project.optional-dependencies]
+asr = ["faster-whisper>=1.1"]
+diarize = ["pyannote.audio>=4.0"]
+translate = ["llama-cpp-python>=0.3"]
+tts = ["voxcpm", "soundfile"]
+draft = ["edge-tts>=7.0"]
+shots = ["scenedetect>=0.6"]
+ui = ["gradio>=5.0"]
+
+[project.scripts]
+duborchestra = "duborchestra.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["duborchestra*"]

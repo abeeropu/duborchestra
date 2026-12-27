@@ -1,0 +1,105 @@
+# DubOrchestra configuration
+# Copy to config.yaml and edit. Every stage caches its output in `workdir`.
+
+source_lang: auto          # ISO 639-1, or "auto" = Whisper detects the language
+target_lang: hi            # ISO 639-1 target language (Hy-MT3 + VoxCPM2)
+device: auto               # auto | cuda | cpu  (auto = chosen from the detected hardware)
+workdir: work
+
+hardware:
+  min_vram_clone_gb: 7.5   # below this VRAM, voice cloning auto-falls back to edge draft TTS
+  min_vram_llm_gb: 5.5     # below this VRAM, the translation LLM runs on CPU
+
+update:
+  mode: auto               # auto (guarded: only safe fast-forwards) | notify | off
+  channel: stable          # stable = latest release tag (falls back to branch) | main
+  interval_hours: 24
+  remote: origin
+
+asr:
+  backend: faster-whisper
+  model: large-v3-turbo    # large-v3-turbo | large-v3 | medium ...
+  compute_type: auto       # auto -> float16 on CUDA, int8 on CPU (int8_float16 below 4 GB VRAM)
+  vad_filter: true
+  beam_size: 5
+
+diarize:
+  backend: pyannote
+  model: pyannote/speaker-diarization-community-1
+  num_speakers: null       # null = auto-detect (recommended); set 2/3 only if auto gets it wrong
+  hf_token: null           # or export HF_TOKEN
+
+segments:
+  min_line_seconds: 0.5
+  max_line_seconds: 14.0
+  merge_gap: 0.25          # merge consecutive words of the same speaker if gap <= this
+
+translate:
+  backend: llama_cpp        # llama_cpp | llama_server | identity (debug)
+  hf_repo: tencent/Hy-MT3-7B-GGUF
+  hf_file: "*Q4_K_M.gguf"
+  model_path: null          # local .gguf path overrides hf_repo/hf_file
+  base_url: http://127.0.0.1:8080/v1   # used by llama_server backend (still local!)
+  n_ctx: 8192
+  n_gpu_layers: auto       # auto -> -1 (full GPU offload) with enough VRAM, else 0 (CPU)
+  temperature: 0.3
+  top_p: 0.6
+  top_k: 20
+  repeat_penalty: 1.05
+  batch_size: 8
+  chars_per_sec: 15.0       # natural Hindi narration pace (Devanagari chars/sec)
+  budget_tolerance: 0.08    # allow +8% over the duration budget
+  glossary: {}              # e.g. {"Kanal": "Kanal", "Beşiktaş": "बेसिक्टाश"}
+  keep_latin: "proper nouns, brand names, English tech terms"
+
+tts:
+  backend: auto             # auto -> voxcpm (clone) with enough VRAM, else edge (draft) | voxcpm | edge
+  model: openbmb/VoxCPM2
+  cfg_value: 2.0
+  inference_timesteps: 10
+  seed: 42
+  ref_min_seconds: 8        # auto-extracted speaker reference clip window
+  ref_max_seconds: 20
+  edge_voices: ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural", "hi-IN-SwaraNeural"]
+
+shots:
+  detect: true              # PySceneDetect camera-cut detection
+  min_shot_seconds: 0.6
+  threshold: 27.0           # scene cut threshold
+
+timing:
+  min_gap: 0.12             # minimum silence between lines (s)
+  max_audio_stretch: 0.05   # never speed TTS audio more than +5%
+  max_video_speed: 1.12     # never speed video above 1.12x
+  min_video_speed: 0.90     # never slow video below 0.90x (flag for QA instead)
+
+render:
+  fps: null                 # null = keep source fps
+  crf: 18
+  preset: fast
+  bed: original             # none | original | demucs
+  bed_volume: 0.30          # music bed gain under the dub
+  audio_sr: 48000
+  burn_subtitles: false
+
+lipsync:
+  enabled: true             # default ON (no UI toggle); MuseTalk engine lands in v0.2
+  engine: musetalk          # musetalk | latentsync
+  asd_gate: true            # only sync when the on-screen face is the speaker
+  min_shot_seconds: 0.6
+
+subtitles:
+  language: none            # none | target (dub language) | source (original language)
+  font: "Noto Sans"         # Hindi needs a Devanagari font (Noto Sans Devanagari / Nirmala UI)
+  font_size: 56             # px at 1080p, auto-scaled to the video height
+  primary_color: "#FFFFFF"  # Netflix-style: bold white, black outline, soft drop shadow
+  outline_color: "#000000"
+  outline: 3.0
+  shadow: 2.0
+  bold: true
+  margin_v: 48              # distance from the bottom edge (at 1080p)
+
+ui:
+  port: 7860
+  share: false
+  inbrowser: true            # open the localhost UI in your browser on launch

@@ -1,0 +1,152 @@
+"""Config loading: YAML file deep-merged over built-in defaults, dot-path access."""
+
+from __future__ import annotations
+
+import copy
+import os
+from pathlib import Path
+
+import yaml
+
+DEFAULTS: dict = {
+    "source_lang": "auto",   # ISO 639-1, or "auto" = let Whisper detect it
+    "target_lang": "hi",
+    "device": "auto",        # auto | cuda | cpu  (auto = picked from the detected hardware)
+    "workdir": "work",
+    "hardware": {
+        "min_vram_clone_gb": 7.5,   # below this VRAM, voice cloning auto-falls back to edge draft TTS
+        "min_vram_llm_gb": 5.5,     # below this VRAM, the translation LLM runs on CPU
+    },
+    "update": {
+        "mode": "auto",             # auto (guarded) | notify | off
+        "channel": "stable",        # stable = latest release tag (falls back to branch) | main
+        "interval_hours": 24,
+        "remote": "origin",
+    },
+    "asr": {
+        "backend": "faster-whisper",
+        "model": "large-v3-turbo",
+        "compute_type": "auto",     # auto -> float16 on CUDA, int8 on CPU (int8_float16 on <4 GB VRAM)
+        "vad_filter": True,
+        "beam_size": 5,
+    },
+    "diarize": {
+        "backend": "pyannote",
+        "model": "pyannote/speaker-diarization-community-1",
+        "num_speakers": None,   # None = auto-detect; set 2/3 only if auto gets it wrong
+        "hf_token": None,
+    },
+    "segments": {
+        "min_line_seconds": 0.5,
+        "max_line_seconds": 14.0,
+        "merge_gap": 0.25,
+    },
+    "translate": {
+        "backend": "llama_cpp",
+        "hf_repo": "tencent/Hy-MT3-7B-GGUF",
+        "hf_file": "*Q4_K_M.gguf",
+        "model_path": None,
+        "base_url": "http://127.0.0.1:8080/v1",
+        "n_ctx": 8192,
+        "n_gpu_layers": "auto",   # auto -> -1 (full offload) with enough VRAM, else 0 (CPU)
+        "temperature": 0.3,
+        "top_p": 0.6,
+        "top_k": 20,
+        "repeat_penalty": 1.05,
+        "batch_size": 8,
+        "chars_per_sec": 15.0,
+        "budget_tolerance": 0.08,
+        "glossary": {},
+        "keep_latin": "proper nouns, brand names, English tech terms",
+    },
+    "tts": {
+        "backend": "auto",       # auto -> voxcpm (clone) with enough VRAM, else edge (draft) | voxcpm | edge
+        "model": "openbmb/VoxCPM2",
+        "cfg_value": 2.0,
+        "inference_timesteps": 10,
+        "seed": 42,
+        "ref_min_seconds": 8,
+        "ref_max_seconds": 20,
+        "edge_voices": ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"],
+    },
+    "shots": {"detect": True, "min_shot_seconds": 0.6, "threshold": 27.0},
+    "timing": {
+        "min_gap": 0.12,
+        "max_audio_stretch": 0.05,
+        "max_video_speed": 1.12,
+        "min_video_speed": 0.90,
+    },
+    "render": {
+        "fps": None,
+        "crf": 18,
+        "preset": "fast",
+        "bed": "original",
+        "bed_volume": 0.30,
+        "audio_sr": 48000,
+        "burn_subtitles": False,
+    },
+    "lipsync": {
+        "enabled": True,         # default ON; engine lands in v0.2 (v0.1 logs a notice and skips)
+        "engine": "musetalk",
+        "asd_gate": True,
+        "min_shot_seconds": 0.6,
+    },
+    "subtitles": {
+        "language": "none",      # none | target (dub language) | source (original language)
+        "font": "Noto Sans",
+        "font_size": 56,         # px at 1080p, auto-scaled to the video height
+        "primary_color": "#FFFFFF",
+        "outline_color": "#000000",
+        "outline": 3.0,
+        "shadow": 2.0,
+        "bold": True,
+        "margin_v": 48,
+    },
+    "ui": {"port": 7860, "share": False, "inbrowser": True},
+}
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+class Config:
+    def __init__(self, data: dict | None = None):
+        self.data = _deep_merge(DEFAULTS, data or {})
+
+    @classmethod
+    def load(cls, path: str | os.PathLike | None = None) -> "Config":
+        if path is None:
+            return cls()
+        p = Path(path)
+        if not p.exists():
+            raise FileNotFoundError(f"config not found: {p}")
+        with open(p, "r", encoding="utf-8") as f:
+            return cls(yaml.safe_load(f) or {})
+
+    def get(self, path: str, default=None):
+        cur = self.data
+        for part in path.split("."):
+            if not isinstance(cur, dict) or part not in cur:
+                return default
+            cur = cur[part]
+        return cur
+
+    def set(self, path: str, value) -> None:
+        parts = path.split(".")
+        cur = self.data
+        for p in parts[:-1]:
+            cur = cur.setdefault(p, {})
+        cur[parts[-1]] = value
+
+    def resolve_paths(self, base: str | os.PathLike) -> None:
+        """Make workdir absolute relative to `base` if it is relative."""
+        wd = Path(self.get("workdir", "work"))
+        if not wd.is_absolute():
+            self.set("workdir", str(Path(base) / wd))
