@@ -25,6 +25,7 @@ import yaml
 
 from .. import update
 from ..languages import VOXCPM2_LANGS, WHISPER_LANG_NAMES, WHISPER_LANGS
+from . import hostenv, tunnel
 
 AUTO_LABEL = "Auto (detect language)"
 
@@ -370,4 +371,128 @@ def launch(cfg) -> None:
         )
 
     demo.queue()
-    demo.launch(**launch_kw)
+    _serve(demo, cfg, launch_kw)
+
+
+# ---------------------------------------------------------------------------
+# Auto-exposure: make the UI show up wherever DubOrchestra is started.
+#   local   -> open the browser tab (inbrowser)
+#   colab   -> Colab port-proxy window (no tunnel, private)
+#   kaggle  -> public cloudflared quick tunnel (fallback: Gradio share, then hint)
+#   remote  -> SSH-forward / RunPod hint (or tunnel when asked)
+# ---------------------------------------------------------------------------
+
+def exposure(cfg) -> tuple[str, str, int]:
+    """(env_kind, plan, port). DUBORCHESTRA_TUNNEL env overrides ui.tunnel; ui.share:true = share mode."""
+    env_kind = hostenv.detect_env()
+    mode = str(os.environ.get("DUBORCHESTRA_TUNNEL") or cfg.get("ui.tunnel", "auto") or "auto").strip().lower()
+    if cfg.get("ui.share") and mode == "auto":
+        mode = "share"
+    return env_kind, hostenv.expose_plan(env_kind, mode), int(cfg.get("ui.port", 7860))
+
+
+def _banner(lines: list[str]) -> str:
+    bar = "=" * 68
+    body = "\n".join([bar, *[f"  {ln}" if ln else "" for ln in lines], bar])
+    print(body, flush=True)
+    return body
+
+
+def _tunnel_banner(url: str) -> str:
+    return _banner([
+        "DubOrchestra UI is live - open this in your browser:",
+        "",
+        f"    {url}",
+        "",
+        "Public link: anyone who has it can open the UI while this process runs.",
+        "The link is random and dies when you stop this cell / terminal.",
+    ])
+
+
+def _keep_alive(note: str = "") -> None:
+    """Block the current cell/terminal while the UI server thread is running."""
+    if note:
+        print(note, flush=True)
+    try:
+        while True:
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        print("\n[ui] stopped.", flush=True)
+
+
+def _start_tunnel(port: int, workdir) -> str | None:
+    print("[ui] starting a public tunnel (cloudflared quick tunnel, no account needed)...", flush=True)
+    url, _proc = tunnel.start_quick_tunnel(port, workdir, log=print)
+    if url:
+        _tunnel_banner(url)
+    return url
+
+
+def _share_fallback(demo, launch_kw: dict) -> bool:
+    """Tunnel failed: close the non-blocking server and relaunch with a Gradio share link (blocking)."""
+    try:
+        demo.close()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        kw = {k: v for k, v in launch_kw.items() if k not in ("inbrowser", "prevent_thread_lock")}
+        kw.update({"share": True, "inbrowser": False})
+        print("[ui] requesting a Gradio share link (fallback)...", flush=True)
+        demo.launch(**kw)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"[ui] share link unavailable ({exc})", flush=True)
+        return False
+
+
+def _serve(demo, cfg, launch_kw: dict) -> None:
+    env_kind, plan, port = exposure(cfg)
+    workdir = cfg.get("workdir", "work") or "work"
+    local_url = f"http://127.0.0.1:{port}"
+    print(f"[ui] host={env_kind}  exposure={plan}  local={local_url}", flush=True)
+
+    if plan == "browser":
+        demo.launch(**launch_kw)              # opens the local browser tab (ui.inbrowser)
+        return
+
+    if plan == "hint":
+        print(hostenv.remote_hint(port), flush=True)
+        demo.launch(**dict(launch_kw, inbrowser=False, share=False))
+        return
+
+    if plan == "share":
+        kw = dict(launch_kw, share=True, prevent_thread_lock=True,
+                  inbrowser=(env_kind == "local" and bool(cfg.get("ui.inbrowser", True))))
+        demo.launch(**kw)
+        url = getattr(demo, "share_url", None)
+        if url:
+            _tunnel_banner(url)
+        else:
+            print("[ui] Gradio did not return a share link - see the log above.", flush=True)
+        _keep_alive("[ui] keep this cell / terminal running while you use the UI (Ctrl+C to stop).")
+        return
+
+    # Non-blocking launch first: the server is up before we spend time on a tunnel.
+    kw = dict(launch_kw, inbrowser=False, share=False, prevent_thread_lock=True)
+    demo.launch(**kw)
+
+    if plan == "colab-window":
+        try:
+            from google.colab import output as colab_output  # type: ignore
+            colab_output.serve_kernel_port_as_window(port)
+            print(f"[ui] Colab proxy window opened - the UI is in the new browser tab ({local_url}).", flush=True)
+            _keep_alive("[ui] keep this cell running while you use the UI (Ctrl+C to stop).")
+            return
+        except Exception as exc:  # noqa: BLE001
+            print(f"[ui] Colab proxy unavailable ({exc}) - trying a public tunnel instead", flush=True)
+
+    if _start_tunnel(port, workdir):
+        _keep_alive("[ui] keep this cell / terminal running while you use the UI (Ctrl+C to stop).")
+        return
+
+    print("[ui] tunnel failed - falling back to a Gradio share link...", flush=True)
+    if _share_fallback(demo, launch_kw):
+        return
+
+    print(hostenv.remote_hint(port), flush=True)
+    _keep_alive("[ui] no public link available; the UI is still running on this host (Ctrl+C to stop).")

@@ -451,6 +451,206 @@ class TestCliPlugAndPlay(unittest.TestCase):
     def test_doctor_runs(self):
         self.assertEqual(cli.doctor(Config()), 0)
 
+    def test_ui_tunnel_flag_sets_config(self):
+        seen = {}
+        with mock.patch.object(cli, "_before_job", lambda cfg, argv, stages, log=print: None), \
+             mock.patch("duborchestra.ui.app.launch", lambda cfg: seen.setdefault("cfg", cfg)):
+            rc = cli.main(["ui", "--tunnel", "off", "--port", "7999"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen["cfg"].get("ui.tunnel"), "off")
+        self.assertEqual(seen["cfg"].get("ui.port"), 7999)
+        self.assertEqual(cli.build_parser().parse_args(["ui", "--tunnel", "cloudflared"]).tunnel, "cloudflared")
+
+
+class TestHostEnv(unittest.TestCase):
+    def test_detect_env_kinds(self):
+        from duborchestra.ui import hostenv
+        self.assertEqual(hostenv.detect_env({"COLAB_RELEASE_TAG": "2026"}, "linux"), "colab")
+        self.assertEqual(hostenv.detect_env({"COLAB_GPU": "1"}, "linux"), "colab")
+        self.assertEqual(hostenv.detect_env({"KAGGLE_KERNEL_RUN_TYPE": "Interactive"}, "linux"), "kaggle")
+        self.assertEqual(hostenv.detect_env({"KAGGLE_URL_BASE": "x"}, "linux"), "kaggle")
+        self.assertEqual(hostenv.detect_env({}, "win32"), "local")
+        self.assertEqual(hostenv.detect_env({}, "darwin"), "local")
+        self.assertEqual(hostenv.detect_env({"DISPLAY": ":0"}, "linux"), "local")
+        self.assertEqual(hostenv.detect_env({}, "linux"), "remote")
+        # SSH into a desktop still counts as remote (no browser on the other end)
+        self.assertEqual(hostenv.detect_env({"SSH_CONNECTION": "1 2 3 4", "DISPLAY": ":0"}, "linux"), "remote")
+        self.assertEqual(hostenv.detect_env({"SSH_CONNECTION": "1 2 3 4"}, "win32"), "remote")
+        # Colab/Kaggle win over everything
+        self.assertEqual(hostenv.detect_env({"KAGGLE_KERNEL_RUN_TYPE": "x", "SSH_TTY": "/dev/pts/0"}, "linux"), "kaggle")
+
+    def test_expose_plan_auto(self):
+        from duborchestra.ui import hostenv
+        self.assertEqual(hostenv.expose_plan("local"), "browser")
+        self.assertEqual(hostenv.expose_plan("colab"), "colab-window")
+        self.assertEqual(hostenv.expose_plan("kaggle"), "tunnel")
+        self.assertEqual(hostenv.expose_plan("remote"), "hint")
+        self.assertEqual(hostenv.expose_plan("local", "auto"), "browser")
+
+    def test_expose_plan_overrides(self):
+        from duborchestra.ui import hostenv
+        for mode in ("cloudflared", "tunnel", "on", "yes", "true", "1", "CLOUDFLARED"):
+            for env in hostenv.ENVS:
+                self.assertEqual(hostenv.expose_plan(env, mode), "tunnel", (env, mode))
+        for env in hostenv.ENVS:
+            self.assertEqual(hostenv.expose_plan(env, "share"), "share")
+            self.assertEqual(hostenv.expose_plan(env, "off"), "hint" if env in ("kaggle", "remote") else
+                             ("colab-window" if env == "colab" else "browser"))
+
+    def test_runpod_url_and_hint(self):
+        from duborchestra.ui import hostenv
+        self.assertIsNone(hostenv.runpod_url(7860, {}))
+        self.assertEqual(hostenv.runpod_url(7860, {"RUNPOD_POD_ID": "abc123"}), "https://abc123-7860.proxy.runpod.net")
+        hint = hostenv.remote_hint(7860, {})
+        self.assertIn("0.0.0.0:7860", hint)
+        self.assertIn("ssh -L 7860:127.0.0.1:7860", hint)
+        self.assertIn("--tunnel cloudflared", hint)
+        self.assertIn("-p 7860:7860", hint)
+        self.assertNotIn("RunPod", hint)
+        self.assertIn("https://abc123-7860.proxy.runpod.net", hostenv.remote_hint(7860, {"RUNPOD_POD_ID": "abc123"}))
+
+    def test_app_exposure_matrix(self):
+        from duborchestra.ui import app
+        clean = {k: v for k, v in os.environ.items()
+                 if k not in ("COLAB_RELEASE_TAG", "COLAB_GPU", "KAGGLE_KERNEL_RUN_TYPE", "KAGGLE_URL_BASE",
+                              "DUBORCHESTRA_TUNNEL", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")}
+        with mock.patch.dict(os.environ, {**clean, "KAGGLE_KERNEL_RUN_TYPE": "Interactive"}, clear=True):
+            self.assertEqual(app.exposure(Config()), ("kaggle", "tunnel", 7860))
+            self.assertEqual(app.exposure(Config({"ui": {"tunnel": "off"}})), ("kaggle", "hint", 7860))
+            self.assertEqual(app.exposure(Config({"ui": {"share": True}})), ("kaggle", "share", 7860))
+            self.assertEqual(app.exposure(Config({"ui": {"tunnel": "share"}})), ("kaggle", "share", 7860))
+        with mock.patch.dict(os.environ, {**clean, "KAGGLE_KERNEL_RUN_TYPE": "Interactive",
+                                          "DUBORCHESTRA_TUNNEL": "cloudflared"}, clear=True):
+            self.assertEqual(app.exposure(Config({"ui": {"tunnel": "off"}}))[1], "tunnel")
+        with mock.patch.dict(os.environ, {**clean, "COLAB_RELEASE_TAG": "2026"}, clear=True):
+            self.assertEqual(app.exposure(Config({"ui": {"port": 7000}})), ("colab", "colab-window", 7000))
+        with mock.patch.dict(os.environ, {**clean, "SSH_CONNECTION": "1 2 3 4"}, clear=True):
+            self.assertEqual(app.exposure(Config()), ("remote", "hint", 7860))
+            self.assertEqual(app.exposure(Config({"ui": {"tunnel": "cloudflared"}})), ("remote", "tunnel", 7860))
+
+
+class TestTunnel(unittest.TestCase):
+    def test_download_url(self):
+        from duborchestra.ui import tunnel
+        self.assertTrue(tunnel.download_url("win32", "AMD64").endswith("cloudflared-windows-amd64.exe"))
+        self.assertTrue(tunnel.download_url("linux", "x86_64").endswith("cloudflared-linux-amd64"))
+        self.assertTrue(tunnel.download_url("linux", "aarch64").endswith("cloudflared-linux-arm64"))
+        self.assertTrue(tunnel.download_url("Linux", "arm64").endswith("cloudflared-linux-arm64"))
+        self.assertIsNone(tunnel.download_url("darwin", "arm64"))
+        self.assertIsNone(tunnel.download_url("linux", "riscv64"))
+
+    def test_parse_quick_tunnel_url(self):
+        from duborchestra.ui import tunnel
+        log = ("2026-12-27T10:00:00Z INF +--------------------------------------------------------------+\n"
+               "2026-12-27T10:00:00Z INF |  Your quick Tunnel has been created! Visit it at:              |\n"
+               "2026-12-27T10:00:00Z INF |  https://brave-tiger-42xyz.trycloudflare.com                   |\n")
+        self.assertEqual(tunnel.parse_quick_tunnel_url(log), "https://brave-tiger-42xyz.trycloudflare.com")
+        self.assertIsNone(tunnel.parse_quick_tunnel_url("https://api.trycloudflare.com/tunnel"))
+        self.assertIsNone(tunnel.parse_quick_tunnel_url("https://www.trycloudflare.com"))
+        self.assertIsNone(tunnel.parse_quick_tunnel_url(""))
+        noisy = ("INF Requesting new quick Tunnel on trycloudflare.com...\n"
+                 "INF POST https://api.trycloudflare.com/tunnel -> 200\n"
+                 "INF |  https://shiny-otter-77.trycloudflare.com  |\n")
+        self.assertEqual(tunnel.parse_quick_tunnel_url(noisy), "https://shiny-otter-77.trycloudflare.com")
+
+    def test_find_cloudflared_tools_dir(self):
+        from duborchestra.ui import tunnel
+        with tempfile.TemporaryDirectory() as td:
+            tools = Path(td) / "tools"
+            tools.mkdir()
+            fake = tools / tunnel.binary_name()
+            fake.write_text("x", encoding="utf-8")
+            with mock.patch.object(tunnel.shutil, "which", lambda name: None):
+                self.assertEqual(tunnel.find_cloudflared(td), str(fake))
+            with mock.patch.object(tunnel.shutil, "which", lambda name: "C:/bin/cloudflared.exe"):
+                self.assertEqual(tunnel.find_cloudflared(td), "C:/bin/cloudflared.exe")
+            with mock.patch.object(tunnel.shutil, "which", lambda name: None):
+                self.assertIsNone(tunnel.find_cloudflared(None))
+
+    def test_ensure_cloudflared_no_build_for_platform(self):
+        from duborchestra.ui import tunnel
+        logs = []
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(tunnel.shutil, "which", lambda name: None), \
+             mock.patch.object(tunnel, "download_url", lambda *a, **k: None):
+            self.assertIsNone(tunnel.ensure_cloudflared(td, log=logs.append))
+        self.assertTrue(any("no cloudflared build" in m for m in logs))
+
+    def test_ensure_cloudflared_downloads_once(self):
+        from duborchestra.ui import tunnel
+        payload = b"fake-binary-bytes"
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n=-1):
+                nonlocal payload
+                chunk, payload = payload, b""
+                return chunk
+
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(tunnel.shutil, "which", lambda name: None), \
+             mock.patch.object(tunnel, "download_url", lambda *a, **k: "https://example.invalid/cloudflared"), \
+             mock.patch.object(tunnel.urllib.request, "urlopen", lambda url, timeout=0: _Resp()):
+            exe = tunnel.ensure_cloudflared(td, log=lambda m: None)
+            self.assertEqual(exe, str(Path(td) / "tools" / tunnel.binary_name()))
+            self.assertEqual(Path(exe).read_bytes(), b"fake-binary-bytes")
+            # second call finds the binary, no download
+            with mock.patch.object(tunnel.urllib.request, "urlopen", side_effect=AssertionError("re-downloaded")):
+                self.assertEqual(tunnel.ensure_cloudflared(td, log=lambda m: None), exe)
+
+    def _fake_cloudflared(self, td: str, body: str) -> str:
+        from duborchestra.ui import tunnel
+        tools = Path(td) / "tools"
+        tools.mkdir(exist_ok=True)
+        if sys.platform == "win32":
+            p = tools / "fake_cloudflared.cmd"
+            p.write_text("@echo off\r\n" + body.replace("\n", "\r\n"), encoding="utf-8")
+        else:
+            p = tools / "fake_cloudflared.sh"
+            p.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+            os.chmod(p, 0o755)
+        return str(p)
+
+    def test_start_quick_tunnel_reads_url(self):
+        from duborchestra.ui import tunnel
+        with tempfile.TemporaryDirectory() as td:
+            exe = self._fake_cloudflared(
+                td,
+                "echo 2026-01-01T00:00:00Z INF https://fake-tunnel-test.trycloudflare.com\n"
+                + ("ping -n 30 127.0.0.1 >nul\n" if sys.platform == "win32" else "sleep 30\n"),
+            )
+            with mock.patch.object(tunnel, "ensure_cloudflared", lambda workdir, log=print: exe):
+                url, proc = tunnel.start_quick_tunnel(7860, td, log=lambda m: None, timeout=15)
+            try:
+                self.assertEqual(url, "https://fake-tunnel-test.trycloudflare.com")
+                self.assertIsNotNone(proc)
+            finally:
+                if proc is not None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except Exception:  # noqa: BLE001
+                        proc.kill()
+
+    def test_start_quick_tunnel_timeout_returns_none(self):
+        from duborchestra.ui import tunnel
+        logs = []
+        with tempfile.TemporaryDirectory() as td:
+            exe = self._fake_cloudflared(
+                td,
+                "echo no url here\n" + ("ping -n 30 127.0.0.1 >nul\n" if sys.platform == "win32" else "sleep 30\n"),
+            )
+            with mock.patch.object(tunnel, "ensure_cloudflared", lambda workdir, log=print: exe):
+                url, proc = tunnel.start_quick_tunnel(7860, td, log=logs.append, timeout=1.0)
+            self.assertIsNone(url)
+            self.assertIsNone(proc)
+            self.assertTrue(any("did not return a public URL" in m for m in logs))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

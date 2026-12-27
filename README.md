@@ -100,6 +100,9 @@ A person just runs it. **Before every job** (every `run`, every UI job, because 
 4. **Takes a job lock** — while the job runs, no update can happen (status `busy`); updates only ever
    happen before a new job.
 
+And **the UI shows up wherever you start it** — local browser, Colab tab, or a public HTTPS link on
+Kaggle (see "The UI auto-opens everywhere" below). No flag, no extra cell, no manual tunnel.
+
 Model weights are downloaded on first use (or pre-fetch with `scripts/download_models.py`).
 GPU **drivers** are never installed automatically — `duborchestra doctor` tells you if one is missing.
 
@@ -125,7 +128,8 @@ Optional GPU build for llama.cpp (otherwise it compiles on first install):
 | **Old / small NVIDIA (2–6 GB)** | `duborchestra run -i ep.mp4` | GPU ASR + diarize, **partial** translator offload (e.g. 24/28 blocks on 6 GB, 13/28 on 4 GB), Edge draft TTS |
 | **AMD / Intel / Apple GPU** | `duborchestra run -i ep.mp4` | llama.cpp on Vulkan/Metal, PyTorch stages on ROCm/XPU/MPS where installed; ASR stays CPU (CTranslate2 limit) |
 | **PC, CPU only (draft)** | `duborchestra run -i ep.mp4` | auto-falls back to Edge-TTS draft + int8 ASR — nothing to configure |
-| **Free Kaggle T4** | open `notebooks/kaggle_runner.ipynb` | upload the repo as a Kaggle dataset, Run all |
+| **Free Kaggle T4** | open `notebooks/kaggle_runner.ipynb` | upload the repo as a Kaggle dataset, Run all; **Option A** = UI auto-exposed through a public tunnel, **Option B** = headless run |
+| **Free Colab T4** | open `notebooks/colab_runner.ipynb` | one command `duborchestra` → the UI opens in a Colab proxy tab automatically |
 | **Docker (GPU)** | `docker compose up --build` → http://localhost:7860 | weights cached in the `hf_cache` volume |
 
 ## Auto-adapts to your machine (per-stage plan)
@@ -180,8 +184,13 @@ For your own repo: push to GitHub and tag releases (`v0.1.0`, `v0.2.0`, …) —
 ## Run
 
 ```bash
-# plug and play: web UI on http://127.0.0.1:7860 (same as `duborchestra ui`)
+# plug and play: web UI (browser locally, Colab tab on Colab, public HTTPS link on Kaggle)
 duborchestra
+
+# force a public https link (cloudflared quick tunnel) or a Gradio share link, or keep it local only
+duborchestra ui --tunnel cloudflared
+duborchestra ui --tunnel share
+duborchestra ui --tunnel off
 
 # full pipeline
 duborchestra run --input episode.mp4
@@ -199,9 +208,30 @@ duborchestra update --check
 
 Outputs in `<workdir>/09_render/`: `final.mp4`, `dub_audio.wav`, `dub.srt`, `timing_report.json`.
 
-## Web UI (localhost)
+## Web UI — auto-opens wherever you run it
 
-`duborchestra ui -c config.yaml` opens http://127.0.0.1:7860 in your browser — the same flow as HeyGen dubbing:
+`duborchestra` (or `duborchestra ui -c config.yaml`) starts the UI and **exposes it according to where it is
+running** (`ui/hostenv.py` decides, `ui/tunnel.py` opens the tunnel):
+
+| Where it runs | What happens automatically |
+|---|---|
+| Windows / macOS / Linux desktop | opens `http://127.0.0.1:7860` in your default browser (`ui.inbrowser: true`) |
+| **Google Colab** | starts the server and opens a **Colab port-proxy tab** (`google.colab.output.serve_kernel_port_as_window`) — private, no tunnel, no public URL |
+| **Kaggle notebook** | downloads `cloudflared` once (~40 MB) into `<workdir>/tools/`, opens a **quick tunnel** (free, no account) and prints a banner with `https://<random-words>.trycloudflare.com` — open it in any browser; the same full UI |
+| Headless server / SSH / RunPod | prints the `ssh -L 7860:127.0.0.1:7860 <user>@<host>` command, the RunPod proxy URL if `RUNPOD_POD_ID` is set, and `duborchestra ui --tunnel cloudflared` |
+| Docker | same as a desktop inside the container — publish `7860:7860` |
+
+- **Fallbacks on Kaggle/Colab:** if the tunnel cannot be opened (download blocked, timeout) DubOrchestra closes
+  the non-blocking server and relaunches with a **Gradio share link**; if that fails too it prints the headless
+  hint. The UI keeps running on the host either way.
+- **Keep the cell/terminal running** while you use a tunnel or Colab-proxy UI — the link is a child process and
+  dies when you stop it. The quick-tunnel URL is random per run and **public**: anyone with the link can open the
+  UI until you stop it.
+- **Controls:** `ui.tunnel: auto` (default) `| off | cloudflared | share`; env `DUBORCHESTRA_TUNNEL` overrides
+  the config key; `duborchestra ui --tunnel …` overrides both; `ui.share: true` / `--share` = Gradio share link.
+  `off` means: browser on a desktop, Colab proxy on Colab, SSH hint elsewhere.
+
+The UI flow is the same as HeyGen dubbing:
 
 1. **Upload video** (drag & drop box).
 2. **Video language** — defaults to **Auto (detect language)**: Whisper detects the source language and the console prints it (e.g. `detected language: tr (98% confidence)`). Pick a language from the dropdown to force one.
@@ -242,6 +272,9 @@ tts:
 | `timing.min_video_speed` / `max_video_speed` | default 0.90 / 1.12 |
 | `render.bed` | `original` (duck original track), `demucs` (music-only bed), `none` (voices only — the UI's "Remove background sound") |
 | `lipsync.enabled` | default `true` (no UI toggle); v0.1 logs a notice and delivers the timing-matched dub |
+| `ui.port` / `inbrowser` | local UI port (7860) and whether to open the browser tab on a desktop |
+| `ui.tunnel` | how the UI is exposed: `auto` (default: browser locally, Colab proxy, cloudflared tunnel on Kaggle, SSH hint on headless) \| `off` \| `cloudflared` \| `share`; env `DUBORCHESTRA_TUNNEL` overrides |
+| `ui.share` | `true` = Gradio share link (public) |
 | `subtitles.language` | `none` (default), `target` (dub language) or `source` (original language) |
 | `subtitles.font` / `font_size` / `primary_color` / `outline_color` / `outline` / `shadow` / `margin_v` | burned-in subtitle style (Netflix-style default: bold white, black outline 3, shadow 2, bottom-centre; sizes at 1080p) |
 
@@ -260,15 +293,19 @@ duborchestra/
 │   ├── cli.py           no-arg = UI; run / ui / update / doctor [--install-gpu] / stages / langs
 │   ├── stages/          extract, shots, asr, diarize, segments, translate, tts, align, render, lipsync
 │   ├── utils/           ffmpeg, srt, ass (subtitle styling), json
-│   └── ui/app.py        Gradio UI (HeyGen-style flow + live terminal console, one subprocess per job)
+│   └── ui/
+│       ├── app.py       Gradio UI (HeyGen-style flow + live terminal console, one subprocess per job)
+│       ├── hostenv.py   host detection (local / colab / kaggle / remote) -> exposure plan, SSH/RunPod hint
+│       └── tunnel.py    cloudflared quick tunnel: download once, start, parse the public https URL
 ├── tests/
 │   ├── test_core.py     24 unit tests (timing solver, segments, prompt, srt, ass subtitles, routing)
-│   ├── test_update_hardware.py  45 tests (per-stage hardware plans, wheel plans, deps auto-install, job lock, guarded update, CLI defaults)
+│   ├── test_update_hardware.py  58 tests (per-stage hardware plans, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel)
 │   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed)
 ├── install.sh / install.ps1   one-command setup (venv + deps + config)
 ├── scripts/download_models.py pre-fetch weights + cache report
 ├── Dockerfile / docker-compose.yml
-├── notebooks/kaggle_runner.ipynb
+├── notebooks/kaggle_runner.ipynb   Kaggle: UI auto-tunnel (Option A) + headless run (Option B)
+├── notebooks/colab_runner.ipynb    Colab: one command -> UI opens in a Colab proxy tab
 ├── config.example.yaml
 └── LICENSE (MIT)
 ```
@@ -276,7 +313,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 69 tests, no GPU
+python -m unittest discover -s tests -v     # 82 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 
@@ -285,7 +322,7 @@ python tests/smoke_render.py                # builds a test video, runs align + 
 - **v0.2** `lipsync.py` engine: MuseTalk 1.5 per shot + TalkNet-ASD gate + feathered compositing.
 - **v0.2** glossary editor + per-speaker voice map persisted in `speakers.json` (reuse across episodes).
 - **v0.3** Demucs bed as default, SRT burn-in, batch mode (one config, many episodes).
-- **v0.3** Colab runner + Hugging Face Space.
+- **v0.3** Hugging Face Space (Colab runner and UI auto-exposure on Kaggle/Colab/headless are done).
 
 ## Ethics & licenses
 

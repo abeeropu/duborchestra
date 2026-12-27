@@ -53,6 +53,9 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("--config", "-c", default=None)
     u.add_argument("--port", type=int, default=None)
     u.add_argument("--share", action="store_true", help="ask Gradio for a public share link")
+    u.add_argument("--tunnel", choices=("auto", "off", "cloudflared", "share"), default=None,
+                   help="how to expose the UI: auto (browser / Colab proxy / cloudflared on Kaggle / hint), "
+                        "off (local only), cloudflared (public HTTPS link), share (Gradio share link)")
 
     up = sub.add_parser("update", help="update DubOrchestra from its git remote (pulls + reinstalls deps if needed)")
     up.add_argument("--config", "-c", default=None)
@@ -180,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(raw_argv)
     if args.cmd is None:                    # plug and play: `duborchestra` -> web UI
         args.cmd = "ui"
-        args.config, args.port, args.share = None, None, False
+        args.config, args.port, args.share, args.tunnel = None, None, False, None
 
     if args.cmd == "stages":
         for i, s in enumerate(STAGES, start=1):
@@ -221,6 +224,8 @@ def main(argv: list[str] | None = None) -> int:
             cfg.set("ui.port", args.port)
         if args.share:
             cfg.set("ui.share", True)
+        if getattr(args, "tunnel", None):
+            cfg.set("ui.tunnel", args.tunnel)
         from .ui.app import launch
 
         launch(cfg)

@@ -117,3 +117,7 @@ ui:
   port: 7860
   share: false
   inbrowser: true            # open the localhost UI in your browser on launch
+  tunnel: auto               # auto | off | cloudflared | share
+                             # auto: local -> browser tab, Colab -> Colab proxy window,
+                             #       Kaggle -> public cloudflared quick tunnel, headless -> SSH hint
+                             # env DUBORCHESTRA_TUNNEL overrides this key

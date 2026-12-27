@@ -116,7 +116,12 @@ DEFAULTS: dict = {
         "bold": True,
         "margin_v": 48,
     },
-    "ui": {"port": 7860, "share": False, "inbrowser": True},
+    "ui": {
+        "port": 7860,
+        "share": False,
+        "inbrowser": True,
+        "tunnel": "auto",        # auto | off | cloudflared | share  (auto = browser locally, Colab proxy, cloudflared on Kaggle, hint on headless)
+    },
 }
 
 
