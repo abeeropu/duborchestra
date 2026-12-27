@@ -45,6 +45,7 @@ class UniversalDubber:
         self.profile = hardware.resolve(cfg)
         self.meta: dict = {}
         self.plan: list[dict] = []
+        self._reset = False                 # manifest / cached pieces belong to another input or --force
         self.manifest: dict = {"input": self.input, "duration": 0.0, "language": None, "chunks": []}
 
     # ------------------------------------------------------------------ plan
@@ -66,14 +67,17 @@ class UniversalDubber:
             except Exception:  # noqa: BLE001
                 old = {}
         same = (old.get("input") == self.input and abs(float(old.get("duration") or 0.0) - dur) <= 0.5)
-        if not same or self.force:
+        self._reset = (not same) or self.force
+        if self._reset:
             old = {"input": self.input, "duration": round(dur, 3), "language": None, "chunks": []}
 
         enabled = bool(self.cfg.get("chunk.enabled", True))
         max_s = float(self.cfg.get("chunk.max_seconds", 360))
         if enabled and dur > max_s:
             wav = self.workdir / "source_16k.wav"
-            if not wav.exists():
+            fresh = (wav.exists() and not self._reset
+                     and wav.stat().st_mtime >= Path(self.input).stat().st_mtime)
+            if not fresh:                       # new input / --force / re-downloaded file -> never reuse old audio
                 extract_wav(self.input, wav)
             sil = detect_silences(wav, float(self.cfg.get("chunk.silence_db", -35.0)),
                                   float(self.cfg.get("chunk.silence_seconds", 0.35)), duration=dur)
@@ -150,7 +154,7 @@ class UniversalDubber:
             t0 = time.time()
             self.log(f"{tag} start {_hms(rec['start'])} -> {_hms(rec['end'])} ({rec['end'] - rec['start']:.1f}s)")
             chunk_file = src_dir / f"chunk_{i:04d}.mp4"
-            if self.force or not chunk_file.exists() or chunk_file.stat().st_size == 0:
+            if self._reset or self.force or not chunk_file.exists() or chunk_file.stat().st_size == 0:
                 cut_chunk(self.input, float(rec["start"]), float(rec["end"]), chunk_file,
                           crf=int(self.cfg.get("chunk.cut_crf", 14)))
             pipe = Pipeline(self._chunk_cfg(cdir, rec), chunk_file, force=self.force,
@@ -165,12 +169,25 @@ class UniversalDubber:
                     self.manifest["language"] = lang
                     self.log(f"{tag} source language detected: {lang} (locked for all pieces)")
             rec["status"] = "done"
-            rec["out_duration"] = round(float(probe(final).get("duration") or 0.0), 3)
             rec["chunk_dir"] = str(cdir)
+            if final.exists() and final.stat().st_size > 0:
+                rec["out_duration"] = round(float(probe(final).get("duration") or 0.0), 3)
+            elif only is not None or from_stage is not None or to_stage is not None:
+                rec.setdefault("out_duration", 0.0)             # partial stage run: this piece has no video yet
+            else:
+                rec["out_duration"] = 0.0
             if bank is not None:
                 bank.save()
             save_json(self.manifest_path, self.manifest)
-            self.log(f"{tag} done in {time.time() - t0:.1f}s -> {rec['out_duration']:.2f}s")
+            tail = f" -> {rec['out_duration']:.2f}s" if final.exists() else " (no final video yet)"
+            self.log(f"{tag} done in {time.time() - t0:.1f}s{tail}")
+        partial = only is not None or from_stage is not None or to_stage is not None
+        ready = all(r.get("chunk_dir") and (Path(r["chunk_dir"]) / FINAL_DIR / "final.mp4").exists()
+                    for r in self.manifest["chunks"])
+        if partial and not ready:
+            self.log("[stitch] skipped (partial stage run - no final video yet)")
+            return {"final": str(self.out_dir / "final.mp4"), "srt": str(self.out_dir / "dub.srt"),
+                    "report": {}, "chunks": n}
         return self._stitch()
 
     # ------------------------------------------------------------------ stitch

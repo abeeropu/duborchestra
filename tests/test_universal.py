@@ -10,6 +10,7 @@ import json
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -416,17 +417,30 @@ class StubPipeline:
         return out / "final.mp4"
 
 
+class PartialStubPipeline(StubPipeline):
+    """Like the real Pipeline: a partial run (only / from / to stage) runs just those stages - no final.mp4."""
+
+    def run(self, only=None, from_stage=None, to_stage=None):
+        if only or from_stage or to_stage:
+            wd = Path(self.cfg.get("workdir"))
+            wd.mkdir(parents=True, exist_ok=True)
+            save_json(wd / "06_translate.json", [])
+            return wd / "09_render" / "final.mp4"
+        return super().run(only, from_stage, to_stage)
+
+
 class TestUniversalDubber(unittest.TestCase):
     CHUNK = {"enabled": True, "target_seconds": 1.0, "min_seconds": 0.4, "max_seconds": 1.4,
              "hard_max_seconds": 2.0, "sentence_pause_seconds": 0.2, "min_tail_seconds": 0.3,
              "silence_seconds": 0.15, "silence_db": -35.0}
 
-    def _run(self, td: Path, src: Path, cfg_extra: dict | None = None, force: bool = False):
+    def _run(self, td: Path, src: Path, cfg_extra: dict | None = None, force: bool = False,
+             only: str | None = None, pipe_cls=None):
         StubPipeline.instances = []
         cfg = Config({"workdir": str(td / "work"), "chunk": dict(self.CHUNK), **(cfg_extra or {})})
         logs: list[str] = []
-        with mock.patch.object(universal, "Pipeline", StubPipeline):
-            out = universal.UniversalDubber(cfg, str(src), force=force, log=logs.append).run()
+        with mock.patch.object(universal, "Pipeline", pipe_cls or StubPipeline):
+            out = universal.UniversalDubber(cfg, str(src), force=force, log=logs.append).run(only=only)
         return out, logs
 
     def test_long_video_is_chunked_dubbed_and_stitched(self):
@@ -531,6 +545,39 @@ class TestUniversalDubber(unittest.TestCase):
             self.assertEqual(len(cuts), 2, manifest)
             self.assertAlmostEqual(cuts[0], 1.1, delta=0.2)                  # middle of the first sentence pause
             self.assertAlmostEqual(cuts[1], 2.5, delta=0.2)                  # middle of the second sentence pause
+
+    def test_partial_stage_run_on_a_chunked_job_skips_stitch(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            src = _video(td / "long.mp4", 3.4)
+            out, logs = self._run(td, src, only="translate", pipe_cls=PartialStubPipeline)
+            self.assertEqual(out["chunks"], 3)
+            self.assertFalse((td / "work" / "09_render" / "final.mp4").exists())   # no render -> no stitch, no crash
+            self.assertTrue(any("[stitch] skipped" in m for m in logs))
+            self.assertEqual(len(StubPipeline.instances), 3)
+            # the next full run still dubs every piece (no final existed -> nothing was wrongly cached)
+            out2, _ = self._run(td, src, pipe_cls=PartialStubPipeline)
+            self.assertEqual(len(StubPipeline.instances), 3)
+            self.assertTrue((td / "work" / "09_render" / "final.mp4").exists())
+            self.assertEqual(out2["chunks"], 3)
+
+    def test_force_or_new_input_recuts_pieces_and_refreshes_source_wav(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            src = _video(td / "long.mp4", 3.4)
+            self._run(td, src)
+            cut = td / "work" / "chunks" / "src" / "chunk_0000.mp4"
+            wav = td / "work" / "source_16k.wav"
+            m_cut, m_wav = cut.stat().st_mtime, wav.stat().st_mtime
+            time.sleep(0.05)
+            self._run(td, src, force=True)
+            self.assertGreater(cut.stat().st_mtime, m_cut)                  # --force re-cuts, never reuses old pieces
+            self.assertGreater(wav.stat().st_mtime, m_wav)                  # and re-reads the audio for silence detection
+            src2 = _video(td / "other.mp4", 3.4)                            # different input, same duration
+            m_cut2 = cut.stat().st_mtime
+            time.sleep(0.05)
+            self._run(td, src2)
+            self.assertGreater(cut.stat().st_mtime, m_cut2)
 
     def test_video_without_audio_is_rejected(self):
         with tempfile.TemporaryDirectory() as td:
