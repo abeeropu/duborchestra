@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import re
 from collections import defaultdict
 from pathlib import Path
 
@@ -111,6 +112,16 @@ class VoxCPMBackend:
         sf.write(str(out_path), wav, self.sr)
 
 
+def speaker_indices(speakers: list[str]) -> dict[str, int]:
+    """Stable speaker -> voice slot. Global ids from the SpeakerBank (G0, G1...) keep their own number,
+    so a person gets the same draft voice in every chunk even when a chunk lacks some speakers."""
+    out: dict[str, int] = {}
+    for i, s in enumerate(speakers):
+        m = re.fullmatch(r"G(\d+)", str(s))
+        out[s] = int(m.group(1)) if m else i
+    return out
+
+
 def edge_voices_for(cfg) -> list[str]:
     """Draft voices for the target language: config by-lang map -> built-in locale map -> tts.edge_voices."""
     target = str(cfg.get("target_lang", "hi") or "hi").strip().lower()
@@ -178,7 +189,7 @@ def run_tts(lines: list[dict], refs: dict, cfg, workdir: Path, out_path: str | P
         else:
             raise
     speakers = sorted({ln["speaker"] for ln in lines})
-    spk_index = {s: i for i, s in enumerate(speakers)}
+    spk_index = speaker_indices(speakers)
 
     out_lines = []
     for ln in lines:

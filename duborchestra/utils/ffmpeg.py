@@ -137,6 +137,37 @@ def concat_videos(parts: list[str | Path], dst: str | Path, workdir: str | Path)
     run(cmd)
 
 
+def stitch_videos(parts: list[str | Path], dst: str | Path, workdir: str | Path) -> None:
+    """Concatenate rendered pieces into one file. Tries a lossless stream copy first and re-encodes
+    only when the pieces' timestamps/codec params do not line up."""
+    parts = [Path(p).resolve() for p in parts]
+    if not parts:
+        raise ValueError("no parts to stitch")
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if len(parts) == 1:
+        shutil.copyfile(parts[0], dst)
+        return
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    list_file = workdir / "stitch_list.txt"
+    with open(list_file, "w", encoding="utf-8") as f:
+        for p in parts:
+            f.write("file '" + str(p).replace("'", "'\\''") + "'\n")
+    base = [bin_path("ffmpeg"), "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(list_file)]
+    res = subprocess.run(base + ["-c", "copy", "-movflags", "+faststart", str(dst)],
+                         capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if res.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+        return
+    res = subprocess.run(
+        base + ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-q:a", "2", "-ar", "48000", "-movflags", "+faststart", str(dst)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"stitch failed: {(res.stderr or '')[-400:]}")
+
+
 def mux(video: str | Path, audio: str | Path, dst: str | Path) -> None:
     """Replace the audio track of `video` with `audio` (video stream copied).
 

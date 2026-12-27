@@ -1,4 +1,4 @@
-"""Stage: shots — detect camera cuts so the video can be retimed and lip-synced per shot."""
+"""Stage: shots — detect camera cuts so the video can be retimed per shot and speakers routed per shot."""
 
 from __future__ import annotations
 

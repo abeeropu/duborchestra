@@ -100,11 +100,17 @@ DEFAULTS: dict = {
         "audio_sr": 48000,
         "burn_subtitles": False,
     },
-    "lipsync": {
-        "enabled": True,         # default ON; engine lands in v0.2 (v0.1 logs a notice and skips)
-        "engine": "musetalk",
-        "asd_gate": True,
-        "min_shot_seconds": 0.6,
+    "chunk": {
+        "enabled": True,               # long videos are split into pieces, dubbed, then stitched back
+        "target_seconds": 300,         # aim for ~5-minute pieces
+        "min_seconds": 120,            # no cut is placed closer than this to a piece start (a short tail stays as last piece)
+        "max_seconds": 600,            # videos up to this length run as a single pass (no splitting)
+        "silence_db": -35.0,           # pause threshold used to find clean cut points
+        "silence_seconds": 0.35,       # minimum pause length to cut inside
+        "search_seconds": 90,          # look this far around the target for a pause
+        "cut_crf": 14,                 # x264 quality of the intermediate piece cuts
+        "speaker_bank": True,          # one voice per person across pieces (embedding match)
+        "speaker_match_threshold": 0.70,  # cosine similarity needed to treat two clips as the same speaker
     },
     "subtitles": {
         "language": "none",      # none | english | target (dub language) | source (original language)

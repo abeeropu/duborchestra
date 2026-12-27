@@ -1,6 +1,6 @@
 # DubOrchestra
 
-**Open, fully local dubbing orchestrator.** Feed it a video in any of 99 languages, get back a dub with cloned voices, matched timing, the original music bed, subtitles — and (roadmap) shot-aware lip-sync. No API keys, no paid services, every model open-source and runnable on a free Kaggle T4.
+**Open, fully local universal dubbing machine.** Feed it a video in any of 99 languages, of **any duration**, and get back a dub with cloned voices, matched timing, the original music bed, subtitles and the original format preserved. Long videos are cut at quiet pauses into pieces, dubbed one by one, and stitched back into one video. No API keys, no paid services, every model open-source and runnable on a free Kaggle T4.
 
 ```
 video.mp4
@@ -14,7 +14,8 @@ video.mp4
    ├─ 7  tts         VoxCPM2 zero-shot cloning           (Apache-2.0)  30 languages (+ Bengali draft voice)
    ├─ 8  align       4-layer timing solver               (pure Python) "dynamic duration"
    ├─ 9  render      per-shot retime + mix + mux + SRT   (ffmpeg)
-   └─ (10) lipsync   shot-aware lip-sync routing        (experimental, v0.2)
+   └─ (auto)         any duration: long videos are chunked at pauses, dubbed piece by piece
+                     (same voices across pieces), then stitched into one final.mp4
 ```
 
 ## Language coverage
@@ -64,6 +65,21 @@ A line that overflows ripples everything after it; shot boundaries move with the
 ripple so video speed is computed against the shot's *new* duration. Each shot gets
 its own local timeline, so timing drift never accumulates across an episode.
 Output: `09_render/timing_report.json` (per line: layer used, final speed, flags).
+
+## Any duration — auto-chunking + stitching (`universal.py`)
+
+There is no length limit. `UniversalDubber` wraps the 9-stage pipeline:
+
+- **Short videos** (≤ `chunk.max_seconds`, default 600 s) run the normal pipeline in one pass — nothing changes.
+- **Long videos** are planned in `chunker.py`: ffmpeg `silencedetect` finds quiet pauses (`chunk.silence_db`, `chunk.silence_seconds`); cuts aim for `chunk.target_seconds` (300 s), search ±`chunk.search_seconds` (90 s) around it, never cut closer than `chunk.min_seconds` (120 s) to the previous cut, prefer the pause closest to the target (longer pause wins ties) and cut at its midpoint. If no pause exists in the window it hard-cuts at the target. No piece ever exceeds `chunk.max_seconds`; a short leftover tail stays as the last piece.
+- **Per piece**: `chunk_XXXX.mp4` is cut (`chunk.cut_crf`) and the full 9-stage pipeline runs in `work/chunks/chunk_XXXX/` — each piece has its own cache, so finished pieces are skipped on re-run (`[chunk 2/5] cached … skipping`) and an interrupted job resumes where it stopped. The manifest is `work/chunks.json` (reset automatically when the input file or its duration changes, or with `--force`).
+- **One voice per person across pieces** (`speakers.py`, `SpeakerBank`): each local diarized speaker is matched to a global identity `G0, G1, …` by voice embedding (`pyannote/embedding`, cosine ≥ `chunk.speaker_match_threshold`, default 0.70; running-average update). Reference clips for cloning are accumulated per global speaker up to `tts.ref_max_seconds` in `work/speakers/`. Lines are relabelled to global ids (`05b_speakers.json`), so piece 4 gives the same person the same cloned voice as piece 1. Edge draft voices use the same global slot, so they are stable too. If the embedding model is unavailable the bank logs once and degrades to per-piece speaker ids (cloning still works inside each piece).
+- **Detected language is locked**: with `source_lang: auto`, the language detected on the first piece is reused for every later piece so the language cannot flip mid-video.
+- **Stitch**: pieces are joined with ffmpeg concat (`-c copy`; automatic re-encode fallback if the streams do not line up), and `09_render/` gets one `final.mp4`, one `dub.srt` (subtitle lines offset by each piece's real output duration; chosen subtitle language, or dub language by default) and one `timing_report.json` with `chunked: true` and a `pieces` list (source range, output start/duration, subtitle mode). Summary counters are summed over the pieces.
+
+Disable with `--no-chunk` or `chunk.enabled: false`.
+
+Honest limits: a cut can land mid-sentence when a piece has no pause inside the search window; translation is done per piece, so a sentence split across a boundary loses a little context; audio joins can carry a few ms of AAC priming discontinuity. `pyannote/embedding` is downloaded on first chunked job.
 
 ## Install (one command)
 
@@ -209,6 +225,9 @@ duborchestra fetch "https://www.youtube.com/watch?v=…"
 duborchestra run -i episode.mp4 --only translate
 duborchestra run -i episode.mp4 --from-stage tts --force
 
+# long videos are auto-chunked + stitched; force one pass instead
+duborchestra run -i movie.mp4 --no-chunk
+
 # environment, hardware plan, update status
 duborchestra --version
 duborchestra doctor
@@ -216,7 +235,7 @@ duborchestra doctor --install-gpu     # pip-install the PyTorch wheel for this G
 duborchestra update --check
 ```
 
-Outputs in `<workdir>/09_render/`: `final.mp4`, `dub_audio.wav`, `dub.srt` (in the chosen subtitle language; dub language by default), `timing_report.json`.
+Outputs in `<workdir>/09_render/`: `final.mp4`, `dub_audio.wav`, `dub.srt` (in the chosen subtitle language; dub language by default), `timing_report.json`. For a chunked (long) video `09_render/` holds the stitched `final.mp4`, `dub.srt` and `timing_report.json` (per-piece `dub_audio.wav` and caches stay under `<workdir>/chunks/chunk_XXXX/`; the manifest is `<workdir>/chunks.json`).
 
 ## Web UI — auto-opens wherever you run it
 
@@ -252,10 +271,10 @@ The UI flow is the same as HeyGen dubbing:
    - `English` subtitles translate to English even when the dub language is not English (a second translation pass into `translation_en`; costs nothing when another subtitle choice is active). If the source is already English it reuses the transcript; if the dub language is English it reuses the dub translation.
    - While **Subtitles = None**, the SRT toggle and all style controls stay visible but are **greyed out / unclickable**.
    - `dub.srt` always matches the chosen subtitle language; with `None` it stays the default dub-language SRT of every line.
-6. **Start dubbing** — a terminal-style console streams the pipeline live (`[3/9] run asr`, detected language, speakers auto-detected, background/subtitle lines, …) with a stage status line.
+6. **Start dubbing** — a terminal-style console streams the pipeline live (`[3/9] run asr`, detected language, speakers auto-detected, background/subtitle lines, …) with a stage status line. Long videos show `[chunk 2/5] …` for each piece, then `[stitch] joining 5 piece(s) …`.
 7. When it finishes, the dubbed video, SRT and timing report appear below.
 
-Lip-sync is on by default (no toggle). Speaker count is always auto-detected (`diarize.num_speakers: null`); there is no speakers option. Each job is cached under `work/job_<timestamp>/` and runs as its own `duborchestra run` process (`job_config.yaml` is written there), so the update check + dependency install happen before the job starts, never during it, and the next job always picks up the newest code.
+Speaker count is always auto-detected (`diarize.num_speakers: null`); there is no speakers option. Any video length works: long videos are auto-chunked and stitched (see "Any duration" above), short ones run in a single pass. Each job is cached under `work/job_<timestamp>/` and runs as its own `duborchestra run` process (`job_config.yaml` is written there), so the update check + dependency install happen before the job starts, never during it, and the next job always picks up the newest code.
 
 ### YouTube link import (YouTube only)
 
@@ -319,7 +338,11 @@ tts:
 | `timing.max_audio_stretch` | default 0.05 (+5%) |
 | `timing.min_video_speed` / `max_video_speed` | default 0.90 / 1.12 |
 | `render.bed` | `original` (duck original track), `demucs` (music-only bed), `none` (voices only — the UI's "Remove background sound") |
-| `lipsync.enabled` | default `true` (no UI toggle); v0.1 logs a notice and delivers the timing-matched dub |
+| `chunk.enabled` | default `true` — videos longer than `chunk.max_seconds` are cut at pauses, dubbed per piece and stitched (`--no-chunk` disables) |
+| `chunk.target_seconds` / `min_seconds` / `max_seconds` | aim for 300 s pieces; no cut closer than 120 s to the previous cut; no piece longer than 600 s (a short tail stays as the last piece) |
+| `chunk.search_seconds` / `silence_db` / `silence_seconds` | look ±90 s around the target for a pause quieter than −35 dB lasting ≥ 0.35 s; cut at its midpoint, else hard-cut at the target |
+| `chunk.cut_crf` | x264 quality of the cut piece files (14) |
+| `chunk.speaker_bank` / `speaker_match_threshold` | `true` — same person = same voice across pieces (pyannote/embedding cosine ≥ 0.70) |
 | `import.max_height` | YouTube import resolution cap: `0` (default) = highest YouTube serves, never downscaled; e.g. `1080` caps 4K sources. Orientation / aspect ratio / fps are always kept as-is |
 | `ui.port` / `inbrowser` | local UI port (7860) and whether to open the browser tab on a desktop |
 | `ui.tunnel` | how the UI is exposed: `auto` (default: browser locally, Colab proxy, cloudflared tunnel on Kaggle, SSH hint on headless) \| `off` \| `cloudflared` \| `share`; env `DUBORCHESTRA_TUNNEL` overrides |
@@ -340,19 +363,23 @@ duborchestra/
 │   ├── fetch.py         YouTube-only link import via yt-dlp (URL whitelist, quality pick, plain-word errors)
 │   ├── models.py        Word / AsrSegment / DiarTurn / Line
 │   ├── languages.py     language coverage
-│   ├── pipeline.py      stage runner with caching
-│   ├── cli.py           no-arg = UI; run / ui / update / doctor [--install-gpu] / stages / langs
-│   ├── stages/          extract, shots, asr, diarize, segments, translate, tts, align, render, lipsync
-│   ├── utils/           ffmpeg, srt, ass (subtitle styling), json
+│   ├── pipeline.py      stage runner with caching (9 stages)
+│   ├── universal.py     UniversalDubber: any duration -> single pass or chunked pieces + speaker bank + stitch
+│   ├── chunker.py       pause detection (ffmpeg silencedetect), chunk planning, piece cutting
+│   ├── speakers.py      SpeakerBank: cross-piece speaker identity (pyannote/embedding) + reference clips
+│   ├── cli.py           no-arg = UI; run [--no-chunk] / ui / update / doctor [--install-gpu] / stages / langs
+│   ├── stages/          extract, shots, asr, diarize, segments, translate, tts, align, render
+│   ├── utils/           ffmpeg (incl. stitch_videos), srt, ass (subtitle styling), json
 │   └── ui/
 │       ├── app.py       Gradio UI (HeyGen-style flow + live terminal console, one subprocess per job)
 │       ├── hostenv.py   host detection (local / colab / kaggle / remote) -> exposure plan, SSH/RunPod hint
 │       └── tunnel.py    cloudflared quick tunnel: download once, start, parse the public https URL
 ├── tests/
-│   ├── test_core.py     24 unit tests (timing solver, segments, prompt, srt, ass subtitles, routing)
+│   ├── test_core.py     23 unit tests (timing solver, segments, prompt, srt, ass subtitles, routing, config defaults)
 │   ├── test_update_hardware.py  58 tests (per-stage hardware plans, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel)
 │   ├── test_fetch_format.py     19 tests (YouTube-only whitelist, yt-dlp command + retry, error mapping, rotation-aware probe, subtitle scale, UI import stream)
-│   ├── test_languages_subtitles.py  29 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, SRT-file vs burn render modes, UI subtitle options)
+│   ├── test_languages_subtitles.py  32 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, SRT-file vs burn render modes, UI subtitle options)
+│   ├── test_universal.py        29 tests (chunk planning at pauses / hard cuts / short tails, silence detection, real cut + stitch, SpeakerBank identity + degradation, speaker bank in segments/tts, UniversalDubber chunk/stitch/merged SRT/resume/force, --no-chunk)
 │   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed; burns subtitles, then SRT-file mode)
 ├── install.sh / install.ps1   one-command setup (venv + deps + config)
 ├── scripts/download_models.py pre-fetch weights + cache report
@@ -366,13 +393,12 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 130 tests, no GPU
+python -m unittest discover -s tests -v     # 161 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 
 ## Roadmap
 
-- **v0.2** `lipsync.py` engine: MuseTalk 1.5 per shot + TalkNet-ASD gate + feathered compositing.
 - **v0.2** glossary editor + per-speaker voice map persisted in `speakers.json` (reuse across episodes).
 - **v0.3** Demucs bed as default, SRT burn-in, batch mode (one config, many episodes).
 - **v0.3** Hugging Face Space (Colab runner and UI auto-exposure on Kaggle/Colab/headless are done).

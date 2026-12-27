@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "duborchestra"
-version = "0.1.0"
-description = "Open, fully local dubbing orchestrator: any-language video in, voice-cloned dub with matched timing (and optional shot-aware lip-sync) out."
+version = "0.2.0"
+description = "Open, fully local universal dubbing machine: any video, any duration -> voice-cloned dub with matched timing, subtitles and original format preserved. Auto-chunks long videos and stitches them back."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"

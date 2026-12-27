@@ -5,7 +5,8 @@
     -> Subtitles (None / English / Original language / Dub language) + "SRT file" toggle + style
     -> Start -> terminal-style live console -> final video + SRT + timing report
 
-Lip-sync is on by default (no toggle); speaker count is always auto-detected.
+Speaker count is always auto-detected, and long videos are split at quiet pauses into pieces,
+dubbed piece by piece (resumable) and stitched back into one final video automatically.
 Run with:  duborchestra ui -c config.yaml     (opens http://127.0.0.1:7860)
 """
 
@@ -204,9 +205,16 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
 
     def status_text() -> str:
         for ln in reversed(lines):
-            m = re.match(r"\[(\d+)/(\d+)\] run\s+(\w+)", ln)
+            m = re.match(r"(?:\[chunk (\d+)/(\d+)\] )?\[(\d+)/(\d+)\] run\s+(\w+)", ln)
             if m:
-                return f"Stage {m.group(1)}/{m.group(2)} · **{m.group(3)}** — working…"
+                piece = f"Piece {m.group(1)}/{m.group(2)} · " if m.group(1) else ""
+                return f"{piece}Stage {m.group(3)}/{m.group(4)} · **{m.group(5)}** — working…"
+            m = re.match(r"\[chunk (\d+)/(\d+)\] (start|cached|done)", ln)
+            if m:
+                return f"Piece {m.group(1)}/{m.group(2)} — " + {"start": "working…", "cached": "already done (cached)",
+                                                                  "done": "done"}[m.group(3)]
+            if ln.startswith("[stitch]"):
+                return "Stitching the pieces into the final video…"
         return "Starting…"
 
     idle = (gr.update(), gr.update(), gr.update(), gr.update())

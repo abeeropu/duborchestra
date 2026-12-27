@@ -16,7 +16,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from duborchestra.config import Config  # noqa: E402
 from duborchestra.languages import VOXCPM2_LANGS, WHISPER_LANGS, summary  # noqa: E402
 from duborchestra.stages.align import solve_timeline  # noqa: E402
-from duborchestra.stages.lipsync import is_talking_shot, shot_speaker_map  # noqa: E402
 from duborchestra.stages.segments import build_lines, dominant_speaker  # noqa: E402
 from duborchestra.stages.translate import budget_chars, build_prompt, parse_json_array  # noqa: E402
 from duborchestra.utils.srt import fmt_ts, write_srt  # noqa: E402
@@ -152,17 +151,6 @@ class TestSrtAndRouting(unittest.TestCase):
             self.assertIn("00:00:01,000 --> 00:00:02,500", txt)
             self.assertIn("नमस्ते", txt)
 
-    def test_shot_speaker_map_and_gate(self):
-        shots = [{"orig_start": 0, "orig_end": 5}, {"orig_start": 5, "orig_end": 10}, {"orig_start": 10, "orig_end": 15}]
-        turns = [{"start": 0, "end": 5, "speaker": "S0"}, {"start": 5, "end": 6, "speaker": "S1"},
-                 {"start": 11, "end": 15, "speaker": "S0"}]
-        m = shot_speaker_map(shots, turns)
-        self.assertEqual(m[0]["speaker"], "S0")
-        self.assertAlmostEqual(m[0]["talk_ratio"], 1.0)
-        self.assertTrue(is_talking_shot(m[0]))
-        self.assertFalse(is_talking_shot(m[1]))     # cutaway / reaction shot -> skip lip-sync
-        self.assertTrue(is_talking_shot(m[2]))
-
 
 class TestLanguages(unittest.TestCase):
     def test_counts(self):
@@ -236,7 +224,7 @@ class TestSubtitles(unittest.TestCase):
 
     def test_config_defaults(self):
         cfg = Config()
-        self.assertTrue(cfg.get("lipsync.enabled"))        # lip-sync is on by default, no UI toggle
+        self.assertTrue(cfg.get("chunk.enabled"))          # long videos are split + stitched automatically
         self.assertEqual(cfg.get("subtitles.language"), "none")
         self.assertEqual(cfg.get("render.bed"), "original")
 

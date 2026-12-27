@@ -41,6 +41,8 @@ class Pipeline:
         self.workdir.mkdir(parents=True, exist_ok=True)
         # resolve every "auto" hardware setting (device, compute type, tts backend, llm offload)
         self.profile = hardware.resolve(cfg)
+        # optional SpeakerBank (set by UniversalDubber for chunked jobs): one voice per person across pieces
+        self.speaker_bank = None
 
     # ------------------------------------------------------------------ helpers
     def art(self, name: str) -> Path:
@@ -105,6 +107,18 @@ class Pipeline:
 
     def _stage_segments(self) -> None:
         lines = segments.run_segments(load_json(self.art("asr")), load_json(self.art("diarize")), self.cfg, self.art("segments"))
+        if self.speaker_bank is not None:
+            from . import speakers as speakers_mod
+
+            ex = load_json(self.art("extract"))
+            diar = load_json(self.art("diarize"))
+            chunk_index = int(self.cfg.get("_chunk_index", 0) or 0)
+            mapping = speakers_mod.assign_chunk(self.speaker_bank, self.cfg, ex["input"], self.workdir,
+                                                diar.get("turns", []), lines, chunk_index)
+            save_json(self.art("segments"), lines)              # relabelled to global speaker ids (G0, G1...)
+            save_json(self.workdir / "05b_speakers.json", {"chunk": chunk_index, "mapping": mapping})
+            self.log(f"[segments] speaker bank: {len(mapping)} local speaker(s) -> "
+                     f"{len(set(mapping.values()))} global voice(s): {', '.join(f'{k}->{v}' for k, v in sorted(mapping.items()))}")
         self.log(f"[segments] {len(lines)} speaker-attributed line(s)")
 
     def _stage_translate(self) -> None:
@@ -123,8 +137,15 @@ class Pipeline:
         ex = load_json(self.art("extract"))
         lines = load_json(self.art("translate"))
         diar = load_json(self.art("diarize"))
-        refs = tts.build_refs(diar["turns"], lines, self.cfg, self.workdir, ex["input"])
-        self.log(f"[tts] {len(refs)} auto reference clip(s) [{self.cfg.get('tts.backend')}]: {', '.join(sorted(refs)) or '-'}")
+        if self.speaker_bank is not None:
+            refs = self.speaker_bank.refs_for(lines)
+            missing = sorted({str(ln.get("speaker")) for ln in lines} - set(refs))
+            if missing:
+                self.log(f"[tts] no bank reference for {', '.join(missing)} (too little clean audio) - those lines use the fallback")
+            self.log(f"[tts] {len(refs)} bank reference clip(s) [{self.cfg.get('tts.backend')}]: {', '.join(sorted(refs)) or '-'}")
+        else:
+            refs = tts.build_refs(diar["turns"], lines, self.cfg, self.workdir, ex["input"])
+            self.log(f"[tts] {len(refs)} auto reference clip(s) [{self.cfg.get('tts.backend')}]: {', '.join(sorted(refs)) or '-'}")
         out = tts.run_tts(lines, refs, self.cfg, self.workdir, self.art("tts"))
         done = sum(1 for ln in out if ln.get("audio_path"))
         self.log(f"[tts] synthesized {done}/{len(out)} line(s)")
@@ -166,12 +187,3 @@ class Pipeline:
             "[qa  ] lines={lines} pushed={pushed} stretched={stretched} needs_review={needs_review} "
             "shots_retimed={shots_retimed}".format(**summary)
         )
-        if self.cfg.get("lipsync.enabled"):
-            self.log(
-                "[lipsync] default on, but the MuseTalk engine is not wired in v0.1 -- "
-                "delivering the timing-matched dub without lip-sync"
-            )
-            save_json(
-                self.workdir / "09_render" / "lipsync.json",
-                {"requested": True, "status": "skipped", "reason": "engine not wired in v0.1"},
-            )

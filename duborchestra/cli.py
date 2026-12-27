@@ -29,7 +29,8 @@ from pathlib import Path
 from . import __version__, deps, hardware, update
 from .config import Config
 from .languages import DUB_LANGS, VOXCPM2_LANGS, WHISPER_LANGS, summary
-from .pipeline import STAGES, Pipeline
+from .pipeline import STAGES
+from .universal import UniversalDubber
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -57,6 +58,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="subtitle language: none | english | source (original) | target (dub language)")
     r.add_argument("--srt-file", dest="srt_file", action="store_true",
                    help="deliver subtitles as dub.srt only - do not burn them into the video")
+    r.add_argument("--no-chunk", dest="no_chunk", action="store_true",
+                   help="never split a long video into pieces (single pass, needs more memory/time in one run)")
 
     u = sub.add_parser("ui", help="launch the Gradio web UI (default when no command is given)")
     u.add_argument("--config", "-c", default=None)
@@ -113,6 +116,8 @@ def _apply_run_overrides(cfg, args) -> None:
         cfg.set("subtitles.language", args.subtitles)
     if getattr(args, "srt_file", False):
         cfg.set("subtitles.burn", False)
+    if getattr(args, "no_chunk", False):
+        cfg.set("chunk.enabled", False)
 
 
 def _selected_stages(args) -> list[str]:
@@ -260,9 +265,9 @@ def main(argv: list[str] | None = None) -> int:
         _before_job(cfg, raw_argv, stages)
         hardware.resolve(cfg)
         with update.job_lock():
-            pipe = Pipeline(cfg, args.input, force=args.force)
-            out = pipe.run(only=args.only, from_stage=args.from_stage, to_stage=args.to_stage)
-        print(f"\nDone -> {out}")
+            dub = UniversalDubber(cfg, args.input, force=args.force)
+            out = dub.run(only=args.only, from_stage=args.from_stage, to_stage=args.to_stage)
+        print(f"\nDone -> {out.get('final') if isinstance(out, dict) else out}")
         return 0
 
     if args.cmd == "ui":
