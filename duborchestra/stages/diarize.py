@@ -19,15 +19,25 @@ def _load_pipeline(cfg):
         return Pipeline.from_pretrained(model, use_auth_token=token)  # pyannote.audio 3.x
 
 
+def _torch_device_name(cfg) -> str:
+    """Which PyTorch device the diarizer should use: cuda | xpu | mps | cpu."""
+    want = str(cfg.get("diarize.device", cfg.get("device", "cpu")) or "cpu").strip().lower()
+    return want if want in ("cuda", "xpu", "mps") else "cpu"
+
+
 def run_diarize(wav_path: str | Path, cfg, out_path: str | Path) -> dict:
     pipe = _load_pipeline(cfg)
-    if cfg.get("device", "cuda") == "cuda":
+    want = _torch_device_name(cfg)
+    if want != "cpu":
         try:
             import torch
 
-            if torch.cuda.is_available():
-                pipe.to(torch.device("cuda"))
-        except Exception:  # noqa: BLE001
+            ok = {"cuda": torch.cuda.is_available,
+                  "xpu": getattr(getattr(torch, "xpu", None), "is_available", lambda: False),
+                  "mps": getattr(getattr(torch.backends, "mps", None), "is_available", lambda: False)}[want]()
+            if ok:
+                pipe.to(torch.device(want))
+        except Exception:  # noqa: BLE001 - unsupported op / missing backend -> stay on CPU
             pass
     kwargs = {}
     n = cfg.get("diarize.num_speakers")

@@ -11,11 +11,22 @@ import yaml
 DEFAULTS: dict = {
     "source_lang": "auto",   # ISO 639-1, or "auto" = let Whisper detect it
     "target_lang": "hi",
-    "device": "auto",        # auto | cuda | cpu  (auto = picked from the detected hardware)
+    "device": "auto",        # auto | cuda | xpu | mps | cpu  (auto = picked from the detected hardware)
     "workdir": "work",
     "hardware": {
-        "min_vram_clone_gb": 7.5,   # below this VRAM, voice cloning auto-falls back to edge draft TTS
-        "min_vram_llm_gb": 5.5,     # below this VRAM, the translation LLM runs on CPU
+        "min_vram_asr_fp16_gb": 4.0,  # below this VRAM, GPU ASR uses int8_float16 instead of float16
+        "min_vram_diarize_gb": 3.0,   # below this memory, diarization stays on CPU
+        "min_vram_clone_gb": 7.5,     # below this memory, voice cloning auto-falls back to edge draft TTS
+        "min_vram_gpu_gb": 3.0,       # below this, a GPU is not worth a 2.5 GB PyTorch download (auto-install)
+        "llm_layers": 28,             # Hy-MT3-7B blocks (for partial GPU offload)
+        "llm_layer_gb": 0.185,        # ~VRAM per block at Q4_K_M
+        "llm_reserve_gb": 1.5,        # VRAM kept free for compute buffers / context
+        "llm_kv_gb": 1.2,             # KV-cache cost when all blocks are on the GPU
+        "llm_min_layers": 4,          # fewer layers than this is not worth offloading
+    },
+    "deps": {
+        "auto_install": True,         # before a job: pip-install missing stage packages into this venv
+        "auto_gpu_torch": True,       # also install the vendor PyTorch wheel when the GPU is worth it (>= min_vram_gpu_gb)
     },
     "update": {
         "mode": "auto",             # auto (guarded) | notify | off
@@ -26,6 +37,7 @@ DEFAULTS: dict = {
     "asr": {
         "backend": "faster-whisper",
         "model": "large-v3-turbo",
+        "device": "auto",           # auto -> cuda on NVIDIA CUDA, else cpu (CTranslate2 has no other GPU backend)
         "compute_type": "auto",     # auto -> float16 on CUDA, int8 on CPU (int8_float16 on <4 GB VRAM)
         "vad_filter": True,
         "beam_size": 5,
@@ -33,6 +45,7 @@ DEFAULTS: dict = {
     "diarize": {
         "backend": "pyannote",
         "model": "pyannote/speaker-diarization-community-1",
+        "device": "auto",           # auto -> the PyTorch device (cuda/xpu/mps) when memory allows, else cpu
         "num_speakers": None,   # None = auto-detect; set 2/3 only if auto gets it wrong
         "hf_token": None,
     },
@@ -48,7 +61,7 @@ DEFAULTS: dict = {
         "model_path": None,
         "base_url": "http://127.0.0.1:8080/v1",
         "n_ctx": 8192,
-        "n_gpu_layers": "auto",   # auto -> -1 (full offload) with enough VRAM, else 0 (CPU)
+        "n_gpu_layers": "auto",   # auto -> -1 (all blocks on GPU) if they fit, else a partial count, else 0 (CPU)
         "temperature": 0.3,
         "top_p": 0.6,
         "top_k": 20,
@@ -60,7 +73,8 @@ DEFAULTS: dict = {
         "keep_latin": "proper nouns, brand names, English tech terms",
     },
     "tts": {
-        "backend": "auto",       # auto -> voxcpm (clone) with enough VRAM, else edge (draft) | voxcpm | edge
+        "backend": "auto",       # auto -> voxcpm (clone) with enough GPU memory, else edge (draft) | voxcpm | edge
+        "fallback_to_edge": True,  # if the clone model fails to load on this GPU build, drop back to edge draft
         "model": "openbmb/VoxCPM2",
         "cfg_value": 2.0,
         "inference_timesteps": 10,

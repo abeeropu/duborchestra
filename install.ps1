@@ -38,6 +38,30 @@ Say "Creating virtualenv .venv"
 $vpy = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
 & $vpy -m pip install -q -U pip wheel
 
+Say "Detecting GPU for the right PyTorch build"
+$torchIndex = ""
+try {
+  $nv = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+  if ($nv) {
+    $cc = (& $nv.Source --query-gpu=compute_cap --format=csv,noheader 2>$null | Select-Object -First 1)
+    if ($cc) { $cc = "$cc".Trim() }
+    if ($cc -match '^(5|6)\.' -or $cc -in @('7.0', '7.5')) { $torchIndex = "https://download.pytorch.org/whl/cu126" }
+    else { $torchIndex = "https://download.pytorch.org/whl/cu128" }
+  } else {
+    $gpus = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue
+    if ($gpus | Where-Object { $_.Name -match 'AMD|Radeon' }) {
+      Write-Host "AMD GPU on Windows: no official ROCm PyTorch wheel - using the CPU build (llama.cpp Vulkan can still be used)." -ForegroundColor Yellow
+    } elseif ($gpus | Where-Object { $_.Name -match 'Intel' }) {
+      $torchIndex = "https://download.pytorch.org/whl/xpu"
+    }
+  }
+} catch { Write-Host "GPU detection skipped: $_" -ForegroundColor Yellow }
+if ($torchIndex) {
+  Say "Installing PyTorch GPU build ($torchIndex)"
+  & $vpy -m pip install -q torch --index-url $torchIndex
+  if ($LASTEXITCODE -ne 0) { Write-Host "GPU torch wheel failed - will use the CPU build" -ForegroundColor Yellow }
+}
+
 Say "Installing DubOrchestra + stage backends (5-15 min the first time)"
 & $vpy -m pip install -q -e ".[asr,diarize,translate,tts,draft,shots,ui]"
 
@@ -51,8 +75,9 @@ Write-Host @"
 
 Next steps:
   .\.venv\Scripts\Activate.ps1
+  duborchestra                         # plug and play: opens the web UI on http://127.0.0.1:7860
+  # or: duborchestra run -i episode.mp4
+  # before every job it auto-updates if a safe update exists and auto-installs missing deps
   `$env:HF_TOKEN = "hf_xxx"            # free token; accept pyannote/speaker-diarization-community-1 terms once
-  python scripts\download_models.py    # pre-fetch ~12-15 GB of weights (optional, recommended)
-  duborchestra run -i episode.mp4 -c config.yaml
-  duborchestra ui  -c config.yaml      # browser UI at http://127.0.0.1:7860
+  python scripts\download_models.py    # optional: pre-fetch ~12-15 GB of weights now instead of on first job
 "@

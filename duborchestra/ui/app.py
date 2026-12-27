@@ -12,15 +12,19 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import queue
 import re
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 
+import yaml
+
 from .. import update
 from ..languages import VOXCPM2_LANGS, WHISPER_LANG_NAMES, WHISPER_LANGS
-from ..pipeline import Pipeline
 
 AUTO_LABEL = "Auto (detect language)"
 
@@ -73,8 +77,30 @@ def _as_path(video) -> str | None:
     return str(video) if video else None
 
 
+def _project_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _job_command(cfg_path: Path, input_path: str) -> list[str]:
+    """Command for one UI job. A fresh `duborchestra run` process updates + installs deps before starting."""
+    return [sys.executable, "-m", "duborchestra", "run", "--input", str(input_path), "--config", str(cfg_path)]
+
+
+def _job_env() -> dict:
+    env = dict(os.environ)
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
-    """Generator driving one dubbing job: yields (console, status, video, srt, report, result_row)."""
+    """Generator driving one dubbing job: yields (console, status, video, srt, report, result_row).
+
+    Each job runs in its own `duborchestra run` subprocess: the child checks for updates
+    (only here, before the job starts), installs missing dependencies, takes the job lock,
+    and exits when finished - so no update can happen mid-job and every new job uses the
+    latest code with fresh GPU memory.
+    """
     opts = opts or {}
     path = _as_path(video)
     if not path:
@@ -84,7 +110,11 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
     c.set("source_lang", "auto" if str(src).startswith("Auto") else str(src).split(" ")[0])
     c.set("target_lang", str(tgt).split(" ")[0])
     c.set("diarize.num_speakers", None)          # speakers are always auto-detected
-    c.set("workdir", str(Path(c.get("workdir", "work")) / f"job_{time.strftime('%Y%m%d_%H%M%S')}"))
+    job_dir = Path(c.get("workdir", "work")) / f"job_{time.strftime('%Y%m%d_%H%M%S')}"
+    if not job_dir.is_absolute():
+        job_dir = _project_root() / job_dir
+    job_dir.mkdir(parents=True, exist_ok=True)
+    c.set("workdir", str(job_dir))
 
     # "Remove background sound": ON -> dubbed voices only (no bed); OFF -> keep the config bed.
     c.set("render.bed", "none" if opts.get("remove_bg") else cfg.get("render.bed", "original"))
@@ -105,19 +135,29 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
         if opts.get(okey) is not None:
             c.set(key, float(opts[okey]))
 
+    cfg_path = job_dir / "job_config.yaml"
+    cfg_path.write_text(yaml.safe_dump(c.data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
     q: queue.Queue = queue.Queue()
     box: dict = {}
 
-    def log(msg) -> None:
-        q.put(str(msg))
-
     def worker() -> None:
         try:
-            pipe = Pipeline(c, path, log=log)
-            box["pipe"] = pipe
-            pipe.run()
+            kw = {}
+            if sys.platform == "win32":
+                kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.Popen(
+                _job_command(cfg_path, path), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
+                env=_job_env(), cwd=str(_project_root()), **kw,
+            )
+            box["proc"] = proc
+            for line in proc.stdout:
+                q.put(line.rstrip("\r\n"))
+            box["rc"] = proc.wait()
         except Exception as exc:  # noqa: BLE001 - surfaced in the console
             box["error"] = f"{type(exc).__name__}: {exc}"
+            box["rc"] = -1
         finally:
             q.put(None)
 
@@ -170,9 +210,13 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
         lines.append(f"[error] {box['error']}")
         yield (gr.update(value=screen()), f"Failed after {elapsed:.1f}s — see console.", *idle)
         return
+    if box.get("rc", 1) != 0:
+        lines.append("")
+        lines.append(f"[error] job exited with code {box.get('rc')}")
+        yield (gr.update(value=screen()), f"Failed after {elapsed:.1f}s — see console.", *idle)
+        return
 
-    pipe = box["pipe"]
-    out_dir = pipe.workdir / "09_render"
+    out_dir = job_dir / "09_render"
     final, srt = out_dir / "final.mp4", out_dir / "dub.srt"
     summary = json.loads((out_dir / "timing_report.json").read_text(encoding="utf-8")).get("summary", {})
     lines.append("")

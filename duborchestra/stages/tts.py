@@ -78,6 +78,12 @@ class VoxCPMBackend:
         self.cfg = cfg
         self.model = VoxCPM.from_pretrained(cfg.get("tts.model", "openbmb/VoxCPM2"), load_denoiser=False)
         self.sr = int(getattr(getattr(self.model, "tts_model", None), "sample_rate", 48000))
+        dev = str(cfg.get("device", "cpu") or "cpu").strip().lower()
+        if dev in ("cuda", "xpu", "mps") and hasattr(self.model, "to"):
+            try:
+                self.model.to(dev)          # best effort: some builds pick the device themselves
+            except Exception:  # noqa: BLE001
+                pass
 
     def synth(self, text: str, out_path: Path, ref: dict | None = None) -> None:
         import soundfile as sf
@@ -121,6 +127,15 @@ class EdgeBackend:
         _run_async(edge_tts.Communicate(text, voice).save(str(out_path)))
 
 
+def _cfg_with(cfg, path: str, value):
+    """Shallow copy of cfg with one dot-path changed (works for Config and dict-like test doubles)."""
+    import copy
+
+    c = copy.deepcopy(cfg)
+    c.set(path, value)
+    return c
+
+
 def make_backend(cfg):
     backend = str(cfg.get("tts.backend", "auto"))
     if backend == "auto":           # normally resolved by hardware.resolve(); safe fallback for direct calls
@@ -136,7 +151,16 @@ def run_tts(lines: list[dict], refs: dict, cfg, workdir: Path, out_path: str | P
     workdir = Path(workdir)
     wav_dir = workdir / "tts"
     wav_dir.mkdir(parents=True, exist_ok=True)
-    backend = make_backend(cfg)
+    try:
+        backend = make_backend(cfg)
+    except Exception as exc:  # noqa: BLE001 - clone model cannot load on this GPU build -> edge draft
+        if str(cfg.get("tts.backend", "auto")) == "voxcpm" and bool(cfg.get("tts.fallback_to_edge", True)):
+            print(f"[tts] voice clone unavailable on this machine ({type(exc).__name__}: {exc}); "
+                  f"falling back to edge draft voices")
+            cfg = _cfg_with(cfg, "tts.backend", "edge")
+            backend = make_backend(cfg)
+        else:
+            raise
     speakers = sorted({ln["speaker"] for ln in lines})
     spk_index = {s: i for i, s in enumerate(speakers)}
 

@@ -1,13 +1,21 @@
-"""Hardware auto-detection + adaptive profile.
+"""Hardware auto-detection + per-stage backend plan (NVIDIA / AMD / Intel / Apple / CPU).
 
-DubOrchestra should run on any machine without hand-editing config:
-  * CUDA GPU with >= 7.5 GB VRAM   -> full clone stack on GPU (VoxCPM2 + Hy-MT3 offload)
-  * CUDA GPU with 5.5-7.5 GB       -> GPU ASR + GPU LLM, draft TTS (edge) to stay inside VRAM
-  * CUDA GPU with < 5.5 GB         -> GPU ASR (int8_float16), CPU LLM, draft TTS
-  * no usable CUDA (CPU / Apple)   -> CPU int8 ASR, CPU LLM, draft TTS (edge)
+Tier-1 rule: every stage gets its own backend, and a stage only takes a GPU path
+that the probe confirms is available -- anything unproven stays on CPU (never crashes).
+
+    detect()      raw facts: GPU vendor / VRAM / compute-cap, torch build, llama.cpp backend
+    resolve()     per-stage plan written into cfg (device, asr.*, diarize.*, tts.*, translate.*)
+    describe()    one-line log summary
+    wheel_plan()  which PyTorch wheel index (if any) would unlock the GPU on this box
+
+Engines differ in what they can use:
+    * CTranslate2 (faster-whisper ASR)  -> CUDA or CPU only
+    * PyTorch (pyannote, VoxCPM2)       -> CUDA, ROCm (as "cuda"), XPU, MPS, CPU
+    * llama.cpp (Hy-MT3 GGUF)           -> CUDA, Vulkan, HIP/ROCm, SYCL, Metal, CPU
+    * ffmpeg (render)                   -> always CPU
 
 Detection never imports torch (that alone can take 30 s+ on CPU-only installs): it
-reads torch/version.py and asks nvidia-smi instead.
+reads torch/version.py and asks nvidia-smi / sysfs / WMI / llama_cpp instead.
 """
 
 from __future__ import annotations
@@ -21,6 +29,15 @@ import subprocess
 import sys
 from functools import lru_cache
 from pathlib import Path
+
+# PyTorch wheel indexes per vendor. Pascal/Volta (compute < 7.0) were dropped from
+# cu128+ wheels, so those cards need the cu126 build; Turing and newer take cu128.
+TORCH_INDEX = {
+    "nvidia_pascal": "https://download.pytorch.org/whl/cu126",
+    "nvidia": "https://download.pytorch.org/whl/cu128",
+    "amd_linux": "https://download.pytorch.org/whl/rocm6.4",
+    "intel": "https://download.pytorch.org/whl/xpu",
+}
 
 
 # ------------------------------------------------------------------ detection
@@ -55,8 +72,8 @@ def _ram_gb() -> float:
 
 
 def _torch_info() -> dict:
-    """torch version + CUDA build read from torch/version.py without importing torch."""
-    out = {"installed": False, "version": None, "cuda": None}
+    """torch version + build tags (cuda / hip / xpu) read from torch/version.py without importing torch."""
+    out = {"installed": False, "version": None, "cuda": None, "hip": None, "xpu": None}
     try:
         spec = importlib.util.find_spec("torch")
     except Exception:  # noqa: BLE001
@@ -69,120 +86,319 @@ def _torch_info() -> dict:
         m = re.search(r"__version__\s*=\s*['\"]([^'\"]+)", txt)
         if m:
             out["version"] = m.group(1)
-        m = re.search(r"^cuda\s*=\s*(None|['\"]?[\d.]+)", txt, flags=re.M)
-        if m:
-            out["cuda"] = None if m.group(1) == "None" else m.group(1).strip("'\"")
+        for key in ("cuda", "hip", "xpu"):
+            m = re.search(rf"^{key}\s*=\s*(None|['\"]?[\w.+-]+)", txt, flags=re.M)
+            if m:
+                out[key] = None if m.group(1) == "None" else m.group(1).strip("'\"")
     except Exception:  # noqa: BLE001
         pass
     return out
 
 
-def _nvidia_smi() -> tuple[str, float] | None:
+def _nvidia_smi() -> tuple[str, float, str | None] | None:
+    """(name, vram_gb, compute_cap) from nvidia-smi, or None when there is no working NVIDIA driver."""
     exe = shutil.which("nvidia-smi")
     if not exe:
         return None
-    try:
-        r = subprocess.run([exe, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
-                           capture_output=True, text=True, timeout=8)
-        if r.returncode == 0 and r.stdout.strip():
-            first = r.stdout.strip().splitlines()[0]
-            parts = [p.strip() for p in first.split(",")]
-            return parts[0], round(float(parts[1]) / 1024.0, 1)
-    except Exception:  # noqa: BLE001
-        pass
+    for fields in ("name,memory.total,compute_cap", "name,memory.total"):
+        try:
+            r = subprocess.run([exe, f"--query-gpu={fields}", "--format=csv,noheader,nounits"],
+                               capture_output=True, text=True, timeout=8)
+            if r.returncode == 0 and r.stdout.strip():
+                parts = [p.strip() for p in r.stdout.strip().splitlines()[0].split(",")]
+                vram = round(float(parts[1]) / 1024.0, 1)
+                cc = parts[2] if len(parts) > 2 and re.match(r"^\d+\.\d+$", parts[2]) else None
+                return parts[0], vram, cc
+        except Exception:  # noqa: BLE001
+            continue
     return None
 
 
+def _vendor_of(name: str) -> str:
+    n = (name or "").lower()
+    if "nvidia" in n or "geforce" in n or "quadro" in n or "tesla" in n:
+        return "nvidia"
+    if "amd" in n or "radeon" in n or "firepro" in n:
+        return "amd"
+    if "intel" in n:
+        return "intel"
+    return ""
+
+
+def _windows_video_controllers() -> list[tuple[str, float]]:
+    """(name, vram_gb) for every display adapter, via CIM (used when nvidia-smi is missing)."""
+    try:
+        ps = ("Get-CimInstance Win32_VideoController | ForEach-Object { \"$($_.Name)|$($_.AdapterRAM)\" }")
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=10)
+        out = []
+        for line in (r.stdout or "").splitlines():
+            if "|" in line:
+                name, ram = line.rsplit("|", 1)
+                try:
+                    gb = round(float(ram) / 1e9, 1)
+                except ValueError:
+                    gb = 0.0
+                if name.strip():
+                    out.append((name.strip(), gb))
+        return out
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _linux_drm_gpus() -> list[dict]:
+    """AMD / Intel GPUs from /sys/class/drm (used when nvidia-smi is missing)."""
+    out = []
+    try:
+        for card in sorted(Path("/sys/class/drm").glob("card[0-9]*")):
+            dev = card / "device"
+            try:
+                vid = (dev / "vendor").read_text(encoding="utf-8").strip().lower()
+            except OSError:
+                continue
+            vendor = {"0x1002": "amd", "0x8086": "intel", "0x10de": "nvidia"}.get(vid)
+            if not vendor:
+                continue
+            vram = 0.0
+            try:
+                vram = round(int((dev / "mem_info_vram_total").read_text().strip()) / 1e9, 1)
+            except Exception:  # noqa: BLE001
+                pass
+            out.append({"vendor": vendor, "name": f"{vendor.upper()} GPU", "vram_gb": vram})
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
 def _detect_gpu() -> dict:
-    gpu = {"kind": "none", "name": "", "vram_gb": 0.0, "torch": None, "torch_cuda": None, "nvidia_smi": None}
-    ti = _torch_info()
-    gpu["torch"], gpu["torch_cuda"] = ti["version"], ti["cuda"]
+    gpu = {"vendor": "none", "name": "", "vram_gb": 0.0, "compute_cap": None, "driver_ok": False}
     nv = _nvidia_smi()
     if nv:
-        gpu["nvidia_smi"] = nv[0]
-    if sys.platform == "darwin" and platform.machine() in ("arm64", "aarch64"):
-        gpu.update(kind="mps", name="Apple Silicon GPU (MPS)")
+        gpu.update(vendor="nvidia", name=nv[0], vram_gb=nv[1], compute_cap=nv[2], driver_ok=True)
         return gpu
-    if nv and ti["installed"] and ti["cuda"]:
-        gpu.update(kind="cuda", name=nv[0], vram_gb=nv[1])
+    if sys.platform == "darwin" and platform.machine() in ("arm64", "aarch64"):
+        gpu.update(vendor="apple", name="Apple Silicon GPU", vram_gb=_ram_gb(), driver_ok=True)
+        return gpu
+    found: list[dict] = []
+    if sys.platform == "win32":
+        for name, gb in _windows_video_controllers():
+            v = _vendor_of(name)
+            if v:
+                found.append({"vendor": v, "name": name, "vram_gb": gb})
+    elif sys.platform.startswith("linux"):
+        found = _linux_drm_gpus()
+    if found:
+        order = {"amd": 0, "nvidia": 1, "intel": 2}   # prefer a discrete card over an iGPU
+        best = sorted(found, key=lambda g: order.get(g["vendor"], 9))[0]
+        gpu.update(vendor=best["vendor"], name=best["name"], vram_gb=float(best.get("vram_gb") or 0.0), driver_ok=False)
     return gpu
+
+
+def _llama_info(vendor: str) -> dict:
+    """Is llama-cpp-python installed, and was it built with GPU offload?"""
+    out = {"installed": False, "gpu_offload": False, "backend": "cpu"}
+    try:
+        if importlib.util.find_spec("llama_cpp") is None:
+            return out
+    except Exception:  # noqa: BLE001
+        return out
+    out["installed"] = True
+    try:
+        import llama_cpp
+
+        fn = getattr(llama_cpp, "llama_supports_gpu_offload", None)
+        ok = bool(fn()) if fn else False
+    except Exception:  # noqa: BLE001
+        ok = False
+    out["gpu_offload"] = ok
+    if ok:
+        out["backend"] = {"nvidia": "cuda", "amd": "rocm" if sys.platform.startswith("linux") else "vulkan",
+                          "intel": "vulkan", "apple": "metal"}.get(vendor, "vulkan")
+    return out
 
 
 @lru_cache(maxsize=1)
 def detect() -> dict:
-    """Machine summary: OS, CPU cores, RAM, GPU (cached per process)."""
+    """Machine summary: OS, CPU cores, RAM, GPU vendor, torch build, llama.cpp backend (cached per process)."""
+    gpu = _detect_gpu()
+    ti = _torch_info()
+    apple = sys.platform == "darwin" and platform.machine() in ("arm64", "aarch64")
+    vendor = gpu["vendor"]
+    if ti["cuda"] and vendor == "nvidia":
+        build, tdev = "cuda", "cuda"
+    elif ti["hip"] and vendor == "amd":
+        build, tdev = "rocm", "cuda"          # ROCm builds expose the device as "cuda" in PyTorch
+    elif ti["xpu"] and vendor == "intel":
+        build, tdev = "xpu", "xpu"
+    elif apple and ti["installed"]:
+        build, tdev = "mps", "mps"
+    else:
+        build = "cuda" if ti["cuda"] else "rocm" if ti["hip"] else "xpu" if ti["xpu"] else "cpu"
+        tdev = "cpu"
+    ti = dict(ti, build=build, device=tdev)
     return {
         "os": f"{platform.system()} {platform.release()}",
         "machine": platform.machine(),
         "python": platform.python_version(),
         "cpu_count": os.cpu_count() or 1,
         "ram_gb": _ram_gb(),
-        "gpu": _detect_gpu(),
+        "gpu": gpu,
+        "torch": ti,
+        "llama": _llama_info(vendor),
     }
 
 
 # -------------------------------------------------------------------- profile
+def _llm_layers_for(cfg, mem: float) -> int:
+    """How many of the translator's layers fit on the GPU (-1 = all of them).
+
+    Partial offload: llama.cpp keeps `n_gpu_layers` blocks in VRAM and runs the rest on CPU,
+    so a 4 GB card still gets most of the speed-up.
+    """
+    total = int(cfg.get("hardware.llm_layers", 28))
+    per = float(cfg.get("hardware.llm_layer_gb", 0.185))
+    reserve = float(cfg.get("hardware.llm_reserve_gb", 1.5))
+    kv = float(cfg.get("hardware.llm_kv_gb", 1.2))
+    min_layers = int(cfg.get("hardware.llm_min_layers", 4))
+    if total <= 0 or per <= 0:
+        return 0
+    if mem >= total * per + kv:
+        return -1
+    n = int((mem - reserve) / per)
+    if n < min_layers:
+        return 0
+    return min(n, total - 1)
+
+
 def resolve(cfg, info: dict | None = None) -> dict:
-    """Resolve every `auto` hardware setting in cfg and return the chosen profile.
+    """Resolve every `auto` hardware setting in cfg and return the per-stage plan.
 
     Explicit values in cfg always win; only "auto" (or None) is decided here.
     """
     info = info or detect()
     gpu = info.get("gpu") or {}
-    kind = str(gpu.get("kind", "none"))
+    vendor = str(gpu.get("vendor", "none"))
     vram = float(gpu.get("vram_gb") or 0.0)
+    ti = info.get("torch") or {}
+    llama = info.get("llama") or {}
+    mem = vram                                    # Apple: vram_gb is unified memory
+    avail_dev = str(ti.get("device", "cpu"))
     clone_min = float(cfg.get("hardware.min_vram_clone_gb", 7.5))
-    llm_min = float(cfg.get("hardware.min_vram_llm_gb", 5.5))
+    asr_fp16_min = float(cfg.get("hardware.min_vram_asr_fp16_gb", 4.0))
+    dia_min = float(cfg.get("hardware.min_vram_diarize_gb", 3.0))
+    gpu_min = float(cfg.get("hardware.min_vram_gpu_gb", 3.0))
 
     want_dev = str(cfg.get("device", "auto") or "auto").strip().lower()
     fallback = False
     if want_dev == "auto":
-        device = "cuda" if kind == "cuda" else "cpu"
+        device = avail_dev
     else:
         device = want_dev
-        if device == "cuda" and kind != "cuda":
+        if device != "cpu" and device != avail_dev:
             device, fallback = "cpu", True
-    has_cuda = device == "cuda" and kind == "cuda"
 
+    # ASR (CTranslate2): CUDA or CPU only, and only an NVIDIA CUDA build counts
+    asr_dev = str(cfg.get("asr.device", "auto") or "auto").strip().lower()
+    if asr_dev == "auto":
+        asr_dev = "cuda" if (device == "cuda" and vendor == "nvidia") else "cpu"
+    elif asr_dev not in ("cuda", "cpu"):
+        asr_dev = "cpu"
     asr_ct = str(cfg.get("asr.compute_type", "auto") or "auto").strip().lower()
     if asr_ct == "auto":
-        if has_cuda:
-            asr_ct = "float16" if vram >= 4.0 else "int8_float16"
+        if asr_dev == "cuda":
+            asr_ct = "float16" if vram >= asr_fp16_min else "int8_float16"
         else:
             asr_ct = "int8"
 
+    # Diarize (PyTorch): follow the torch device when there is enough memory
+    dia_dev = str(cfg.get("diarize.device", "auto") or "auto").strip().lower()
+    if dia_dev == "auto":
+        dia_dev = device if (device != "cpu" and mem >= dia_min) else "cpu"
+
+    # TTS: zero-shot clone needs a real GPU with enough memory, else Edge draft
     tts = str(cfg.get("tts.backend", "auto") or "auto").strip().lower()
     if tts == "auto":
-        tts = "voxcpm" if (has_cuda and vram >= clone_min) else "edge"
+        tts = "voxcpm" if (device != "cpu" and mem >= clone_min) else "edge"
 
-    layers = cfg.get("translate.n_gpu_layers", "auto")
-    if layers in ("auto", None):
-        layers = -1 if (has_cuda and vram >= llm_min) else 0
-    layers = int(layers)
+    # Translator (llama.cpp): its own GPU probe; full or partial layer offload
+    llm_ok = bool(llama.get("gpu_offload")) and vendor != "none" and mem > 0
+    layers_cfg = cfg.get("translate.n_gpu_layers", "auto")
+    if layers_cfg in ("auto", None):
+        layers = _llm_layers_for(cfg, mem) if llm_ok else 0
+    else:
+        layers = int(layers_cfg)
 
     cfg.set("device", device)
+    cfg.set("asr.device", asr_dev)
     cfg.set("asr.compute_type", asr_ct)
+    cfg.set("diarize.device", dia_dev)
     cfg.set("tts.backend", tts)
     cfg.set("translate.n_gpu_layers", layers)
 
+    needs_gpu_install = bool(
+        vendor in ("nvidia", "amd", "intel") and device == "cpu" and gpu.get("driver_ok") and mem >= gpu_min
+    )
     return {
-        "device": device, "asr_compute_type": asr_ct, "tts_backend": tts, "llm_gpu_layers": layers,
-        "gpu_kind": kind, "gpu_name": gpu.get("name", ""), "vram_gb": vram,
+        "device": device, "torch_build": ti.get("build", "cpu"),
+        "asr_device": asr_dev, "asr_compute_type": asr_ct, "diarize_device": dia_dev,
+        "tts_backend": tts, "llm_gpu_layers": layers,
+        "llm_backend": (llama.get("backend", "cpu") if llm_ok else "cpu"), "llm_gpu_offload": llm_ok,
+        "vendor": vendor, "gpu_kind": vendor, "gpu_name": gpu.get("name", ""), "vram_gb": vram,
+        "compute_cap": gpu.get("compute_cap"), "driver_ok": bool(gpu.get("driver_ok")),
+        "torch": ti, "llama": llama, "needs_gpu_install": needs_gpu_install,
         "ram_gb": float(info.get("ram_gb") or 0.0), "cpu_count": int(info.get("cpu_count") or 1),
         "fallback": fallback, "info": info,
     }
 
 
 def describe(p: dict) -> str:
-    """One-line summary for logs, e.g. '[auto] device=cuda [RTX 3060 (12.0 GB VRAM)] | ...'."""
-    if p["gpu_kind"] == "cuda":
-        gpu = f"{p['gpu_name']} ({p['vram_gb']:.1f} GB VRAM)"
-    elif p["gpu_kind"] == "mps":
-        gpu = "Apple Silicon GPU (CPU-mode pipeline)"
+    """One-line summary for logs, e.g. '[auto] device=cuda [RTX 3060 (12.0 GB)] | asr=cuda/float16 | ...'."""
+    vendor = p.get("vendor", p.get("gpu_kind", "none"))
+    if vendor == "none":
+        gpu = "no GPU"
+    elif vendor == "apple":
+        gpu = f"{p.get('gpu_name') or 'Apple Silicon'} ({p.get('ram_gb', 0):.0f} GB unified)"
     else:
-        gpu = "no CUDA GPU"
-    s = (f"device={p['device']} [{gpu}] | asr={p['asr_compute_type']} | tts={p['tts_backend']} | "
-         f"llm_gpu_layers={p['llm_gpu_layers']}")
+        gpu = f"{p.get('gpu_name') or vendor} ({p.get('vram_gb', 0.0):.1f} GB)"
+    s = (f"device={p['device']} [{gpu}] | asr={p['asr_device']}/{p['asr_compute_type']} | "
+         f"diarize={p['diarize_device']} | translate={p.get('llm_backend', 'cpu')} layers={p['llm_gpu_layers']} | "
+         f"tts={p['tts_backend']}")
     if p.get("fallback"):
-        s += " | cuda requested but unavailable -> cpu"
+        s += " | requested device unavailable -> cpu"
+    if p.get("needs_gpu_install"):
+        s += " | GPU idle: run `duborchestra doctor --install-gpu`"
     return s
+
+
+def wheel_plan(info: dict | None = None, cfg=None) -> dict | None:
+    """Which PyTorch wheel (if any) would unlock the GPU on this machine. None = nothing to do."""
+    info = info or detect()
+    gpu = info.get("gpu") or {}
+    vendor = str(gpu.get("vendor", "none"))
+    ti = info.get("torch") or {}
+    if vendor == "nvidia":
+        if ti.get("device") == "cuda":
+            return None
+        cc = gpu.get("compute_cap")
+        try:
+            cc_f = float(cc) if cc is not None else None
+        except (TypeError, ValueError):
+            cc_f = None
+        if cc_f is not None and cc_f < 7.0:
+            key, url = "cu126", TORCH_INDEX["nvidia_pascal"]
+        else:
+            key, url = "cu128", TORCH_INDEX["nvidia"]
+        return {"package": "torch", "index_url": url, "wheel": key,
+                "reason": f"{gpu.get('name') or 'NVIDIA GPU'} (compute {cc or '?'}) needs a CUDA torch build ({key})"}
+    if vendor == "amd":
+        if ti.get("device") == "cuda":
+            return None
+        if sys.platform.startswith("linux") and gpu.get("driver_ok"):
+            return {"package": "torch", "index_url": TORCH_INDEX["amd_linux"], "wheel": "rocm",
+                    "reason": f"{gpu.get('name') or 'AMD GPU'} needs a ROCm torch build (Linux)"}
+        return None
+    if vendor == "intel":
+        if ti.get("device") == "xpu":
+            return None
+        return {"package": "torch", "index_url": TORCH_INDEX["intel"], "wheel": "xpu",
+                "reason": f"{gpu.get('name') or 'Intel GPU'} needs an XPU torch build"}
+    return None

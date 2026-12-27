@@ -10,7 +10,10 @@ from ..utils import save_json
 def _load_model(cfg):
     from faster_whisper import WhisperModel
 
-    device = cfg.get("device", "auto")
+    # CTranslate2 speaks "cuda" or "cpu" only (any other torch device falls back to CPU)
+    device = str(cfg.get("asr.device", cfg.get("device", "auto")) or "auto").strip().lower()
+    if device not in ("cuda", "cpu"):
+        device = "cpu"
     compute_type = str(cfg.get("asr.compute_type", "auto"))
     if compute_type == "auto":      # normally resolved by hardware.resolve(); safe fallback for direct calls
         compute_type = "float16" if device == "cuda" else "int8"

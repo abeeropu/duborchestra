@@ -3,22 +3,34 @@
 
 source_lang: auto          # ISO 639-1, or "auto" = Whisper detects the language
 target_lang: hi            # ISO 639-1 target language (Hy-MT3 + VoxCPM2)
-device: auto               # auto | cuda | cpu  (auto = chosen from the detected hardware)
+device: auto               # auto | cuda | xpu | mps | cpu  (auto = chosen from the detected hardware)
 workdir: work
 
 hardware:
-  min_vram_clone_gb: 7.5   # below this VRAM, voice cloning auto-falls back to edge draft TTS
-  min_vram_llm_gb: 5.5     # below this VRAM, the translation LLM runs on CPU
+  min_vram_asr_fp16_gb: 4.0  # below this VRAM, GPU ASR uses int8_float16
+  min_vram_diarize_gb: 3.0   # below this memory, diarization stays on CPU
+  min_vram_clone_gb: 7.5     # below this memory, voice cloning auto-falls back to edge draft TTS
+  min_vram_gpu_gb: 3.0       # below this, a GPU is not worth the automatic 2.5 GB PyTorch download
+  llm_layers: 28             # Hy-MT3-7B blocks (partial GPU offload: as many as fit in VRAM)
+  llm_layer_gb: 0.185        # ~VRAM per block at Q4_K_M
+  llm_reserve_gb: 1.5        # VRAM kept free for compute buffers
+  llm_kv_gb: 1.2             # KV-cache cost when every block is on the GPU
+  llm_min_layers: 4          # fewer blocks than this is not worth offloading
+
+deps:
+  auto_install: true         # before a job: pip-install missing stage packages into this venv
+  auto_gpu_torch: true       # also install the matching vendor PyTorch wheel (cu126/cu128/rocm/xpu)
 
 update:
-  mode: auto               # auto (guarded: only safe fast-forwards) | notify | off
-  channel: stable          # stable = latest release tag (falls back to branch) | main
+  mode: auto                 # auto (guarded, only before a new job - never while a job runs) | notify | off
+  channel: stable            # stable = latest release tag (falls back to branch) | main
   interval_hours: 24
   remote: origin
 
 asr:
   backend: faster-whisper
   model: large-v3-turbo    # large-v3-turbo | large-v3 | medium ...
+  device: auto             # auto -> cuda on NVIDIA CUDA, else cpu (CTranslate2 has no other GPU backend)
   compute_type: auto       # auto -> float16 on CUDA, int8 on CPU (int8_float16 below 4 GB VRAM)
   vad_filter: true
   beam_size: 5
@@ -26,6 +38,7 @@ asr:
 diarize:
   backend: pyannote
   model: pyannote/speaker-diarization-community-1
+  device: auto             # auto -> PyTorch device (cuda/xpu/mps) when memory allows, else cpu
   num_speakers: null       # null = auto-detect (recommended); set 2/3 only if auto gets it wrong
   hf_token: null           # or export HF_TOKEN
 
@@ -41,7 +54,7 @@ translate:
   model_path: null          # local .gguf path overrides hf_repo/hf_file
   base_url: http://127.0.0.1:8080/v1   # used by llama_server backend (still local!)
   n_ctx: 8192
-  n_gpu_layers: auto       # auto -> -1 (full GPU offload) with enough VRAM, else 0 (CPU)
+  n_gpu_layers: auto       # auto -> -1 (all blocks on GPU) if they fit, else partial count, else 0 (CPU)
   temperature: 0.3
   top_p: 0.6
   top_k: 20
@@ -53,7 +66,8 @@ translate:
   keep_latin: "proper nouns, brand names, English tech terms"
 
 tts:
-  backend: auto             # auto -> voxcpm (clone) with enough VRAM, else edge (draft) | voxcpm | edge
+  backend: auto             # auto -> voxcpm (clone) with enough GPU memory, else edge (draft) | voxcpm | edge
+  fallback_to_edge: true    # if the clone model fails to load on this GPU build, drop back to edge draft
   model: openbmb/VoxCPM2
   cfg_value: 2.0
   inference_timesteps: 10

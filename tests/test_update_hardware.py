@@ -1,18 +1,20 @@
-"""Tests for hardware auto-adaptation and the guarded auto-update (pure Python + git, no GPU/models)."""
+"""Tests for hardware auto-adaptation, dependency auto-install, the job lock, guarded auto-update and CLI defaults."""
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from duborchestra import hardware, update  # noqa: E402
+from duborchestra import cli, deps, hardware, update  # noqa: E402
 from duborchestra.config import Config  # noqa: E402
 
 GIT = shutil.which("git")
@@ -25,63 +27,264 @@ def git(cwd, *args):
     return r.stdout.strip()
 
 
-def _info(kind="none", vram=0.0):
-    return {"os": "Test", "machine": "x", "python": "3.11", "cpu_count": 8, "ram_gb": 16.0,
-            "gpu": {"kind": kind, "name": "Test GPU" if kind == "cuda" else "", "vram_gb": vram,
-                    "torch": "2.10.0", "torch_cuda": "12.6" if kind == "cuda" else None, "nvidia_smi": None}}
+def _info(vendor="none", vram=0.0, cc=None, tdev="cpu", build="cpu", llama=False, driver_ok=True, ram=16.0):
+    if vendor == "apple":
+        tdev, build = "mps", "mps"
+    backend = "cpu"
+    if llama:
+        backend = {"nvidia": "cuda", "amd": "vulkan", "intel": "vulkan", "apple": "metal"}.get(vendor, "cpu")
+    return {
+        "os": "Test", "machine": "x", "python": "3.11", "cpu_count": 8, "ram_gb": ram,
+        "gpu": {"vendor": vendor, "name": "Test GPU" if vendor != "none" else "", "vram_gb": vram,
+                "compute_cap": cc, "driver_ok": driver_ok},
+        "torch": {"installed": True, "version": "2.10.0",
+                  "cuda": "12.6" if build == "cuda" else None,
+                  "hip": "6.4" if build == "rocm" else None,
+                  "xpu": "2026.0" if build == "xpu" else None,
+                  "build": build, "device": tdev},
+        "llama": {"installed": llama, "gpu_offload": llama, "backend": backend},
+    }
+
+
+class _FakeDetect:
+    """Stands in for the lru_cached hardware.detect() in tests."""
+
+    def __init__(self, info):
+        self.info = info
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        return self.info
+
+    def cache_clear(self):
+        pass
 
 
 class TestHardwareProfile(unittest.TestCase):
-    def test_auto_big_gpu(self):
-        p = hardware.resolve(Config(), _info("cuda", 12.0))
-        self.assertEqual((p["device"], p["asr_compute_type"], p["tts_backend"], p["llm_gpu_layers"]),
-                         ("cuda", "float16", "voxcpm", -1))
+    def test_nvidia_12gb_full_stack(self):
+        p = hardware.resolve(Config(), _info("nvidia", 12.0, cc="8.6", tdev="cuda", build="cuda", llama=True))
+        self.assertEqual((p["device"], p["torch_build"], p["asr_device"], p["asr_compute_type"], p["diarize_device"],
+                          p["tts_backend"], p["llm_gpu_layers"], p["llm_backend"]),
+                         ("cuda", "cuda", "cuda", "float16", "cuda", "voxcpm", -1, "cuda"))
 
-    def test_auto_small_gpu(self):
-        p = hardware.resolve(Config(), _info("cuda", 2.0))
+    def test_nvidia_6gb_partial_llm(self):
+        p = hardware.resolve(Config(), _info("nvidia", 6.0, cc="7.5", tdev="cuda", build="cuda", llama=True))
+        self.assertEqual(p["tts_backend"], "edge")          # 6 GB < 7.5 GB clone threshold
+        self.assertEqual(p["asr_compute_type"], "float16")
+        self.assertGreater(p["llm_gpu_layers"], 15)         # partial offload (~24 of 28 blocks)
+        self.assertLess(p["llm_gpu_layers"], 28)
+        self.assertFalse(p["needs_gpu_install"])
+
+    def test_nvidia_4gb_partial_llm(self):
+        p = hardware.resolve(Config(), _info("nvidia", 4.0, cc="7.5", tdev="cuda", build="cuda", llama=True))
+        self.assertEqual(p["asr_compute_type"], "float16")
+        self.assertGreater(p["llm_gpu_layers"], 8)          # ~13 of 28 blocks
+        self.assertLess(p["llm_gpu_layers"], 20)
+        self.assertEqual(p["tts_backend"], "edge")
+
+    def test_nvidia_2gb_pascal(self):
+        p = hardware.resolve(Config(), _info("nvidia", 2.0, cc="6.1", tdev="cuda", build="cuda", llama=True))
         self.assertEqual(p["device"], "cuda")
         self.assertEqual(p["asr_compute_type"], "int8_float16")
         self.assertEqual(p["tts_backend"], "edge")
-        self.assertEqual(p["llm_gpu_layers"], 0)
+        self.assertEqual(p["llm_gpu_layers"], 0)            # < llm_min_layers -> not worth offloading
 
-    def test_auto_mid_gpu(self):
-        p = hardware.resolve(Config(), _info("cuda", 6.0))
-        self.assertEqual(p["tts_backend"], "edge")          # 6 GB < 7.5 GB clone threshold
-        self.assertEqual(p["llm_gpu_layers"], -1)           # 6 GB >= 5.5 GB LLM threshold
+    def test_nvidia_with_cpu_torch_needs_gpu_install(self):
+        p = hardware.resolve(Config(), _info("nvidia", 6.0, cc="7.5", tdev="cpu", build="cpu", llama=False))
+        self.assertEqual((p["device"], p["asr_device"], p["asr_compute_type"], p["diarize_device"], p["tts_backend"],
+                          p["llm_gpu_layers"]), ("cpu", "cpu", "int8", "cpu", "edge", 0))
+        self.assertTrue(p["needs_gpu_install"])
+        self.assertIn("GPU idle", hardware.describe(p))
+
+    def test_nvidia_2gb_cpu_torch_no_install_nag(self):
+        p = hardware.resolve(Config(), _info("nvidia", 2.0, cc="6.1", tdev="cpu", build="cpu"))
+        self.assertFalse(p["needs_gpu_install"])            # below min_vram_gpu_gb
+
+    def test_amd_rocm_torch(self):
+        p = hardware.resolve(Config(), _info("amd", 8.0, tdev="cuda", build="rocm", llama=True))
+        self.assertEqual(p["device"], "cuda")
+        self.assertEqual(p["torch_build"], "rocm")
+        self.assertEqual(p["asr_device"], "cpu")            # CTranslate2 has no ROCm backend
+        self.assertEqual(p["asr_compute_type"], "int8")
+        self.assertEqual(p["diarize_device"], "cuda")
+        self.assertEqual(p["tts_backend"], "voxcpm")
+        self.assertEqual(p["llm_gpu_layers"], -1)
+
+    def test_amd_vulkan_llama_cpu_torch(self):
+        p = hardware.resolve(Config(), _info("amd", 8.0, tdev="cpu", build="cpu", llama=True))
+        self.assertEqual((p["device"], p["diarize_device"], p["tts_backend"], p["llm_gpu_layers"], p["llm_backend"]),
+                         ("cpu", "cpu", "edge", -1, "vulkan"))
+        self.assertTrue(p["needs_gpu_install"])
+
+    def test_intel_xpu(self):
+        p = hardware.resolve(Config(), _info("intel", 16.0, tdev="xpu", build="xpu", llama=True))
+        self.assertEqual((p["device"], p["asr_device"], p["diarize_device"], p["tts_backend"], p["llm_gpu_layers"]),
+                         ("xpu", "cpu", "xpu", "voxcpm", -1))
+
+    def test_apple_mps(self):
+        p = hardware.resolve(Config(), _info("apple", 16.0, llama=True, ram=16.0))
+        self.assertEqual((p["device"], p["torch_build"], p["asr_device"], p["diarize_device"], p["tts_backend"],
+                          p["llm_backend"]), ("mps", "mps", "cpu", "mps", "voxcpm", "metal"))
+
+    def test_apple_mps_small_memory(self):
+        p = hardware.resolve(Config(), _info("apple", 6.0, llama=True, ram=6.0))
+        self.assertEqual((p["device"], p["diarize_device"], p["tts_backend"]), ("mps", "mps", "edge"))
 
     def test_auto_cpu_only(self):
         p = hardware.resolve(Config(), _info())
-        self.assertEqual((p["device"], p["asr_compute_type"], p["tts_backend"], p["llm_gpu_layers"]),
-                         ("cpu", "int8", "edge", 0))
-
-    def test_auto_mps_runs_cpu_pipeline(self):
-        p = hardware.resolve(Config(), _info("mps", 0.0))
-        self.assertEqual(p["device"], "cpu")
-        self.assertEqual(p["tts_backend"], "edge")
+        self.assertEqual((p["device"], p["asr_device"], p["asr_compute_type"], p["diarize_device"], p["tts_backend"],
+                          p["llm_gpu_layers"], p["llm_backend"]), ("cpu", "cpu", "int8", "cpu", "edge", 0, "cpu"))
 
     def test_explicit_values_win(self):
         cfg = Config({"device": "cpu", "tts": {"backend": "voxcpm"}, "asr": {"compute_type": "float32"},
-                      "translate": {"n_gpu_layers": 5}})
-        p = hardware.resolve(cfg, _info("cuda", 12.0))
-        self.assertEqual((p["device"], p["asr_compute_type"], p["tts_backend"], p["llm_gpu_layers"]),
-                         ("cpu", "float32", "voxcpm", 5))
+                      "diarize": {"device": "cpu"}, "translate": {"n_gpu_layers": 5}})
+        p = hardware.resolve(cfg, _info("nvidia", 12.0, cc="8.6", tdev="cuda", build="cuda", llama=True))
+        self.assertEqual((p["device"], p["asr_compute_type"], p["diarize_device"], p["tts_backend"], p["llm_gpu_layers"]),
+                         ("cpu", "float32", "cpu", "voxcpm", 5))
+        self.assertFalse(p["fallback"])
 
     def test_cuda_requested_without_gpu_falls_back(self):
         p = hardware.resolve(Config({"device": "cuda"}), _info())
         self.assertEqual(p["device"], "cpu")
         self.assertTrue(p["fallback"])
+        self.assertIn("unavailable -> cpu", hardware.describe(p))
 
     def test_describe(self):
-        p = hardware.resolve(Config(), _info("cuda", 12.0))
+        p = hardware.resolve(Config(), _info("nvidia", 12.0, cc="8.6", tdev="cuda", build="cuda", llama=True))
         s = hardware.describe(p)
         self.assertIn("device=cuda", s)
         self.assertIn("tts=voxcpm", s)
+        self.assertIn("translate=cuda layers=-1", s)
 
     def test_detect_runs(self):
+        hardware.detect.cache_clear()
         info = hardware.detect()
-        self.assertIn("cpu_count", info)
         self.assertGreater(info["cpu_count"], 0)
-        self.assertIn(info["gpu"]["kind"], ("cuda", "mps", "none"))
+        self.assertIn(info["gpu"]["vendor"], ("nvidia", "amd", "intel", "apple", "none"))
+        self.assertIn(info["torch"]["device"], ("cuda", "xpu", "mps", "cpu"))
+        self.assertIn(info["llama"]["backend"], ("cuda", "vulkan", "rocm", "sycl", "metal", "cpu"))
+
+    def test_wheel_plan_pascal_vs_turing(self):
+        p_pascal = hardware.wheel_plan(_info("nvidia", 4.0, cc="6.1", tdev="cpu", build="cpu"))
+        self.assertEqual(p_pascal["wheel"], "cu126")
+        self.assertIn("cu126", p_pascal["index_url"])
+        p_turing = hardware.wheel_plan(_info("nvidia", 6.0, cc="7.5", tdev="cpu", build="cpu"))
+        self.assertEqual(p_turing["wheel"], "cu128")
+        self.assertIsNone(hardware.wheel_plan(_info("nvidia", 12.0, cc="8.6", tdev="cuda", build="cuda")))
+
+    def test_wheel_plan_other_vendors(self):
+        amd_linux = hardware.wheel_plan(_info("amd", 8.0, tdev="cpu", build="cpu"))
+        if sys.platform.startswith("linux"):
+            self.assertEqual(amd_linux["wheel"], "rocm")
+        else:
+            self.assertIsNone(amd_linux)                      # no official ROCm torch wheel on Windows
+        self.assertEqual(hardware.wheel_plan(_info("intel", 16.0, tdev="cpu", build="cpu"))["wheel"], "xpu")
+        self.assertIsNone(hardware.wheel_plan(_info("apple", 16.0)))
+        self.assertIsNone(hardware.wheel_plan(_info()))
+
+
+class TestDeps(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cwd = Path(self.tmp.name)
+        self.calls: list[list[str]] = []
+
+        def runner(cmd, **kw):
+            self.calls.append(list(cmd))
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        self.runner = runner
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_required_specs_follow_backends(self):
+        edge = deps.required(["tts"], Config({"tts": {"backend": "edge"}}))
+        self.assertIn(("edge_tts", "edge-tts>=7.0"), edge)
+        vox = deps.required(["tts"], Config({"tts": {"backend": "voxcpm"}}))
+        self.assertIn(("voxcpm", "voxcpm"), vox)
+        self.assertIn(("soundfile", "soundfile"), vox)
+        tr = deps.required(["translate"], Config({"translate": {"backend": "llama_cpp"}}))
+        self.assertIn(("llama_cpp", "llama-cpp-python>=0.3"), tr)
+        self.assertEqual(deps.required(["extract", "align", "render"], Config()), [])
+
+    def test_missing_detects_only_absent_modules(self):
+        miss = deps.missing([("json", "json"), ("dub_mod_that_does_not_exist_xyz", "nope")])
+        self.assertEqual([m for m, _ in miss], ["dub_mod_that_does_not_exist_xyz"])
+
+    def test_ensure_installs_missing_with_venv_pip(self):
+        cfg = Config({"workdir": str(self.cwd), "deps": {"auto_install": True, "auto_gpu_torch": False},
+                      "tts": {"backend": "edge"}})
+        with mock.patch.dict(deps.STAGE_SPECS, {"fake": [("dub_fake_mod_xyz", "dub-fake-pkg>=1.0")]}, clear=False):
+            logs: list[str] = []
+            out = deps.ensure(cfg, ["fake"], log=logs.append, runner=self.runner, info=_info())
+        self.assertEqual(out["installed"], ["dub-fake-pkg>=1.0"])
+        self.assertEqual(out["failed"], [])
+        self.assertEqual(self.calls[0][:4], [sys.executable, "-m", "pip", "install"])
+        self.assertEqual(self.calls[0][4], "dub-fake-pkg>=1.0")
+        self.assertTrue(any("installing dub-fake-pkg>=1.0" in ln for ln in logs))
+        self.assertTrue((self.cwd / deps.STATE_NAME).exists())
+
+    def test_ensure_reports_failed_pip(self):
+        cfg = Config({"workdir": str(self.cwd), "deps": {"auto_install": True, "auto_gpu_torch": False}})
+        bad = lambda cmd, **kw: SimpleNamespace(returncode=1, stdout="", stderr="ERROR: no matching distribution")
+        with mock.patch.dict(deps.STAGE_SPECS, {"fake": [("dub_fake_mod_xyz", "dub-fake-pkg")]}, clear=False):
+            out = deps.ensure(cfg, ["fake"], log=lambda *_: None, runner=bad, info=_info())
+        self.assertEqual(out["failed"], ["dub-fake-pkg"])
+        self.assertEqual(out["installed"], [])
+
+    def test_ensure_disabled_by_config_and_env(self):
+        cfg = Config({"workdir": str(self.cwd), "deps": {"auto_install": False}})
+        out = deps.ensure(cfg, ["ui"], log=lambda *_: None, runner=self.runner, info=_info())
+        self.assertTrue(out.get("disabled"))
+        self.assertEqual(self.calls, [])
+        cfg2 = Config({"workdir": str(self.cwd), "deps": {"auto_install": True}})
+        with mock.patch.dict(os.environ, {"DUBORCHESTRA_NO_INSTALL": "1"}):
+            out2 = deps.ensure(cfg2, ["ui"], log=lambda *_: None, runner=self.runner, info=_info())
+        self.assertTrue(out2.get("disabled"))
+        self.assertEqual(self.calls, [])
+
+    def test_ensure_auto_installs_gpu_torch_wheel(self):
+        info = _info("nvidia", 8.0, cc="7.5", tdev="cpu", build="cpu")
+        cfg = Config({"workdir": str(self.cwd), "deps": {"auto_install": True, "auto_gpu_torch": True}})
+        fake_detect = _FakeDetect(info)
+        with mock.patch.object(hardware, "detect", fake_detect):
+            out = deps.ensure(cfg, [], log=lambda *_: None, runner=self.runner, info=info)
+        self.assertEqual(out["gpu_torch"], "installed")
+        self.assertIn("torch (cu128)", out["installed"])
+        self.assertEqual(self.calls[0][:5], [sys.executable, "-m", "pip", "install", "torch"])
+        self.assertIn("--index-url", self.calls[0])
+        self.assertIn("cu128", " ".join(self.calls[0]))
+
+    def test_ensure_skips_gpu_torch_for_small_card(self):
+        info = _info("nvidia", 2.0, cc="6.1", tdev="cpu", build="cpu")
+        cfg = Config({"workdir": str(self.cwd), "deps": {"auto_install": True, "auto_gpu_torch": True}})
+        out = deps.ensure(cfg, [], log=lambda *_: None, runner=self.runner, info=info)
+        self.assertEqual(out["gpu_torch"], None)
+        self.assertIn("gpu-torch", out["skipped"])
+        self.assertEqual(self.calls, [])
+
+    def test_ensure_gpu_noop_on_cpu(self):
+        with mock.patch.object(hardware, "detect", _FakeDetect(_info())):
+            res = deps.ensure_gpu(Config(), log=lambda *_: None, runner=self.runner, yes=True)
+        self.assertEqual(res["status"], "noop")
+        self.assertEqual(self.calls, [])
+
+    def test_ensure_gpu_installs_with_yes(self):
+        info = _info("nvidia", 4.0, cc="6.1", tdev="cpu", build="cpu")
+        with mock.patch.object(hardware, "detect", _FakeDetect(info)):
+            res = deps.ensure_gpu(Config(), log=lambda *_: None, runner=self.runner, yes=True)
+        self.assertEqual(res["status"], "installed")
+        self.assertIn("cu126", " ".join(self.calls[0]))
+
+    def test_ensure_gpu_needs_yes_without_tty(self):
+        info = _info("nvidia", 4.0, cc="6.1", tdev="cpu", build="cpu")
+        fake_stdin = SimpleNamespace(isatty=lambda: False)
+        with mock.patch.object(hardware, "detect", _FakeDetect(info)), mock.patch.object(sys, "stdin", fake_stdin):
+            res = deps.ensure_gpu(Config(), log=lambda *_: None, runner=self.runner, yes=False)
+        self.assertEqual(res["status"], "needs_yes")
+        self.assertEqual(self.calls, [])
 
 
 @unittest.skipUnless(GIT, "git not installed")
@@ -200,6 +403,53 @@ class TestGuardedUpdate(unittest.TestCase):
         text = ("aaa\trefs/tags/v0.1.0\nbbb\trefs/tags/v0.10.0\nccc\trefs/tags/v0.2.0\nddd\trefs/tags/not-a-version\n")
         self.assertEqual(update._pick_latest_tag(text), "v0.10.0")
         self.assertIsNone(update._pick_latest_tag(""))
+
+    # ---- job lock: never update while a job is running ----
+    def test_update_deferred_while_job_runs(self):
+        self._push({"README.md": "v2\n"})
+        with update.job_lock(root=self.work):
+            self.assertTrue(update.is_job_running(self.work))
+            res = update.auto_update(self.cfg, root=self.work)
+            self.assertEqual(res["status"], "busy")
+            self.assertFalse(res.get("applied"))
+            self.assertEqual((self.work / "README.md").read_text(encoding="utf-8"), "v1\n")
+            self.assertEqual(update.manual_update(self.cfg, root=self.work)["status"], "busy")
+        self.assertFalse(update.is_job_running(self.work))
+        self.assertFalse((self.work / ".job.lock").exists())
+        res2 = update.auto_update(self.cfg, root=self.work)          # next job start: update goes through
+        self.assertTrue(res2.get("applied"))
+        self.assertEqual((self.work / "README.md").read_text(encoding="utf-8"), "v2\n")
+
+    def test_stale_lock_is_ignored(self):
+        self._push({"README.md": "v2\n"})
+        (self.work / ".job.lock").write_text('{"pid": 99999999, "started": 0}', encoding="utf-8")
+        self.assertFalse(update.is_job_running(self.work))
+        res = update.auto_update(self.cfg, root=self.work)
+        self.assertTrue(res.get("applied"))
+
+
+class TestCliPlugAndPlay(unittest.TestCase):
+    def test_no_args_defaults_to_ui(self):
+        args = cli.build_parser().parse_args([])
+        self.assertIsNone(args.cmd)
+
+    def test_main_without_args_launches_ui(self):
+        seen = {}
+        with mock.patch.object(cli, "_before_job", lambda cfg, argv, stages, log=print: seen.setdefault("stages", stages)), \
+             mock.patch("duborchestra.ui.app.launch", lambda cfg: seen.setdefault("launched", cfg)):
+            rc = cli.main([])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen["stages"], ["ui"])
+        self.assertIn("launched", seen)
+
+    def test_selected_stages(self):
+        p = cli.build_parser()
+        self.assertEqual(cli._selected_stages(p.parse_args(["run", "-i", "x.mp4", "--only", "translate"])), ["translate"])
+        self.assertEqual(cli._selected_stages(p.parse_args(["run", "-i", "x.mp4", "--from-stage", "tts"])),
+                         ["tts", "align", "render"])
+
+    def test_doctor_runs(self):
+        self.assertEqual(cli.doctor(Config()), 0)
 
 
 if __name__ == "__main__":

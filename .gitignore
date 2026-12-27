@@ -5,3 +5,5 @@ work/
 config.yaml
 *.egg-info/
 .pytest_cache/
+
+.job.lock

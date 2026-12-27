@@ -1,4 +1,17 @@
-"""Command line interface for DubOrchestra."""
+"""Command line interface for DubOrchestra.
+
+Plug and play:
+    duborchestra                 -> launches the localhost web UI (default command)
+    duborchestra run -i ep.mp4   -> run the pipeline
+
+Before EVERY job (run / ui, and each UI job in its own process) DubOrchestra:
+    1. checks for an update and applies it if safe (skipped while a job is running),
+       then re-executes itself on the new code;
+    2. pip-installs missing stage dependencies into this venv (opt-out with
+       DUBORCHESTRA_NO_INSTALL=1 or deps.auto_install: false);
+    3. resolves the per-stage hardware plan and starts the job under a job lock
+       (no update can happen while it runs).
+"""
 
 from __future__ import annotations
 
@@ -12,7 +25,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import __version__, hardware, update
+from . import __version__, deps, hardware, update
 from .config import Config
 from .languages import VOXCPM2_LANGS, WHISPER_LANGS, summary
 from .pipeline import STAGES, Pipeline
@@ -21,10 +34,11 @@ from .pipeline import STAGES, Pipeline
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="duborchestra",
-        description="Open, fully local dubbing orchestrator (ASR -> diarize -> translate -> clone TTS -> timing solver -> render).",
+        description="Open, fully local dubbing orchestrator (ASR -> diarize -> translate -> clone TTS -> timing solver -> render). "
+                    "With no command it launches the web UI.",
     )
     p.add_argument("--version", action="version", version=f"duborchestra {__version__}")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd", required=False)
 
     r = sub.add_parser("run", help="run the pipeline on a video")
     r.add_argument("--input", "-i", required=True, help="input video file")
@@ -35,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--only", choices=STAGES, default=None, help="run a single stage")
     r.add_argument("--force", action="store_true", help="ignore cached artifacts")
 
-    u = sub.add_parser("ui", help="launch the Gradio web UI")
+    u = sub.add_parser("ui", help="launch the Gradio web UI (default when no command is given)")
     u.add_argument("--config", "-c", default=None)
     u.add_argument("--port", type=int, default=None)
     u.add_argument("--share", action="store_true", help="ask Gradio for a public share link")
@@ -44,8 +58,10 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--config", "-c", default=None)
     up.add_argument("--check", action="store_true", help="only report whether an update is available")
 
-    d = sub.add_parser("doctor", help="check this machine: GPU, ffmpeg, packages, auto profile, update status")
+    d = sub.add_parser("doctor", help="check this machine: GPU, torch/llama builds, ffmpeg, packages, per-stage plan, update")
     d.add_argument("--config", "-c", default=None)
+    d.add_argument("--install-gpu", action="store_true", help="pip-install the PyTorch wheel that matches this GPU")
+    d.add_argument("--yes", action="store_true", help="do not ask before the GPU wheel download")
 
     sub.add_parser("stages", help="list pipeline stages")
     sub.add_parser("langs", help="show language coverage")
@@ -53,28 +69,55 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _load_cfg(args) -> Config:
-    cfg = Config.load(getattr(args, "config", None))
+    path = getattr(args, "config", None)
+    if not path:
+        for cand in (Path("config.yaml"), update.project_root() / "config.yaml"):
+            if cand.exists():
+                path = str(cand)
+                break
+    cfg = Config.load(path)
     if getattr(args, "workdir", None):
         cfg.set("workdir", args.workdir)
-    if getattr(args, "config", None):
-        cfg.resolve_paths(Path(args.config).resolve().parent)
+    if path:
+        cfg.resolve_paths(Path(path).resolve().parent)
     return cfg
 
 
-def doctor(cfg) -> int:
+def _selected_stages(args) -> list[str]:
+    names = list(STAGES)
+    if getattr(args, "only", None):
+        return [args.only]
+    if getattr(args, "from_stage", None):
+        names = names[names.index(args.from_stage):]
+    if getattr(args, "to_stage", None):
+        names = names[: names.index(args.to_stage) + 1]
+    return names
+
+
+def doctor(cfg, install_gpu: bool = False, yes: bool = False) -> int:
+    if install_gpu:
+        res = deps.ensure_gpu(cfg, yes=yes)
+        print(f"[deps] {res.get('status')}: {res.get('message', '')}")
+        if res.get("status") not in ("installed", "noop", "cancelled", "needs_yes"):
+            return 1
     info = hardware.detect()
     prof = hardware.resolve(copy.deepcopy(cfg), info)
-    g = info["gpu"]
+    g, ti, ll = info["gpu"], info["torch"], info["llama"]
     print(f"DubOrchestra {__version__} - doctor")
     print(f"python : {platform.python_version()}  ({sys.executable})")
     print(f"system : {info['os']} {info['machine']}  |  {info['cpu_count']} CPU cores  |  {info['ram_gb']} GB RAM")
-    if g["kind"] == "cuda":
-        print(f"gpu    : {g['name']}  {g['vram_gb']} GB VRAM  (torch {g.get('torch') or '?'}, CUDA {g.get('torch_cuda') or '?'})")
-    elif g["kind"] == "mps":
-        print("gpu    : Apple Silicon GPU (MPS) - the pipeline runs in CPU mode")
+    if g["vendor"] == "none":
+        print("gpu    : none detected")
     else:
-        extra = f"  (nvidia-smi sees {g['nvidia_smi']}, but torch has no CUDA build)" if g.get("nvidia_smi") else ""
-        print(f"gpu    : none{extra}")
+        drv = "driver ok" if g.get("driver_ok") else "NO working driver (install it from the vendor / Windows Update)"
+        cc = f"  compute {g['compute_cap']}" if g.get("compute_cap") else ""
+        print(f"gpu    : {g['vendor']}  {g['name']}  {g['vram_gb']} GB{cc}  [{drv}]")
+    if ti.get("installed"):
+        print(f"torch  : {ti.get('version')}  build={ti.get('build')}  (cuda={ti.get('cuda')} hip={ti.get('hip')} "
+              f"xpu={ti.get('xpu')})  -> device={ti.get('device')}")
+    else:
+        print("torch  : not installed")
+    print(f"llama  : installed={ll.get('installed')}  gpu_offload={ll.get('gpu_offload')}  backend={ll.get('backend')}")
     ff = shutil.which("ffmpeg")
     if ff:
         try:
@@ -89,12 +132,11 @@ def doctor(cfg) -> int:
     for mod, role in (("faster_whisper", "asr"), ("pyannote.audio", "diarize"), ("llama_cpp", "translate (GGUF)"),
                       ("voxcpm", "tts voice clone"), ("edge_tts", "tts draft"), ("scenedetect", "shot detection"),
                       ("gradio", "web ui"), ("huggingface_hub", "model downloads")):
-        try:
-            ok = importlib.util.find_spec(mod) is not None
-        except Exception:  # noqa: BLE001
-            ok = False
-        print(f"  [{'x' if ok else ' '}] {mod:<16} {role}")
+        print(f"  [{'x' if deps.is_installed(mod) else ' '}] {mod:<16} {role}")
     print(f"profile: {hardware.describe(prof)}")
+    plan = hardware.wheel_plan(info, cfg)
+    if plan:
+        print(f"gpu fix: {plan['reason']}  ->  duborchestra doctor --install-gpu")
     try:
         res = update.check(update.project_root(), cfg, do_fetch=True)
         print(f"update : {res.get('status')} - {res.get('message', '')}  "
@@ -104,8 +146,41 @@ def doctor(cfg) -> int:
     return 0
 
 
+def _before_job(cfg, raw_argv: list[str], stages: list[str], log=print) -> dict:
+    """Everything that must happen BEFORE a job starts: guarded update, then dependency install."""
+    # 1) guarded auto-update (never while a job is running)
+    if not os.environ.get("DUBORCHESTRA_NO_UPDATE"):
+        try:
+            res = update.auto_update(cfg)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[update] skipped ({exc})")
+            res = {}
+        if res.get("applied") and not os.environ.get("DUBORCHESTRA_REEXEC"):
+            log(f"[update] {res.get('message', 'updated')} - restarting with the new version")
+            sys.stdout.flush()
+            os.environ["DUBORCHESTRA_REEXEC"] = "1"
+            os.execv(sys.executable, [sys.executable, "-m", "duborchestra", *raw_argv])
+        elif res.get("status") in ("needs_manual", "update_available", "diverged", "rolled_back", "dirty", "error", "busy"):
+            log(f"[update] {res.get('message', res.get('status'))}")
+    # 2) auto-install missing dependencies into this venv (never system Python, never drivers)
+    try:
+        out = deps.ensure(cfg, stages, log=log)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[deps] skipped ({exc})")
+        out = {}
+    if out.get("installed"):
+        log(f"[deps] installed: {', '.join(out['installed'])}")
+    if out.get("failed"):
+        log(f"[deps] could not install: {', '.join(out['failed'])}")
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    args = build_parser().parse_args(raw_argv)
+    if args.cmd is None:                    # plug and play: `duborchestra` -> web UI
+        args.cmd = "ui"
+        args.config, args.port, args.share = None, None, False
 
     if args.cmd == "stages":
         for i, s in enumerate(STAGES, start=1):
@@ -121,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = _load_cfg(args)
 
     if args.cmd == "doctor":
-        return doctor(cfg)
+        return doctor(cfg, install_gpu=bool(getattr(args, "install_gpu", False)), yes=bool(getattr(args, "yes", False)))
 
     if args.cmd == "update":
         res = update.check(update.project_root(), cfg) if args.check else update.manual_update(cfg)
@@ -130,30 +205,18 @@ def main(argv: list[str] | None = None) -> int:
             print("Restart any running DubOrchestra command to pick up the new code.")
         return 0
 
-    # guarded auto-update BEFORE any work starts (never blocks a job if it fails)
-    if args.cmd in ("run", "ui") and not os.environ.get("DUBORCHESTRA_NO_UPDATE"):
-        try:
-            res = update.auto_update(cfg)
-        except Exception as exc:  # noqa: BLE001
-            print(f"[update] skipped ({exc})")
-            res = {}
-        if res.get("applied"):
-            print(f"[update] {res.get('message', 'updated')} - restarting with the new version")
-            sys.stdout.flush()
-            if not os.environ.get("DUBORCHESTRA_REEXEC"):
-                os.environ["DUBORCHESTRA_REEXEC"] = "1"
-                argv2 = list(argv) if argv is not None else sys.argv[1:]
-                os.execv(sys.executable, [sys.executable, "-m", "duborchestra", *argv2])
-        elif res.get("status") in ("needs_manual", "update_available", "diverged", "rolled_back", "dirty", "error"):
-            print(f"[update] {res.get('message', res.get('status'))}")
-
     if args.cmd == "run":
-        pipe = Pipeline(cfg, args.input, force=args.force)
-        out = pipe.run(only=args.only, from_stage=args.from_stage, to_stage=args.to_stage)
+        stages = _selected_stages(args)
+        _before_job(cfg, raw_argv, stages)
+        hardware.resolve(cfg)
+        with update.job_lock():
+            pipe = Pipeline(cfg, args.input, force=args.force)
+            out = pipe.run(only=args.only, from_stage=args.from_stage, to_stage=args.to_stage)
         print(f"\nDone -> {out}")
         return 0
 
     if args.cmd == "ui":
+        _before_job(cfg, raw_argv, ["ui"])
         if args.port:
             cfg.set("ui.port", args.port)
         if args.share:

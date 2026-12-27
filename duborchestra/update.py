@@ -12,6 +12,8 @@ Safety guards for an automatic update:
   * fast-forward only (never merges or rebases over local commits)
   * dependency manifests must be unchanged (else: "run `duborchestra update`")
   * post-update self-check; automatic rollback if the new code fails to import
+  * never while a job is running: `job_lock()` marks an active job and auto_update()
+    returns status "busy" until it is released - updates only happen before a new job
 
 Nothing here touches config.yaml, workdir outputs or model weights.
 """
@@ -24,15 +26,94 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .utils import load_json, save_json
 
 STATE_NAME = ".update_state.json"
+LOCK_NAME = ".job.lock"
 LAST_RESULT: dict | None = None
+_JOB_DEPTH = 0
+_JOB_MUTEX = threading.Lock()
 
 DEPS_FILES = ("pyproject.toml", "requirements.txt")
+
+
+# ---------------------------------------------------------------- job lock
+def job_lock_path(root: Path | str | None = None) -> Path:
+    return Path(root or project_root()) / LOCK_NAME
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        pid = int(pid)
+        if pid <= 0:
+            return False
+        if sys.platform == "win32":
+            import ctypes
+
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, pid)        # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return False
+            code = ctypes.c_ulong()
+            ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+            k32.CloseHandle(h)
+            return bool(ok) and code.value == 259           # STILL_ACTIVE
+        os.kill(pid, 0)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def is_job_running(root: Path | str | None = None) -> bool:
+    """True while a dubbing job is active (this process or another one holding the lock file)."""
+    with _JOB_MUTEX:
+        if _JOB_DEPTH > 0:
+            return True
+    p = job_lock_path(root)
+    try:
+        if not p.exists():
+            return False
+        data = load_json(p) or {}
+        pid = int(data.get("pid") or 0)
+        if pid and (pid == os.getpid() or _pid_alive(pid)):
+            return True
+        try:
+            p.unlink()                                      # stale lock from a dead process
+        except OSError:
+            pass
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+
+
+@contextmanager
+def job_lock(root: Path | str | None = None):
+    """Mark a job as running for its whole duration. Auto-update refuses to run meanwhile."""
+    global _JOB_DEPTH
+    p = job_lock_path(root)
+    with _JOB_MUTEX:
+        _JOB_DEPTH += 1
+        if _JOB_DEPTH == 1:
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                save_json(p, {"pid": os.getpid(), "started": time.time()})
+            except Exception:  # noqa: BLE001
+                pass
+    try:
+        yield p
+    finally:
+        with _JOB_MUTEX:
+            _JOB_DEPTH = max(0, _JOB_DEPTH - 1)
+            if _JOB_DEPTH == 0:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
 
 
 def project_root() -> Path:
@@ -258,6 +339,9 @@ def auto_update(cfg=None, root: Path | str | None = None, force: bool = False) -
     if not is_git_checkout(root):
         LAST_RESULT = {"status": "not_git", "message": "not a git checkout - update by re-downloading / rebuilding"}
         return LAST_RESULT
+    if is_job_running(root):
+        LAST_RESULT = {"status": "busy", "message": "a job is running - update deferred until before the next job"}
+        return LAST_RESULT
 
     now = time.time()
     interval = float(cfg.get("update.interval_hours", 24) if cfg is not None else 24) * 3600.0
@@ -279,6 +363,9 @@ def manual_update(cfg=None, root: Path | str | None = None) -> dict:
     """`duborchestra update`: pull, reinstall dependencies if needed, self-check, rollback on failure."""
     global LAST_RESULT
     root = Path(root or project_root())
+    if is_job_running(root):
+        LAST_RESULT = {"status": "busy", "message": "a job is running - finish it before updating"}
+        return LAST_RESULT
     res = _apply(root, cfg, manual=True)
     res["checked_at"] = time.time()
     if cfg is not None and res.get("status") != "not_git":

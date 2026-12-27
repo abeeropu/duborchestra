@@ -76,10 +76,34 @@ git clone <your-repo> duborchestra && cd duborchestra
 ./install.sh
 ```
 
-Both scripts check Python 3.10–3.12 + ffmpeg, create `.venv`, install the extras
-(`asr,diarize,translate,tts,draft,shots,ui`), and copy `config.example.yaml` → `config.yaml`.
+Both scripts check Python 3.10–3.12 + ffmpeg, create `.venv`, **pick the PyTorch wheel for your GPU**
+(NVIDIA Pascal/Volta → cu126, Turing+ → cu128, AMD Linux → ROCm, Intel → XPU, Apple/CPU → default),
+install the extras (`asr,diarize,translate,tts,draft,shots,ui`), and copy `config.example.yaml` → `config.yaml`.
 
-Then fetch the weights once:
+## Plug and play
+
+```bash
+duborchestra            # no command = opens the web UI at http://127.0.0.1:7860
+```
+
+A person just runs it. **Before every job** (every `run`, every UI job, because each UI job is its own
+`duborchestra run` process) the system automatically:
+
+1. **Updates itself** if a safe update exists — git fast-forward only, clean tree only, self-check +
+   rollback, then it restarts on the new code (see "Auto-update" below). If nothing is safe it skips
+   and starts the job anyway.
+2. **Installs missing dependencies** with pip into the project venv (never system Python, never admin,
+   never drivers): missing stage packages and, when the GPU is worth it (≥ 3 GB VRAM), the matching
+   PyTorch wheel (`cu126`/`cu128`/`ROCm`/`XPU`). Opt out with `DUBORCHESTRA_NO_INSTALL=1` or
+   `deps.auto_install: false`.
+3. **Plans the hardware per stage** (next section) and logs one `[auto] ...` line.
+4. **Takes a job lock** — while the job runs, no update can happen (status `busy`); updates only ever
+   happen before a new job.
+
+Model weights are downloaded on first use (or pre-fetch with `scripts/download_models.py`).
+GPU **drivers** are never installed automatically — `duborchestra doctor` tells you if one is missing.
+
+Then fetch the weights once (optional, recommended):
 
 ```bash
 export HF_TOKEN=hf_xxx     # accept pyannote/speaker-diarization-community-1 terms on HF first
@@ -96,30 +120,46 @@ Optional GPU build for llama.cpp (otherwise it compiles on first install):
 
 | Setup | How | Notes |
 |---|---|---|
-| **PC with NVIDIA GPU (≥8 GB VRAM)** | `duborchestra run -i ep.mp4 -c config.yaml` | full clone stack (VoxCPM2 + Hy-MT3-7B) auto-selected |
-| **PC, CPU only (draft)** | `duborchestra run -i ep.mp4 -c config.yaml` | auto-falls back to Edge-TTS draft + int8 ASR — nothing to configure |
+| **Any PC (plug and play)** | `duborchestra` | opens the web UI; auto-update + auto-install + per-stage hardware plan run before each job |
+| **PC with NVIDIA GPU (≥8 GB VRAM)** | `duborchestra run -i ep.mp4` | full clone stack (VoxCPM2 + Hy-MT3-7B) auto-selected |
+| **Old / small NVIDIA (2–6 GB)** | `duborchestra run -i ep.mp4` | GPU ASR + diarize, **partial** translator offload (e.g. 24/28 blocks on 6 GB, 13/28 on 4 GB), Edge draft TTS |
+| **AMD / Intel / Apple GPU** | `duborchestra run -i ep.mp4` | llama.cpp on Vulkan/Metal, PyTorch stages on ROCm/XPU/MPS where installed; ASR stays CPU (CTranslate2 limit) |
+| **PC, CPU only (draft)** | `duborchestra run -i ep.mp4` | auto-falls back to Edge-TTS draft + int8 ASR — nothing to configure |
 | **Free Kaggle T4** | open `notebooks/kaggle_runner.ipynb` | upload the repo as a Kaggle dataset, Run all |
 | **Docker (GPU)** | `docker compose up --build` → http://localhost:7860 | weights cached in the `hf_cache` volume |
-| **Web UI (any setup)** | `duborchestra ui -c config.yaml --port 7860` | share with a Cloudflare tunnel |
 
-## Auto-adapts to your machine
+## Auto-adapts to your machine (per-stage plan)
 
-Every run starts with `hardware.resolve(cfg)` — it never imports torch (slow); it reads the GPU from `nvidia-smi` and the torch build from `torch/version.py`, so detection costs milliseconds. The first console line tells you what was picked, e.g. `[auto] device=cuda [RTX 3060 (12.0 GB VRAM)] | asr=float16 | tts=voxcpm | llm_gpu_layers=-1` (on this laptop: `device=cpu [no CUDA GPU] | asr=int8 | tts=edge | llm_gpu_layers=0`).
+Every job starts with `hardware.resolve(cfg)` — it never imports torch (slow); it reads the GPU from
+`nvidia-smi` / sysfs / WMI, the torch build from `torch/version.py`, and llama.cpp's backend from
+`llama_supports_gpu_offload()`. Each stage gets its **own** backend because the engines differ:
+CTranslate2 (ASR) = CUDA or CPU only · PyTorch (diarize, VoxCPM2) = CUDA/ROCm/XPU/MPS/CPU ·
+llama.cpp (Hy-MT3) = CUDA/Vulkan/HIP/SYCL/Metal/CPU · ffmpeg = always CPU.
+A stage only takes a GPU path the probe confirms — everything else stays on CPU (never crashes).
 
-| Detected hardware | `device` | ASR `compute_type` | TTS backend | Translator GPU layers |
-|---|---|---|---|---|
-| NVIDIA + CUDA torch, VRAM ≥ 7.5 GB | `cuda` | `float16` | `voxcpm` (voice clone) | `-1` (full GPU) |
-| NVIDIA + CUDA torch, 5.5–7.5 GB | `cuda` | `float16` | `edge` (draft) | `-1` |
-| NVIDIA + CUDA torch, < 5.5 GB | `cuda` | `int8_float16` (≥4 GB) / `int8` | `edge` | `0` (CPU) |
-| No usable GPU / CPU-only torch / Apple MPS | `cpu` | `int8` | `edge` | `0` |
-| `device: cuda` requested but no GPU found | falls back to `cpu` (`... | cuda requested but unavailable -> cpu`) | | | |
+| Card | `device` | ASR | Diarize | Translate (28 blocks) | TTS |
+|---|---|---|---|---|---|
+| NVIDIA ≥ 7.5 GB + CUDA torch | cuda | cuda float16 | cuda | all on GPU (`-1`) | VoxCPM2 clone |
+| NVIDIA 6 GB (GTX 1660, RTX 2060) | cuda | cuda float16 | cuda | partial ~24/28 | Edge draft |
+| NVIDIA 4 GB (GTX 1650, RTX 3050 laptop) | cuda | cuda float16 | cuda | partial ~13/28 | Edge draft |
+| NVIDIA 2 GB (MX250) + CUDA torch | cuda | cuda int8_float16 | cpu | 0 (< 4 blocks not worth it) | Edge draft |
+| NVIDIA, CPU-only torch (e.g. MX250 default) | cpu | cpu int8 | cpu | 0 | Edge draft — `doctor --install-gpu` unlocks the row above |
+| AMD Linux + ROCm torch, ≥ 7.5 GB | cuda | cpu int8 | cuda | all (ROCm/HIP) | VoxCPM2 clone |
+| AMD Windows + CPU torch | cpu | cpu int8 | cpu | all on GPU via Vulkan | Edge draft |
+| Intel Arc + XPU torch, ≥ 7.5 GB | xpu | cpu int8 | xpu | all (Vulkan/SYCL) | VoxCPM2 clone |
+| Apple M-series, ≥ 16 GB | mps | cpu int8 | mps | all (Metal) | VoxCPM2 clone |
+| No GPU / CPU-only | cpu | cpu int8 | cpu | 0 | Edge draft |
 
-Thresholds live under `hardware:` (`min_vram_clone_gb: 7.5`, `min_vram_llm_gb: 5.5`). Any explicit value in `config.yaml` (`device`, `tts.backend`, `asr.compute_type`, `translate.n_gpu_layers`) always wins over `auto`. Run `duborchestra doctor` to see the detected profile, GPU/ffmpeg/libass status and which packages are installed.
+- **Partial offload**: `n_gpu_layers = (VRAM − reserve) / block_size`; full `-1` only when all blocks + KV cache fit. On this laptop (MX250 2 GB, CPU torch) the plan is `device=cpu | asr=cpu/int8 | diarize=cpu | translate=cpu layers=0 | tts=edge` — identical to the CPU profile; `duborchestra doctor --install-gpu` installs the cu126 torch build to get the 2 GB row.
+- **Clone fallback**: if VoxCPM2 fails to load on a non-CUDA GPU build, TTS drops back to Edge draft instead of failing the job (`tts.fallback_to_edge: true`).
+- Thresholds live under `hardware:` (`min_vram_asr_fp16_gb`, `min_vram_diarize_gb`, `min_vram_clone_gb`, `min_vram_gpu_gb`, `llm_layers/llm_layer_gb/llm_reserve_gb/llm_kv_gb/llm_min_layers`). Any explicit value (`device`, `asr.device`, `asr.compute_type`, `diarize.device`, `tts.backend`, `translate.n_gpu_layers`) always wins over `auto`.
+- `duborchestra doctor` shows vendor, VRAM, compute capability, driver status, torch build, llama.cpp backend, packages, the plan, and the `gpu fix:` line when a PyTorch wheel would unlock the GPU.
 
 ## Auto-update (guarded, on by default)
 
-`update.mode: auto` — before every `run` / `ui`, DubOrchestra checks the repo for a newer version and applies it only when it is provably safe:
+`update.mode: auto` — before every new job DubOrchestra checks the repo for a newer version and applies it only when it is provably safe:
 
+- **never while a job is running**: an active job holds a lock (`<repo>/.job.lock`, status `busy`); the update is deferred to the start of the next job;
 - only in a **git checkout** (zip / Docker / Kaggle → `not_git`, nothing happens);
 - only if **tracked files are clean** (`dirty` → skipped; your edits are never touched);
 - **`--ff-only`** fast-forward only, and never when you have **local commits ahead** (`diverged` → skipped);
@@ -128,7 +168,7 @@ Thresholds live under `hardware:` (`min_vram_clone_gb: 7.5`, `min_vram_llm_gb: 5
 - after a successful update the CLI **re-execs itself on the new code** before starting your job (logged as `[update] ... - restarting with the new version`);
 - model weights are never touched, and the check is throttled to once per `update.interval_hours` (24 h), cached in `<workdir>/.update_state.json`.
 
-Channels: `stable` (default — latest semver tag via `git ls-remote --tags`, falls back to the branch if no tags exist) or `main` (tip of the branch). Modes: `auto`, `notify` (only tell you), `off`. Kill switch: `DUBORCHESTRA_NO_UPDATE=1`. The Web UI shows a banner when a new version is waiting or was just applied.
+Channels: `stable` (default — latest semver tag via `git ls-remote --tags`, falls back to the branch if no tags exist) or `main` (tip of the branch). Modes: `auto`, `notify` (only tell you), `off`. Kill switch: `DUBORCHESTRA_NO_UPDATE=1`. In the Web UI every job is its own `duborchestra run` subprocess, so the update check runs before each job, never during one; the UI shows a banner when a new version is waiting or was just applied.
 
 ```bash
 duborchestra update --check   # show local/remote state, change nothing
@@ -140,19 +180,20 @@ For your own repo: push to GitHub and tag releases (`v0.1.0`, `v0.2.0`, …) —
 ## Run
 
 ```bash
+# plug and play: web UI on http://127.0.0.1:7860 (same as `duborchestra ui`)
+duborchestra
+
 # full pipeline
-duborchestra run --input episode.mp4 --config config.yaml
+duborchestra run --input episode.mp4
 
 # only one stage, or a range (artifacts are cached)
-duborchestra run -i episode.mp4 -c config.yaml --only translate
-duborchestra run -i episode.mp4 -c config.yaml --from-stage tts --force
+duborchestra run -i episode.mp4 --only translate
+duborchestra run -i episode.mp4 --from-stage tts --force
 
-# web UI (localhost Gradio) - opens http://127.0.0.1:7860, works behind a Cloudflare tunnel / Kaggle
-duborchestra ui -c config.yaml --port 7860
-
-# environment, hardware profile, update status
+# environment, hardware plan, update status
 duborchestra --version
 duborchestra doctor
+duborchestra doctor --install-gpu     # pip-install the PyTorch wheel for this GPU (asks first; --yes to skip)
 duborchestra update --check
 ```
 
@@ -170,7 +211,7 @@ Outputs in `<workdir>/09_render/`: `final.mp4`, `dub_audio.wav`, `dub.srt`, `tim
 6. **Start dubbing** — a terminal-style console streams the pipeline live (`[3/9] run asr`, detected language, speakers auto-detected, background/subtitle lines, …) with a stage status line.
 7. When it finishes, the dubbed video, SRT and timing report appear below.
 
-Lip-sync is on by default (no toggle). Speaker count is always auto-detected (`diarize.num_speakers: null`); there is no speakers option. Each job is cached under `work/job_<timestamp>/`.
+Lip-sync is on by default (no toggle). Speaker count is always auto-detected (`diarize.num_speakers: null`); there is no speakers option. Each job is cached under `work/job_<timestamp>/` and runs as its own `duborchestra run` process (`job_config.yaml` is written there), so the update check + dependency install happen before the job starts, never during it, and the next job always picks up the newest code.
 
 ### Quick draft without a GPU
 
@@ -184,15 +225,19 @@ tts:
 | Key | Meaning |
 |---|---|
 | `source_lang` / `target_lang` | ISO codes, e.g. `tr` → `hi`; `source_lang: auto` lets Whisper detect the language |
-| `device` | `auto` (default) \| `cuda` \| `cpu` — auto picks CUDA when `nvidia-smi` finds a GPU **and** torch is a CUDA build, else CPU |
-| `hardware.min_vram_clone_gb` / `min_vram_llm_gb` | VRAM thresholds for auto-enabling VoxCPM2 clone (7.5 GB) and GPU offload for the translator (5.5 GB) |
-| `update.mode` / `channel` / `interval_hours` | guarded auto-update: `auto` (default) \| `notify` \| `off`; `stable` \| `main`; throttle (24 h) |
+| `device` | `auto` (default) \| `cuda` \| `xpu` \| `mps` \| `cpu` — auto = the PyTorch device the detected GPU build supports, else CPU |
+| `hardware.min_vram_asr_fp16_gb` / `min_vram_diarize_gb` / `min_vram_clone_gb` | per-stage memory thresholds: ASR float16 (4.0), diarize on GPU (3.0), VoxCPM2 clone (7.5) |
+| `hardware.min_vram_gpu_gb` | below this VRAM a GPU is not worth the automatic ~2.5 GB PyTorch download (3.0) |
+| `hardware.llm_layers` / `llm_layer_gb` / `llm_reserve_gb` / `llm_kv_gb` / `llm_min_layers` | partial translator offload: 28 blocks × 0.185 GB, 1.5 GB reserve, 1.2 GB KV cache for full fit, min 4 blocks |
+| `deps.auto_install` / `auto_gpu_torch` | auto pip-install missing stage packages / the vendor PyTorch wheel before a job (both `true`; opt out with `DUBORCHESTRA_NO_INSTALL=1`) |
+| `update.mode` / `channel` / `interval_hours` | guarded auto-update before every job: `auto` (default) \| `notify` \| `off`; `stable` \| `main`; throttle (24 h); never while a job runs |
 | `diarize.num_speakers` | always auto-detected (`null`); set 2 or 3 only if auto gets it wrong |
+| `asr.device` / `diarize.device` | `auto` (default) — ASR: `cuda` on NVIDIA CUDA else `cpu`; diarize: the PyTorch device when memory allows else `cpu` |
 | `translate.chars_per_sec` | narration pace used for the char budget (15 for Hindi) |
 | `translate.glossary` | names/terms to keep exact |
-| `translate.n_gpu_layers` | `auto` (default) → `-1` (full GPU offload) with enough VRAM, else `0` (CPU) |
+| `translate.n_gpu_layers` | `auto` (default) → `-1` if all blocks + KV cache fit, else the number of blocks that fit, else `0` (CPU) |
 | `asr.compute_type` | `auto` (default) → `float16` on CUDA, `int8_float16` below 4 GB VRAM, `int8` on CPU |
-| `tts.backend` | `auto` (default: `voxcpm` clone with enough VRAM, else `edge` draft) \| `voxcpm` \| `edge` |
+| `tts.backend` / `fallback_to_edge` | `auto` (default: `voxcpm` clone with enough GPU memory, else `edge` draft) \| `voxcpm` \| `edge`; clone load failure drops to edge |
 | `timing.max_audio_stretch` | default 0.05 (+5%) |
 | `timing.min_video_speed` / `max_video_speed` | default 0.90 / 1.12 |
 | `render.bed` | `original` (duck original track), `demucs` (music-only bed), `none` (voices only — the UI's "Remove background sound") |
@@ -206,18 +251,19 @@ tts:
 duborchestra/
 ├── duborchestra/
 │   ├── config.py        defaults + YAML merge
-│   ├── hardware.py      auto-detect GPU/VRAM → picks device, compute_type, tts backend, offload
-│   ├── update.py        guarded auto-update (git fast-forward + self-check + rollback)
+│   ├── hardware.py      GPU vendor/VRAM/compute-cap + torch/llama probes -> per-stage plan, partial offload, wheel_plan
+│   ├── deps.py          auto-install missing stage packages / GPU PyTorch wheel into the venv
+│   ├── update.py        guarded auto-update (git fast-forward + self-check + rollback) + job lock
 │   ├── models.py        Word / AsrSegment / DiarTurn / Line
 │   ├── languages.py     language coverage
 │   ├── pipeline.py      stage runner with caching
-│   ├── cli.py           run / ui / update / doctor / stages / langs
+│   ├── cli.py           no-arg = UI; run / ui / update / doctor [--install-gpu] / stages / langs
 │   ├── stages/          extract, shots, asr, diarize, segments, translate, tts, align, render, lipsync
 │   ├── utils/           ffmpeg, srt, ass (subtitle styling), json
-│   └── ui/app.py        Gradio UI (HeyGen-style flow + live terminal console)
+│   └── ui/app.py        Gradio UI (HeyGen-style flow + live terminal console, one subprocess per job)
 ├── tests/
 │   ├── test_core.py     24 unit tests (timing solver, segments, prompt, srt, ass subtitles, routing)
-│   ├── test_update_hardware.py  20 tests (hardware profiles, guarded update: dirty/diverged/rollback/throttle)
+│   ├── test_update_hardware.py  45 tests (per-stage hardware plans, wheel plans, deps auto-install, job lock, guarded update, CLI defaults)
 │   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed)
 ├── install.sh / install.ps1   one-command setup (venv + deps + config)
 ├── scripts/download_models.py pre-fetch weights + cache report
@@ -230,7 +276,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 44 tests, no GPU
+python -m unittest discover -s tests -v     # 69 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 
