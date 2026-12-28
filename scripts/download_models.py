@@ -18,8 +18,9 @@ TARGETS = {
     "whisper": "faster-whisper large-v3-turbo (ASR, ~1.6 GB)",
     "hy-mt3": "tencent/Hy-MT3-7B-GGUF Q4_K_M (translation, ~5.1 GB)",
     "voxcpm2": "openbmb/VoxCPM2 (voice cloning, ~4-5 GB)",
-    "sherpa": "sherpa-onnx diarization + TitaNet embedding (token-free, ~46 MB, GitHub releases)",
-    "pyannote": "pyannote/speaker-diarization-community-1 (diarization, ~30 MB, gated - needs HF_TOKEN)",
+    "nemotron": "NVIDIA Nemotron 3 Diarization ONNX (default diarizer, token-free, ~398 MB)",
+    "sherpa": "sherpa-onnx diarization + TitaNet embedding (token-free fallback, ~46 MB, GitHub releases)",
+    "pyannote": "pyannote/speaker-diarization-community-1 (optional second diarizer, ~30 MB, gated - needs HF_TOKEN)",
     "embedding": "pyannote/embedding (same voice across the chunks of a long video, ~30 MB, needs HF_TOKEN)",
 }
 PYANNOTE_URL = "https://huggingface.co/pyannote/speaker-diarization-community-1"
@@ -77,6 +78,11 @@ def main() -> int:
                 from huggingface_hub import snapshot_download
 
                 path = snapshot_download("pyannote/embedding", token=token or None)
+            elif name == "nemotron":
+                from duborchestra.config import Config
+                from duborchestra.nemotron_diarize import ensure_models
+
+                path = str(ensure_models(Config(), log=print).parent)
             elif name == "sherpa":
                 from duborchestra.config import Config
                 from duborchestra.sherpa_diarize import ensure_models
@@ -97,6 +103,8 @@ def main() -> int:
             print("   FAILED:", exc)
             if name == "pyannote":
                 print("   hint: accept the model terms at", PYANNOTE_URL, "and set HF_TOKEN.")
+            elif name == "nemotron":
+                print("   hint: token-free download from https://huggingface.co/onnx-community/Nemotron-3-Diarization-ONNX")
             elif name == "embedding":
                 print("   hint: optional - long videos then fall back to per-piece speaker ids (cloning still works)")
             failed.append(name)

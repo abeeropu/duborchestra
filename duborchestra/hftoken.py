@@ -1,6 +1,8 @@
-"""Hugging Face token handling for the best speaker diarizer (pyannote/speaker-diarization-community-1).
+"""Hugging Face token handling for the optional second diarizer (pyannote/speaker-diarization-community-1).
 
-The token is optional: without one, the diarize stage falls back to the token-free sherpa-onnx diarizer.
+The token is optional: the default diarizer (NVIDIA Nemotron 3, token-free ONNX) needs none. With a token
+the diarize stage also gets pyannote community-1 as its fallback (strongest above 8 speakers) and the
+SpeakerBank uses pyannote/embedding instead of the token-free TitaNet embedding.
 Where a token is looked up (first hit wins):
   1. HF_TOKEN / HUGGING_FACE_HUB_TOKEN env vars (on Kaggle / Colab the bootstrap loads the `HF_TOKEN` secret into HF_TOKEN)
   2. <DUBORCHESTRA_HOME | ~/.duborchestra>/hf_token  - written by `duborchestra token hf_...` or the web UI field
@@ -78,9 +80,18 @@ def save_token(token: str) -> Path:
         raise ValueError("that does not look like a Hugging Face token (they start with hf_ ...)")
     p = token_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(tok + "\n", encoding="utf-8")
+    data = (tok + "\n").encode("utf-8")
+    if os.name == "posix":
+        # create the file with 0600 from the start: never a moment where the token is world-readable
+        fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+    else:
+        p.write_bytes(data)
     try:
-        os.chmod(p, 0o600)
+        os.chmod(p, 0o600)                 # also tightens an existing file that had wider permissions
     except OSError:
         pass
     os.environ["HF_TOKEN"] = tok
@@ -148,7 +159,7 @@ def check_token(token: str | None) -> dict:
     mcode, _mbody = _get(f"{_API}/models/{MODEL_ID}", tok)
     if mcode == 200:
         out["model_ok"] = True
-        out["message"] = f"Token valid (user {out['user']}) - the best diarizer ({MODEL_ID}) is unlocked."
+        out["message"] = f"Token valid (user {out['user']}) - pyannote community-1 ({MODEL_ID}) is unlocked as the second diarizer."
     elif mcode in (401, 403, 404):
         out["message"] = (f"Token valid (user {out['user']}), but this account has not accepted the model terms yet. "
                           f"Open {MODEL_URL} and click Agree, then save the token again.")

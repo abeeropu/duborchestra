@@ -56,14 +56,22 @@ def parse_quick_tunnel_url(text: str) -> str | None:
     return m.group(0) if m else None
 
 
+# Real cloudflared builds are ~40 MB; anything smaller is a truncated download or an error page.
+MIN_BINARY_BYTES = 1024 * 1024
+
+
 def find_cloudflared(workdir: str | os.PathLike | None = None) -> str | None:
     exe = shutil.which("cloudflared")
     if exe:
         return exe
     if workdir:
         p = Path(workdir) / "tools" / binary_name()
-        if p.exists():
-            return str(p)
+        try:
+            # an undersized leftover (aborted download / HTML error page) is ignored so it gets re-downloaded
+            if p.exists() and p.stat().st_size >= MIN_BINARY_BYTES:
+                return str(p)
+        except OSError:
+            pass
     return None
 
 
@@ -83,6 +91,11 @@ def ensure_cloudflared(workdir: str | os.PathLike, log=print) -> str | None:
     try:
         with urllib.request.urlopen(url, timeout=180) as r, open(tmp, "wb") as f:
             shutil.copyfileobj(r, f)
+        size = tmp.stat().st_size
+        with open(tmp, "rb") as f:
+            head = f.read(64).lstrip().lower()
+        if size < MIN_BINARY_BYTES or head.startswith(b"<"):
+            raise ValueError(f"downloaded file is not a cloudflared binary ({size} bytes)")
         if sys.platform != "win32":
             os.chmod(tmp, 0o755)
         tmp.replace(dst)

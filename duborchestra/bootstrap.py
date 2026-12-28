@@ -485,11 +485,12 @@ def main(argv=None, log=print) -> int:
             os.environ["HF_TOKEN"] = saved
             log(f"[setup] HF token loaded from {hftoken.token_path()} ({hftoken.mask(saved)})")
         elif kind == "local" and _can_prompt():
-            log("[setup] The best speaker diarizer (pyannote community-1) needs a free Hugging Face token.")
+            log("[setup] Optional: a free Hugging Face token unlocks pyannote community-1 as a second diarizer "
+                "(strongest above 8 speakers); the default diarizer (NVIDIA Nemotron 3) needs no token.")
             log("[setup]   1) accept the terms: https://huggingface.co/pyannote/speaker-diarization-community-1")
             log("[setup]   2) create a Read token: https://huggingface.co/settings/tokens")
             try:
-                ans = input("[setup] paste the token here (or press Enter to use the token-free sherpa-onnx fallback): ").strip()
+                ans = input("[setup] paste the token here (or press Enter to skip - the token-free diarizer is used): ").strip()
             except (EOFError, KeyboardInterrupt):
                 ans = ""
             os.environ["DUBORCHESTRA_PROMPT_DONE"] = "1"
@@ -500,14 +501,15 @@ def main(argv=None, log=print) -> int:
                         hftoken.save_token(ans)
                         log(f"[setup] {res['message']}")
                     except ValueError as exc:
-                        log(f"[setup] {exc} - continuing with the token-free sherpa-onnx diarizer")
+                        log(f"[setup] {exc} - continuing without a token (token-free diarizer)")
                 else:
-                    log(f"[setup] {res['message']} - continuing with the token-free sherpa-onnx diarizer")
+                    log(f"[setup] {res['message']} - continuing without a token (token-free diarizer)")
     if not os.environ.get("HF_TOKEN"):
-        log("[setup] note: HF_TOKEN is not set - the best speaker diarizer (pyannote community-1) needs a free Hugging Face "
-            "token: paste it in the web UI ('Hugging Face token' box) or run `duborchestra token hf_...` (accept "
+        log("[setup] note: HF_TOKEN is not set - the default diarizer (NVIDIA Nemotron 3, token-free) works without one; "
+            "a free token adds pyannote community-1 as the fallback (strongest above 8 speakers): paste it in the web "
+            "UI ('Hugging Face token' box) or run `duborchestra token hf_...` (accept "
             "https://huggingface.co/pyannote/speaker-diarization-community-1, create a Read token at "
-            "https://huggingface.co/settings/tokens); until then the token-free sherpa-onnx diarizer is used as fallback")
+            "https://huggingface.co/settings/tokens)")
 
     if not os.environ.get("DUBORCHESTRA_WORKDIR"):
         os.environ["DUBORCHESTRA_WORKDIR"] = str(default_workdir(kind, home))

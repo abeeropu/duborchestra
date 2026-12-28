@@ -679,6 +679,18 @@ class TestCliDepsRestart(unittest.TestCase):
         ex.assert_not_called()
         self.assertIsNone(flag)
 
+    def test_update_reexec_flag_is_cleared_for_child_jobs(self):
+        from duborchestra import cli
+        ex = mock.MagicMock()
+        with mock.patch.dict(os.environ, {"DUBORCHESTRA_REEXEC": "1"}, clear=True), \
+                mock.patch.object(cli.update, "auto_update",
+                                  lambda cfg: {"status": "updated", "applied": True, "message": "updated"}), \
+                mock.patch.object(cli.deps, "ensure", lambda cfg, stages, log=None: {"installed": [], "failed": []}), \
+                mock.patch.object(cli.os, "execv", ex):
+            cli._before_job(Config({}), ["run", "clip.mp4"], ["extract"], log=lambda *_: None)
+            self.assertNotIn("DUBORCHESTRA_REEXEC", os.environ)      # a UI server's jobs may re-exec on later updates
+        ex.assert_not_called()
+
 
 # --------------------------------------------------------------------------- preflight / self-heal helpers
 _NUMPY_TB = '''Traceback (most recent call last):
@@ -714,6 +726,43 @@ class TestBootstrapHeal(unittest.TestCase):
               '  File "/x/site-packages/gradio/blocks.py", line 10, in <module>\n'
               "ModuleNotFoundError: No module named 'pydantic_core'\n")
         self.assertEqual(preflight.candidate_packages(tb)[0], "pydantic_core")
+
+    def test_candidate_packages_namespace_frame_is_dotted(self):
+        site = self.base / "site-packages"
+        (site / "google" / "protobuf" / "internal").mkdir(parents=True)
+        (site / "google" / "protobuf" / "__init__.py").write_text("", encoding="utf-8")
+        (site / "google" / "protobuf" / "internal" / "decoder.py").write_text("", encoding="utf-8")
+        tb = (f'  File "{site / "google" / "protobuf" / "internal" / "decoder.py"}", line 12, in <module>\n'
+              "ImportError: cannot import name 'x'\n")
+        self.assertEqual(preflight.candidate_packages(tb), ["google.protobuf"])     # never the shared 'google' root
+        # a regular package keeps its plain top-level name
+        (site / "numpy" / "ma").mkdir(parents=True)
+        (site / "numpy" / "__init__.py").write_text("", encoding="utf-8")
+        (site / "numpy" / "ma" / "core.py").write_text("", encoding="utf-8")
+        tb2 = f'  File "{site / "numpy" / "ma" / "core.py"}", line 1, in <module>\nAttributeError: x\n'
+        self.assertEqual(preflight.candidate_packages(tb2), ["numpy"])
+
+    def test_dist_for_resolves_a_real_installed_distribution(self):
+        self.assertEqual(preflight.dist_for(sys.executable, "numpy"), "numpy")
+        self.assertIsNone(preflight.dist_for(sys.executable, "no_such_module_duborchestra_xyz"))
+
+    def test_remove_package_files_keeps_shared_namespace_folder(self):
+        site = self.base / "site-packages"
+        for rel in ("google/protobuf/__init__.py", "google/protobuf/descriptor.py",
+                    "google/protobuf/internal/__init__.py", "google/auth/__init__.py", "google/auth/creds.py"):
+            p = site / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x", encoding="utf-8")
+        (site / "protobuf-5.29.0.dist-info").mkdir()
+        (site / "protobuf-5.29.0.dist-info" / "METADATA").write_text("Name: protobuf", encoding="utf-8")
+        removed = preflight.remove_package_files(
+            None, "protobuf", "google.protobuf", site_dirs_override=[site],
+            files=["google/protobuf/__init__.py", "google/protobuf/descriptor.py",
+                   "google/protobuf/internal/__init__.py", "protobuf-5.29.0.dist-info/METADATA"])
+        self.assertFalse((site / "google" / "protobuf").exists())
+        self.assertFalse((site / "protobuf-5.29.0.dist-info").exists())
+        self.assertTrue((site / "google" / "auth" / "creds.py").exists())      # unrelated google package untouched
+        self.assertTrue(any("protobuf" in p for p in removed))
 
     def test_probe_imports_real_interpreter(self):
         ok, err = preflight.probe(sys.executable, ("json", "sys"))

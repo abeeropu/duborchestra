@@ -236,7 +236,11 @@ class TestDeps(unittest.TestCase):
         self.assertIn(("soundfile", "soundfile"), vox)
         tr = deps.required(["translate"], Config({"translate": {"backend": "llama_cpp"}}))
         self.assertIn(("llama_cpp", "llama-cpp-python>=0.3"), tr)
-        self.assertEqual(deps.required(["extract", "align", "render"], Config()), [])
+        self.assertEqual(deps.required(["extract", "align"], Config()), [])
+        # default bed is vocal-separated (Demucs); "none" / "original" need no extra package
+        self.assertIn(("demucs", "demucs>=4.0"), deps.required(["render"], Config()))
+        self.assertEqual(deps.required(["render"], Config({"render": {"bed": "none"}})), [])
+        self.assertEqual(deps.required(["render"], Config({"render": {"bed": "original"}})), [])
 
     def test_missing_detects_only_absent_modules(self):
         miss = deps.missing([("json", "json"), ("dub_mod_that_does_not_exist_xyz", "nope")])
@@ -588,9 +592,14 @@ class TestTunnel(unittest.TestCase):
             tools = Path(td) / "tools"
             tools.mkdir()
             fake = tools / tunnel.binary_name()
-            fake.write_text("x", encoding="utf-8")
+            fake.write_bytes(b"MZ" + b"\0" * tunnel.MIN_BINARY_BYTES)
             with mock.patch.object(tunnel.shutil, "which", lambda name: None):
                 self.assertEqual(tunnel.find_cloudflared(td), str(fake))
+            # an undersized leftover (aborted download / HTML error page) is not trusted
+            fake.write_bytes(b"<html>proxy error</html>")
+            with mock.patch.object(tunnel.shutil, "which", lambda name: None):
+                self.assertIsNone(tunnel.find_cloudflared(td))
+            fake.write_bytes(b"MZ" + b"\0" * tunnel.MIN_BINARY_BYTES)
             with mock.patch.object(tunnel.shutil, "which", lambda name: "C:/bin/cloudflared.exe"):
                 self.assertEqual(tunnel.find_cloudflared(td), "C:/bin/cloudflared.exe")
             with mock.patch.object(tunnel.shutil, "which", lambda name: None):
@@ -607,7 +616,7 @@ class TestTunnel(unittest.TestCase):
 
     def test_ensure_cloudflared_downloads_once(self):
         from duborchestra.ui import tunnel
-        payload = b"fake-binary-bytes"
+        payload = b"MZ" + b"\0" * tunnel.MIN_BINARY_BYTES
 
         class _Resp:
             def __enter__(self):
@@ -627,10 +636,37 @@ class TestTunnel(unittest.TestCase):
              mock.patch.object(tunnel.urllib.request, "urlopen", lambda url, timeout=0: _Resp()):
             exe = tunnel.ensure_cloudflared(td, log=lambda m: None)
             self.assertEqual(exe, str(Path(td) / "tools" / tunnel.binary_name()))
-            self.assertEqual(Path(exe).read_bytes(), b"fake-binary-bytes")
+            self.assertTrue(Path(exe).read_bytes().startswith(b"MZ"))
             # second call finds the binary, no download
             with mock.patch.object(tunnel.urllib.request, "urlopen", side_effect=AssertionError("re-downloaded")):
                 self.assertEqual(tunnel.ensure_cloudflared(td, log=lambda m: None), exe)
+
+    def test_ensure_cloudflared_rejects_html_or_short_download(self):
+        from duborchestra.ui import tunnel
+        for payload in (b"<html>blocked by proxy</html>", b"MZ" + b"\0" * 100):
+            data = [payload]
+
+            class _Resp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def read(self, n=-1):
+                    chunk, data[0] = data[0], b""
+                    return chunk
+
+            logs = []
+            with tempfile.TemporaryDirectory() as td, \
+                 mock.patch.object(tunnel.shutil, "which", lambda name: None), \
+                 mock.patch.object(tunnel, "download_url", lambda *a, **k: "https://example.invalid/cloudflared"), \
+                 mock.patch.object(tunnel.urllib.request, "urlopen", lambda url, timeout=0: _Resp()):
+                self.assertIsNone(tunnel.ensure_cloudflared(td, log=logs.append))
+                tools = Path(td) / "tools"
+                self.assertFalse((tools / tunnel.binary_name()).exists())       # nothing broken left behind
+                self.assertFalse((tools / (tunnel.binary_name() + ".part")).exists())
+            self.assertTrue(any("cloudflared download failed" in m for m in logs))
 
     def _fake_cloudflared(self, td: str, body: str) -> str:
         from duborchestra.ui import tunnel

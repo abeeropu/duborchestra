@@ -17,11 +17,13 @@ def fmt_ts(seconds: float) -> str:
 def write_srt(lines: list[dict], path: str | Path, text_key: str = "translation") -> None:
     """lines: [{new_start, new_end, translation, speaker}] -> .srt file."""
     out = []
-    for i, ln in enumerate(sorted(lines, key=lambda x: x["new_start"]), start=1):
+    n = 0
+    for ln in sorted(lines, key=lambda x: x["new_start"]):
         text = (ln.get(text_key) or ln.get("text") or "").strip()
         if not text:
             continue
-        out.append(str(i))
+        n += 1
+        out.append(str(n))
         out.append(f"{fmt_ts(ln['new_start'])} --> {fmt_ts(ln['new_end'])}")
         out.append(text)
         out.append("")

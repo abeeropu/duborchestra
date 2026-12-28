@@ -169,11 +169,14 @@ class Pipeline:
         timeline = load_json(self.art("align"))
         out = render.run_render(ex["input"], ex["meta"], timeline, self.cfg, self.workdir / "09_render", self.workdir)
         self.log(f"[out ] {out['final']}")
-        bed = str(self.cfg.get("render.bed", "original"))
+        bed = str(self.cfg.get("render.bed", "separated"))
+        vol = float(self.cfg.get("render.bed_volume", 0.3))
         if bed == "none":
             self.log("[render] background sound: removed (dubbed voices only)")
+        elif bed in ("separated", "demucs"):
+            self.log(f"[render] background sound: vocal-separated bed (music/SFX only, Demucs) @ {vol:.0%}")
         else:
-            self.log(f"[render] background sound: kept ({bed} bed @ {float(self.cfg.get('render.bed_volume', 0.3)):.0%})")
+            self.log(f"[render] background sound: kept ({bed} bed @ {vol:.0%})")
         sub = out.get("report", {}).get("subtitles", {})
         if sub.get("burned"):
             self.log(f"[render] subtitles burned in: {sub.get('language')} ({sub.get('lines', 0)} lines)")

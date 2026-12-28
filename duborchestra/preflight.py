@@ -91,37 +91,83 @@ def dist_files(py, dist: str) -> list[str]:
 
 
 def dist_for(py, module: str) -> str | None:
-    """The pip distribution that provides top-level import `module`, or None when unknown."""
+    """The pip distribution that provides top-level import `module`, or None when unknown.
+
+    Dotted names (e.g. 'google.protobuf') are resolved inside namespace trees: the top-level name maps
+    to several distributions there, so the one whose file list contains the subpackage wins.
+    """
     code = ("import json, importlib.metadata as m\n"
+            "mod = %r\n"
             "try:\n"
-            "    print(json.dumps(m.packages_distributions().get(%r) or []))\n"
+            "    pd = m.packages_distributions()\n"
+            "    top = mod.split('.')[0]\n"
+            "    cands = list(dict.fromkeys(list(pd.get(mod) or []) + list(pd.get(top) or [])))\n"
+            "    pick = cands[0] if cands else None\n"
+            "    if len(cands) > 1 and '.' in mod:\n"
+            "        pref = mod.replace('.', '/') + '/'\n"
+            "        for d in cands:\n"
+            "            try:\n"
+            "                files = [str(f).replace('\\\\', '/') for f in (m.distribution(d).files or [])]\n"
+            "            except Exception:\n"
+            "                files = []\n"
+            "            if any(f.startswith(pref) for f in files):\n"
+            "                pick = d\n"
+            "                break\n"
+            "    print(json.dumps(pick))\n"
             "except Exception:\n"
-            "    print('[]')\n" % module)
+            "    print('null')\n" % module)
     try:
         r = subprocess.run([str(py), "-c", code], capture_output=True, text=True, timeout=60)
-        dists = json.loads(r.stdout or "[]")
-        return str(dists[0]) if dists else None
+        val = json.loads(r.stdout or "null")
+        return str(val) if val else None
     except Exception:  # noqa: BLE001
         return None
 
 
 # ------------------------------------------------------------------ traceback -> culprit
+def _module_of_frame(frame_path: str) -> str:
+    """Import name of a site-packages frame: 'numpy' for a regular package, 'google.protobuf' (dotted) when
+    the top-level folder is a shared namespace without __init__.py - deleting a namespace root like
+    'google' would wipe unrelated packages (google-auth, google-api-core, ...)."""
+    p = Path(frame_path)
+    parts = p.parts
+    idx = None
+    for i, part in enumerate(parts):
+        if part in ("site-packages", "dist-packages"):
+            idx = i
+    if idx is None:
+        return ""
+    rel = [x for x in parts[idx + 1:] if x not in ("", "/", "\\")]
+    dirs = rel[:-1] if rel and rel[-1].endswith(".py") else rel
+    if not dirs:
+        return ""
+    top = dirs[0]
+    if top.endswith((".dist-info", ".egg-info", ".pth")) or top in ("__pycache__", "bin", "Scripts"):
+        return ""
+    try:
+        top_dir = Path(*parts[:idx + 1]) / top
+        is_namespace = top_dir.is_dir() and not (top_dir / "__init__.py").exists()
+    except OSError:
+        is_namespace = False
+    if is_namespace and len(dirs) >= 2:
+        return f"{top}.{dirs[1]}"
+    return top
+
+
 def candidate_packages(stderr: str) -> list[str]:
-    """Top-level import names from a failed-import traceback, most likely culprit first.
+    """Import names from a failed-import traceback, most likely culprit first.
 
     `No module named 'x'` comes first, then the deepest site-packages frame (where the error was
-    raised - e.g. numpy/ma/core.py -> "numpy"), then the frames above it.
+    raised - e.g. numpy/ma/core.py -> "numpy"), then the frames above it. Frames inside a namespace
+    package (google/protobuf/...) yield the dotted subpackage ("google.protobuf"), never the shared root.
     """
     text = stderr or ""
     missing = [m.group(1) for m in re.finditer(r"No module named '([A-Za-z_]\w*)", text)]
     frames: list[str] = []
-    for m in re.finditer(r'File "[^"]*(?:site-packages|dist-packages)[/\\]([^/\\"]+)', text):
-        top = m.group(1)
-        if top.endswith(".py"):
-            top = top[:-3]
-        if top.endswith((".dist-info", ".egg-info", ".pth")) or top in ("__pycache__", "bin", "Scripts"):
-            continue
-        frames.append(top)
+    for m in re.finditer(r'File "([^"]*(?:site-packages|dist-packages)[/\\][^"]+)"', text):
+        top = _module_of_frame(m.group(1))
+        if top:
+            frames.append(top)
     out: list[str] = []
     for n in [*reversed(missing), *reversed(frames)]:
         if n and n not in out:
@@ -136,13 +182,32 @@ def remove_package_files(py, dist: str, module: str | None = None,
     dirs = [Path(d) for d in (site_dirs_override if site_dirs_override is not None else site_dirs(py))]
     if files is None:
         files = dist_files(py, dist)
+    files = [str(rel).replace("\\", "/") for rel in (files or [])]
+    fset = set(files)
     entries: set[str] = set()
-    for rel in files or []:
-        top = str(rel).replace("\\", "/").split("/")[0]
-        if top and top not in ("..", ".", "bin", "Scripts", "include", "share", "lib", "lib64"):
-            entries.add(top)
+    for rel in files:
+        top = rel.split("/")[0]
+        if not top or top in ("..", ".", "bin", "Scripts", "include", "share", "lib", "lib64"):
+            continue
+        if f"{top}/__init__.py" in fset:
+            entries.add(top)                    # regular package: the whole top-level folder is ours
+            continue
+        # no <top>/__init__.py in this distribution: if it lives inside a namespace tree (google/protobuf/...)
+        # delete only its own concrete package, never the shared namespace folder
+        sub = None
+        for f in files:
+            parts = f.split("/")
+            if parts[0] == top and len(parts) >= 3 and parts[-1] == "__init__.py":
+                cand = "/".join(parts[:-1])
+                if sub is None or cand.count("/") < sub.count("/"):
+                    sub = cand
+        entries.add(sub or top)
     if module:
-        entries.add(module.split(".")[0])
+        parts = [p for p in str(module).split(".") if p]
+        if len(parts) > 1:
+            entries.add("/".join(parts[:2]))
+        elif parts:
+            entries.add(parts[0])
     norm = re.sub(r"[-_.]+", "_", dist).lower()
     removed: list[str] = []
     for d in dirs:

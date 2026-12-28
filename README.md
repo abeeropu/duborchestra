@@ -13,12 +13,12 @@ video.mp4
    ├─ 1  extract     probe + 16 kHz wav
    ├─ 2  shots       camera-cut detection (per-speaker shots)
    ├─ 3  asr         faster-whisper large-v3-turbo      (MIT)         99 languages
-   ├─ 4  diarize     pyannote community-1 (best; free HF token via UI) + sherpa-onnx fallback   who spoke when
+   ├─ 4  diarize     NVIDIA Nemotron 3 Diarization ONNX (token-free, default) + pyannote community-1 / sherpa-onnx fallbacks   who spoke when
    ├─ 5  segments    speaker-attributed lines + merge
    ├─ 6  translate   Hy-MT3-7B GGUF via llama.cpp        (Apache-2.0)  102 languages, duration-aware
    ├─ 7  tts         VoxCPM2 zero-shot cloning           (Apache-2.0)  30 languages (+ Bengali draft voice)
    ├─ 8  align       4-layer timing solver               (pure Python) "dynamic duration"
-   ├─ 9  render      per-shot retime + mix + mux + SRT   (ffmpeg)
+   ├─ 9  render      per-shot retime + vocal-separated music bed (Demucs) + mix + mux + SRT   (ffmpeg)
    └─ (auto)         any duration: long videos are chunked after sentences (5-6 min pieces),
                      dubbed piece by piece (same voices across pieces), then stitched into one final.mp4
 ```
@@ -78,13 +78,13 @@ There is no length limit. `UniversalDubber` wraps the 9-stage pipeline:
 - **Short videos** (≤ `chunk.max_seconds`, default 360 s = 6 min) run the normal pipeline in one pass — nothing changes.
 - **Long videos** are planned in `chunker.py`: ffmpeg `silencedetect` finds quiet pauses (`chunk.silence_db`, `chunk.silence_seconds`). Every cut must fall inside a pause, and every cut lives in the **5–6 minute window** (`chunk.min_seconds` 300 s → `chunk.max_seconds` 360 s). Inside that window the **longest pause wins** — a long pause is what follows a finished sentence, while a short mid-sentence breath is passed over when a real pause exists (ties go to the pause closest to `chunk.target_seconds`, 330 s); the cut is placed at the pause midpoint. A pause of at least `chunk.sentence_pause_seconds` (0.6 s) counts as a sentence boundary: if the 5–6 min window only holds short breaths, the planner keeps looking for a real sentence pause up to `chunk.hard_max_seconds` (480 s = 8 min) before settling. If nothing at all is found it cuts at the longest pause in the window, and only an audio track with no pause anywhere gets a hard cut at 6 min. A leftover tail shorter than `chunk.min_tail_seconds` (45 s) is never split off as a stub piece — it stays inside the last piece.
 - **Per piece**: `chunk_XXXX.mp4` is cut (`chunk.cut_crf`) and the full 9-stage pipeline runs in `work/chunks/chunk_XXXX/` — each piece has its own cache, so finished pieces are skipped on re-run (`[chunk 2/5] cached … skipping`) and an interrupted job resumes where it stopped. The manifest is `work/chunks.json` (reset automatically when the input file or its duration changes, or with `--force`).
-- **One voice per person across pieces** (`speakers.py`, `SpeakerBank`): each local diarized speaker is matched to a global identity `G0, G1, …` by voice embedding (`pyannote/embedding` with a HF token, else the token-free sherpa-onnx TitaNet embedding; cosine ≥ `chunk.speaker_match_threshold`, default 0.70; running-average update). Reference clips for cloning are accumulated per global speaker up to `tts.ref_max_seconds` in `work/speakers/`. Lines are relabelled to global ids (`05b_speakers.json`), so piece 4 gives the same person the same cloned voice as piece 1. Edge draft voices use the same global slot, so they are stable too. If the embedding model is unavailable the bank logs once and degrades to per-piece speaker ids (cloning still works inside each piece).
+- **One voice per person across pieces** (`speakers.py`, `SpeakerBank`): each local diarized speaker is matched to a global identity `G0, G1, …` by voice embedding (token-free sherpa-onnx TitaNet embedding by default; `pyannote/embedding` when the pyannote backend is selected with a HF token; cosine ≥ `chunk.speaker_match_threshold`, default 0.70; running-average update). Reference clips for cloning are accumulated per global speaker up to `tts.ref_max_seconds` in `work/speakers/`. Lines are relabelled to global ids (`05b_speakers.json`), so piece 4 gives the same person the same cloned voice as piece 1. Edge draft voices use the same global slot, so they are stable too. If the embedding model is unavailable the bank logs once and degrades to per-piece speaker ids (cloning still works inside each piece).
 - **Detected language is locked**: with `source_lang: auto`, the language detected on the first piece is reused for every later piece so the language cannot flip mid-video.
 - **Stitch**: pieces are joined with ffmpeg concat (`-c copy`; automatic re-encode fallback if the streams do not line up), and `09_render/` gets one `final.mp4`, one `dub.srt` (subtitle lines offset by each piece's real output duration; chosen subtitle language, or dub language by default) and one `timing_report.json` with `chunked: true` and a `pieces` list (source range, output start/duration, subtitle mode). Summary counters are summed over the pieces.
 
 Disable with `--no-chunk` or `chunk.enabled: false`.
 
-Honest limits: cuts are placed by an audio-only rule (longest pause in the 5–6 min window), which in normal speech is a sentence boundary, but it does not read punctuation — a speaker who pauses mid-sentence for longer than they pause between sentences can still get cut there; a very long unbroken stretch with no pause at all still gets a hard cut at 6 min; translation is done per piece, so a sentence split across a boundary loses a little context; audio joins can carry a few ms of AAC priming discontinuity. Speaker embeddings come from `pyannote/embedding` with a HF token, else the token-free TitaNet ONNX (auto-downloaded); diarization quality: `pyannote/speaker-diarization-community-1` (needs a HF token) is the most accurate open diarizer (VoxConverse 11.2 % / AMI 17.0 % DER, collar 0); the token-free sherpa-onnx backend (pyannote segmentation-3.0 ONNX + TitaNet + agglomerative clustering) is a notch below — published/independent tests put it ~3–6 DER points behind on broadcast/meeting audio and its default threshold can over-split speakers on hard far-field audio (a clean 2-speaker test here: right speaker on every turn, 2/2 speakers detected, DER 13.9 % after `min_duration_off: 1.0`). Set `diarize.num_speakers: 2` (or 3) if auto speaker count is wrong.
+Honest limits: cuts are placed by an audio-only rule (longest pause in the 5–6 min window), which in normal speech is a sentence boundary, but it does not read punctuation — a speaker who pauses mid-sentence for longer than they pause between sentences can still get cut there; a very long unbroken stretch with no pause at all still gets a hard cut at 6 min; translation is done per piece, so a sentence split across a boundary loses a little context; audio joins can carry a few ms of AAC priming discontinuity. Speaker embeddings are the token-free TitaNet ONNX by default (`pyannote/embedding` when the pyannote backend is selected); diarization: the default **NVIDIA Nemotron 3 Diarization** (ONNX, token-free, up to 8 speakers, SHA-256-pinned weights, streaming speaker cache for any length) needs no token; **`pyannote/speaker-diarization-community-1`** (needs a free HF token) is the fallback and the strongest above 8 speakers (VoxConverse 11.2 % / AMI 17.0 % DER, collar 0); the token-free sherpa-onnx backend (pyannote segmentation-3.0 ONNX + TitaNet + agglomerative clustering) is the last-resort fallback and a notch below (published/independent tests put it ~3–6 DER points behind on broadcast/meeting audio; a clean 2-speaker test here: right speaker on every turn, 2/2 speakers detected, DER 13.9 % after `min_duration_off: 1.0`). Set `diarize.num_speakers: 2` (or 3) if auto speaker count is wrong.
 
 ## One line. Any machine.
 
@@ -105,12 +105,15 @@ Run the same line again any time: it updates the code, skips what is already ins
 
 **Where things live:** app + virtualenv in `~/.duborchestra/` (`app/`, `venv/`, `work/`); results in `~/.duborchestra/work/09_render/final.mp4` (+ `dub.srt`, `timing_report.json`). On Kaggle work files live in `/kaggle/temp/work` and finished files are copied to `/kaggle/working/out/`; on Colab to `/content/out/`. Nothing is installed into your system Python.
 
-**Speaker diarization — the best open model, and how the token works:** by default DubOrchestra uses **`pyannote/speaker-diarization-community-1`**, the most accurate open diarizer (VoxConverse 11.2 % / AMI 17.0 % DER, collar 0). Its weights are gated on Hugging Face, so it needs a **free** Hugging Face token — asked from the user, never shipped in the repo:
-- **Web UI**: the "Speaker diarization — best quality" box on the main screen has a **Hugging Face token** field + **Save token** button. It validates the token with Hugging Face, tells you if the model terms are not accepted yet, and saves it to `~/.duborchestra/hf_token` (this machine only; never written to job files or logs — jobs get it through the `HF_TOKEN` env var).
-- **First local run**: the one-liner asks for the token on the terminal (press Enter to skip).
-- **CLI**: `duborchestra token hf_xxx` (save + verify), `duborchestra token` (status), `duborchestra token --clear`. On Kaggle / Colab also works as a secret named `HF_TOKEN` (the launcher picks it up automatically).
-- To get a token (2 minutes, free): accept the terms at https://huggingface.co/pyannote/speaker-diarization-community-1, create a **Read** token at https://huggingface.co/settings/tokens.
-- **Fallback**: if no token is set (or the token is invalid / terms not accepted), the diarize stage automatically falls back to the **token-free sherpa-onnx** backend (ONNX Runtime: pyannote segmentation-3.0 + NeMo TitaNet embeddings, ~46 MB auto-downloaded once from the k2-fsa/sherpa-onnx GitHub releases into `~/.duborchestra/models/sherpa`) so a job never dies on the diarizer. Force it with `diarize.backend: sherpa`. Honest difference: sherpa is ~3–6 DER points behind community-1 on hard benchmarks (on clean 2–3 host audio both assign the right speaker per turn).
+**Speaker diarization — token-free by default, and how the optional token works:** by default DubOrchestra uses **NVIDIA Nemotron 3 Diarization** (OpenMDW-1.1, exported to ONNX by `onnx-community/Nemotron-3-Diarization-ONNX`): it runs fully locally through ONNX Runtime with **no Hugging Face token**, handles up to 8 speakers, and the two ONNX files (~398 MB, SHA-256 pinned in `nemotron_diarize.py`) are downloaded once into `~/.duborchestra/models/nemotron3` (the mel front-end and the streaming speaker cache are ported in pure numpy — long audio is processed in 3.4 s encoder chunks, so memory stays flat). It was verified here against the reference implementation: same mel features, same turns for short and chunked long audio.
+- **Optional token (free) — unlocks the fallback diarizer:** a Hugging Face token adds **`pyannote/speaker-diarization-community-1`** as the second diarizer (used automatically if Nemotron cannot load; strongest open diarizer above 8 speakers, VoxConverse 11.2 % / AMI 17.0 % DER) and `pyannote/embedding` for cross-piece speaker identity. It is never shipped in the repo:
+  - **Web UI**: the collapsed "Speaker diarization — optional: pyannote community-1 (free Hugging Face token)" box has a **Hugging Face token** field + **Save token** button. It validates the token with Hugging Face, tells you if the model terms are not accepted yet, and saves it to `~/.duborchestra/hf_token` (this machine only, created 0600; never written to job files or logs — jobs get it through the `HF_TOKEN` env var).
+  - **First local run**: the one-liner asks for the token on the terminal (press Enter to skip — the token-free diarizer is used).
+  - **CLI**: `duborchestra token hf_xxx` (save + verify), `duborchestra token` (status), `duborchestra token --clear`. On Kaggle / Colab also works as a secret named `HF_TOKEN` (the launcher picks it up automatically).
+  - To get a token (2 minutes, free): accept the terms at https://huggingface.co/pyannote/speaker-diarization-community-1, create a **Read** token at https://huggingface.co/settings/tokens.
+- **Fallback chain**: `nemotron` → (if a token is set) `pyannote` → `sherpa` (token-free sherpa-onnx: pyannote segmentation-3.0 + NeMo TitaNet embeddings, ~46 MB from the k2-fsa/sherpa-onnx GitHub releases into `~/.duborchestra/models/sherpa`) — a job never dies on the diarizer. Force one with `diarize.backend: nemotron | pyannote | sherpa`. Honest difference: sherpa is ~3–6 DER points behind community-1 on hard benchmarks (on clean 2–3 host audio both assign the right speaker per turn).
+
+**Background bed — original voices never play under the dub:** `render.bed` defaults to `separated`: Demucs (`htdemucs` on CPU, `htdemucs_ft` on a CUDA GPU, auto-installed) separates the music / sound effects (`no_vocals`) from the speech, the result is cached as `<workdir>/bed_demucs.wav` (mono), and each shot's slice of the bed is retimed with ffmpeg `atempo` to follow that shot's speed change (a single global retime would drift against the retimed video). Any separation failure falls back to the original track as bed; `render.bed: original` skips separation, `none` = voices only (the UI's "Remove background sound" toggle).
 
 ## Plug and play
 
@@ -271,7 +274,7 @@ The UI flow is the same as HeyGen dubbing:
 1. **Upload video** (drag & drop box) — **or paste a YouTube link** into the "…or paste a YouTube link" field and press **Import link** (YouTube only, see "YouTube link import" below).
 2. **Video language** — defaults to **Auto (detect language)**: Whisper detects the source language and the console prints it (e.g. `detected language: tr (98% confidence)`). Pick a language from the dropdown to force one.
 3. **Dub language** — any of the 31 dub languages (30 voice-cloned + Bengali draft voice), alphabetical.
-4. **Remove background sound** toggle — ON keeps only the dubbed voices (`render.bed: none`); OFF keeps the original music bed ducked under the dub (`render.bed: original`).
+4. **Remove background sound** toggle — ON keeps only the dubbed voices (`render.bed: none`); OFF (default) keeps the music / sound-effects bed under the dub (`render.bed: separated`: Demucs vocal separation, so the original voices are separated out and never play under the dub; the bed follows every shot's retime).
 5. **Subtitles** — `None` (default), `English`, `Original language` or `Dub language`.
    - **SRT file** toggle: **ON** = subtitles come as a separate `dub.srt` file, **not** burned into the video (`subtitles.burn: false`); **OFF** = subtitles are burned into the video Netflix-style (`subtitles.burn: true`) — pick a preset (`Netflix`, `Classic yellow`, `Bold`, `Minimal`) and fine-tune font, text colour, outline colour, outline width, shadow and size (authored at 1080p, auto-scaled to the short side of the video).
    - `English` subtitles translate to English even when the dub language is not English (a second translation pass into `translation_en`; costs nothing when another subtitle choice is active). If the source is already English it reuses the transcript; if the dub language is English it reuses the dub translation.
@@ -334,8 +337,9 @@ tts:
 | `hardware.llm_layers` / `llm_layer_gb` / `llm_reserve_gb` / `llm_kv_gb` / `llm_min_layers` | partial translator offload: 28 blocks × 0.185 GB, 1.5 GB reserve, 1.2 GB KV cache for full fit, min 4 blocks |
 | `deps.auto_install` / `auto_gpu_torch` | auto pip-install missing stage packages / the vendor PyTorch wheel before a job (both `true`; opt out with `DUBORCHESTRA_NO_INSTALL=1`) |
 | `update.mode` / `channel` / `interval_hours` | guarded auto-update before every job: `auto` (default) \| `notify` \| `off`; `stable` \| `main`; throttle (24 h); never while a job runs |
-| `diarize.backend` | `auto` (default) → **pyannote community-1** (best open diarizer; needs a free HF token asked in the UI / `duborchestra token` / `HF_TOKEN`) with automatic fallback to token-free **sherpa-onnx** if it cannot load; `sherpa` forces token-free; `pyannote` forces pyannote |
+| `diarize.backend` | `auto` (default) → **NVIDIA Nemotron 3 Diarization** (token-free ONNX, up to 8 speakers) with automatic fallback to **pyannote community-1** when a free HF token is set and then to token-free **sherpa-onnx**; `nemotron` forces Nemotron (installs only token-free packages); `pyannote` forces pyannote (+ sherpa fallback); `sherpa` forces sherpa |
 | `diarize.hf_token` | optional token in config (prefer the UI box / `duborchestra token` / `HF_TOKEN` env; the UI never writes it into job files) |
+| `diarize.nemotron_model_dir` / `nemotron_threshold` / `nemotron_threads` | default backend: model cache dir (`~/.duborchestra/models/nemotron3`, SHA-256-pinned `model.onnx` + `model.onnx_data`), speech/silence probability threshold 0.5, ONNX Runtime threads 4 |
 | `diarize.num_speakers` | always auto-detected (`null`); set 2 or 3 only if auto gets it wrong |
 | `diarize.sherpa_embedding` / `sherpa_threshold` | token-free backend: embedding model `nemo_en_titanet_small` (default) or `3dspeaker_eres2net_zh_en`; clustering distance threshold 0.5 (lower → more speakers) |
 | `diarize.sherpa_min_duration_on` / `sherpa_min_duration_off` / `sherpa_threads` | speech segment cleanup: drop segments < 0.3 s, merge gaps < 1.0 s (sentence pauses), ONNX threads (4) |
@@ -350,7 +354,9 @@ tts:
 | `tts.edge_voices_by_lang` | optional per-language draft-voice override, e.g. `{bn: ["bn-IN-TanishaaNeural", "bn-IN-BashkarNeural"]}`; built-in locale voices exist for all 31 dub languages (`tts.edge_voices` is only the fallback) |
 | `timing.max_audio_stretch` | default 0.05 (+5%) |
 | `timing.min_video_speed` / `max_video_speed` | default 0.90 / 1.12 |
-| `render.bed` | `original` (duck original track), `demucs` (music-only bed), `none` (voices only — the UI's "Remove background sound") |
+| `render.bed` | `separated` (default: Demucs vocal separation — music/SFX only, original speech removed, per-shot retimed), `original` (original track as bed), `demucs` (alias of separated), `none` (voices only — the UI's "Remove background sound") |
+| `render.bed_model` / `bed_device` | `auto` → `htdemucs_ft` on a CUDA GPU, `htdemucs` on CPU; or a Demucs model name; device `auto` \| `cpu` \| `cuda` |
+| `render.bed_volume` | bed gain under the dub (0.30) |
 | `chunk.enabled` | default `true` — videos longer than `chunk.max_seconds` are cut after sentences (at pauses), dubbed per piece and stitched (`--no-chunk` disables) |
 | `chunk.min_seconds` / `max_seconds` | the cut window: **5–6 min** — no cut before 300 s into a piece, a cut is placed by 360 s (at a pause); videos up to 360 s run single pass |
 | `chunk.target_seconds` | preferred cut time inside the window (330 s) — breaks ties between pauses of equal length |
@@ -385,6 +391,7 @@ duborchestra/
 │   ├── universal.py     UniversalDubber: any duration -> single pass or chunked pieces + speaker bank + stitch
 │   ├── chunker.py       pause detection (ffmpeg silencedetect), sentence-aware chunk planning (5-6 min window), piece cutting
 │   ├── speakers.py      SpeakerBank: cross-piece speaker identity (pyannote/embedding or token-free TitaNet) + reference clips
+│   ├── nemotron_diarize.py  default diarizer: NVIDIA Nemotron 3 Diarization ONNX (token-free, SHA-256-pinned download, numpy mel front-end, streaming speaker cache)
 │   ├── sherpa_diarize.py  token-free fallback diarization backend: sherpa-onnx ONNX models auto-download (GitHub releases) + TitaNet embeddings
 │   ├── hftoken.py       Hugging Face token handling: lookup order (config -> env -> ~/.duborchestra/hf_token), mask, format check, live validation (whoami + pyannote community-1 terms), save/clear
 │   ├── cli.py           no-arg = UI; run [--no-chunk] / ui / update / doctor [--install-gpu] / stages / langs
@@ -395,14 +402,16 @@ duborchestra/
 │       ├── hostenv.py   host detection (local / colab / kaggle / remote) -> exposure plan, SSH/RunPod hint
 │       └── tunnel.py    cloudflared quick tunnel: download once, start, parse the public https URL
 ├── tests/
-│   ├── test_core.py     23 unit tests (timing solver, segments, prompt, srt, ass subtitles, routing, config defaults)
-│   ├── test_update_hardware.py  59 tests (per-stage hardware plans, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel)
+│   ├── test_core.py     25 unit tests (timing solver, segments, prompt, srt, ass subtitles, routing, config defaults, malformed translation items)
+│   ├── test_update_hardware.py  60 tests (per-stage hardware plans, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel)
 │   ├── test_fetch_format.py     19 tests (YouTube-only whitelist, yt-dlp command + retry, error mapping, rotation-aware probe, subtitle scale, UI import stream)
 │   ├── test_languages_subtitles.py  35 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, SRT-file vs burn render modes, UI subtitle options)
 │   ├── test_universal.py        36 tests (5-6 min sentence-pause planning: longest pause wins, short breaths skipped, hard max, stub tail absorbed, hard-cut fallback; silence detection; real cut + stitch; SpeakerBank identity + degradation; speaker bank in segments/tts; UniversalDubber chunk/stitch/merged SRT/resume/force/partial-stage run; force or new input re-cuts pieces; --no-chunk)
-│   ├── test_quickstart.py       68 tests (one-line setup: quickstart env/app-dir/zip fallback + reuse/venv/install skip/old-python guard, cwd-shadow-proof hand-over; bootstrap argv mapping, ffmpeg bootstrap, cloud secrets, provisioning stages, workdir/export per host, shim launcher only in a venv; fresh-interpreter restart whenever pip installed/upgraded a package in-process; import preflight + clean self-heal of a broken numpy/pandas/gradio on notebook hosts + private-venv fallback; prebuilt llama.cpp wheel matrix + fallback, load-probe self-heal of a broken CUDA wheel, CPU wheel on small GPUs, minimum-version checks for preinstalled packages, cwd-safe child commands; DUBORCHESTRA_WORKDIR precedence)
-│   ├── test_sherpa_diarize.py   26 tests (fallback sherpa-onnx diarization: backend resolution auto->pyannote best / sherpa / pyannote, dependency specs (pyannote + sherpa fallback), model download/extract/cache from GitHub releases with local overrides, diarize turn mapping + config wiring, TitaNet embedding normalisation, pyannote -> sherpa fallback in the diarize stage and in SpeakerBank embeddings)
-│   ├── test_hftoken.py          23 tests (HF token flow: mask/format, save/load/clear in DUBORCHESTRA_HOME, env beats file, live check (whoami + model terms), CLI `duborchestra token`, UI helpers: job env HF_TOKEN injection, status markdown, save_hf_token outcomes)
+│   ├── test_quickstart.py       72 tests (one-line setup: quickstart env/app-dir/zip fallback + reuse/venv/install skip/old-python guard, cwd-shadow-proof hand-over; bootstrap argv mapping, ffmpeg bootstrap, cloud secrets, provisioning stages, workdir/export per host, shim launcher only in a venv; fresh-interpreter restart whenever pip installed/upgraded a package in-process; import preflight + clean self-heal of a broken numpy/pandas/gradio on notebook hosts + private-venv fallback; prebuilt llama.cpp wheel matrix + fallback, load-probe self-heal of a broken CUDA wheel, CPU wheel on small GPUs, minimum-version checks for preinstalled packages, cwd-safe child commands; DUBORCHESTRA_WORKDIR precedence)
+│   ├── test_sherpa_diarize.py   33 tests (fallback sherpa-onnx diarization: backend resolution auto->nemotron / sherpa / pyannote, dependency specs, model download/extract/cache from GitHub releases with local overrides, diarize turn mapping + config wiring, TitaNet embedding normalisation, nemotron -> pyannote -> sherpa fallback chain in the diarize stage and in SpeakerBank embeddings)
+│   ├── test_nemotron_diarize.py 32 tests (default Nemotron 3 backend: golden mel filterbank/logmel values, decode + speaker numbering, speaker cache, chunked inference contract, SHA-256-pinned model download, diarize() wiring, optional real-model test)
+│   ├── test_render_bed.py       14 tests (vocal-separated bed: Demucs separation + cache + fallbacks with fake torch/demucs, atempo chains, per-shot bed retiming against a real ffmpeg retime vs the drifting global retime)
+│   ├── test_hftoken.py          24 tests (HF token flow: mask/format, save/load/clear in DUBORCHESTRA_HOME, 0600 file permissions, env beats file, live check (whoami + model terms), CLI `duborchestra token`, UI helpers: job env HF_TOKEN injection, status markdown, save_hf_token outcomes)
 │   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed; burns subtitles, then SRT-file mode)
 ├── .github/workflows/tests.yml   GitHub Actions: test suite + smoke render on every push (no GPU, no models)
 ├── quickstart.py              the one-liner bootstrapper (stdlib only: clone/update, private venv, editable install, hand-over)
@@ -419,7 +428,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 289 tests, no GPU
+python -m unittest discover -s tests -v     # 350 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 
@@ -428,10 +437,10 @@ The same two commands run in GitHub Actions on every push (`.github/workflows/te
 ## Roadmap
 
 - **v0.2** glossary editor + per-speaker voice map persisted in `speakers.json` (reuse across episodes).
-- **v0.3** Demucs bed as default, SRT burn-in, batch mode (one config, many episodes).
+- **v0.3** SRT burn-in presets, batch mode (one config, many episodes), Nemotron fp16/int8 ONNX variants.
 - **v0.3** Hugging Face Space (Colab runner and UI auto-exposure on Kaggle/Colab/headless are done).
 
 ## Ethics & licenses
 
 - Voice cloning needs **written consent** from the speaker; label AI-dubbed content where the platform requires it.
-- Code: **MIT**. Models are downloaded separately by the user and keep their own licenses (faster-whisper MIT, pyannote MIT, sherpa-onnx Apache-2.0, Hy-MT3-7B Apache-2.0, VoxCPM2 Apache-2.0, Demucs MIT). No weights are redistributed in this repo.
+- Code: **MIT**. Models are downloaded separately by the user and keep their own licenses (faster-whisper MIT, NVIDIA Nemotron 3 Diarization OpenMDW-1.1, pyannote MIT, sherpa-onnx Apache-2.0, Hy-MT3-7B Apache-2.0, VoxCPM2 Apache-2.0, Demucs MIT). No weights are redistributed in this repo.

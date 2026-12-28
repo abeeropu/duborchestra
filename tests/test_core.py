@@ -137,6 +137,28 @@ class TestTranslateHelpers(unittest.TestCase):
         self.assertIn("max_chars", p)
         self.assertIn("Merhaba", p)
 
+    def test_malformed_batch_item_does_not_discard_the_rest(self):
+        from duborchestra.stages.translate import _items_from_output, _translate_into
+
+        class _T:
+            def __init__(self):
+                self.calls = 0
+
+            def chat(self, prompt):
+                self.calls += 1
+                return ('[{"id": "oops", "text": "bad id"}, "not an object", {"id": 0, "text": "नमस्ते"}, '
+                        '{"id": 1, "text": "कैसे हो"}]')
+
+        cfg = Config({"source_lang": "tr", "target_lang": "hi"})
+        lines = [{"id": 0, "start": 0.0, "end": 2.0, "text": "Merhaba", "flags": [], "max_chars": 30},
+                 {"id": 1, "start": 2.0, "end": 4.0, "text": "Nasılsın", "flags": [], "max_chars": 30}]
+        t = _T()
+        _translate_into(t, lines, cfg)
+        self.assertEqual([ln["translation"] for ln in lines], ["नमस्ते", "कैसे हो"])
+        self.assertEqual(t.calls, 1)                       # one batch call, no per-line retries
+        self.assertFalse(any(ln["flags"] for ln in lines))
+        self.assertEqual(_items_from_output('[{"id": null, "text": "x"}, {"id": 2, "text": "ok"}]'), [(2, "ok")])
+
 
 class TestSrtAndRouting(unittest.TestCase):
     def test_fmt_ts(self):
@@ -150,6 +172,15 @@ class TestSrtAndRouting(unittest.TestCase):
             txt = p.read_text(encoding="utf-8")
             self.assertIn("00:00:01,000 --> 00:00:02,500", txt)
             self.assertIn("नमस्ते", txt)
+
+    def test_write_srt_numbers_only_emitted_cues(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "a.srt"
+            write_srt([{"new_start": 0.0, "new_end": 1.0, "translation": ""},
+                       {"new_start": 1.0, "new_end": 2.0, "translation": "one"},
+                       {"new_start": 2.0, "new_end": 3.0, "translation": "two"}], p)
+            nums = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.isdigit()]
+            self.assertEqual(nums, ["1", "2"])
 
 
 class TestLanguages(unittest.TestCase):
@@ -226,7 +257,9 @@ class TestSubtitles(unittest.TestCase):
         cfg = Config()
         self.assertTrue(cfg.get("chunk.enabled"))          # long videos are split + stitched automatically
         self.assertEqual(cfg.get("subtitles.language"), "none")
-        self.assertEqual(cfg.get("render.bed"), "original")
+        self.assertEqual(cfg.get("render.bed"), "separated")   # vocal-separated music/SFX bed under the dub
+        self.assertEqual(cfg.get("render.bed_model"), "auto")
+        self.assertEqual(cfg.get("render.bed_device"), "auto")
 
 
 if __name__ == "__main__":

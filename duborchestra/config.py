@@ -44,12 +44,17 @@ DEFAULTS: dict = {
         "beam_size": 5,
     },
     "diarize": {
-        "backend": "auto",          # auto -> pyannote community-1 (best open diarizer; needs a free HF token, asked in the UI / launcher) with token-free sherpa-onnx fallback; "sherpa" forces token-free
-        "model": "pyannote/speaker-diarization-community-1",
+        "backend": "auto",          # auto -> nemotron (NVIDIA Nemotron 3 Diarization ONNX: best open diarizer for up to 8 speakers, token-free); "pyannote" -> community-1 (needs a free HF token, strongest above 8 speakers); "sherpa" -> token-free ONNX fallback
+        "model": "pyannote/speaker-diarization-community-1",   # pyannote backend only
         "device": "auto",           # auto -> the PyTorch device (cuda/xpu/mps) when memory allows, else cpu
         "num_speakers": None,   # None = auto-detect; set 2/3 only if auto gets it wrong
         "hf_token": None,
-        # token-free sherpa-onnx backend (diarize.backend: sherpa / auto without HF_TOKEN):
+        # token-free Nemotron 3 backend (diarize.backend: auto / nemotron):
+        # ONNX export from onnx-community/Nemotron-3-Diarization-ONNX - no account, no token, downloaded once
+        "nemotron_model_dir": None,               # None -> <duborchestra home>/models/nemotron3
+        "nemotron_threshold": 0.5,                # per-frame speaker probability threshold
+        "nemotron_threads": 4,                    # ONNX Runtime CPU threads
+        # token-free sherpa-onnx backend (fallback, or diarize.backend: sherpa):
         # models come from k2-fsa/sherpa-onnx GitHub releases - no account, no token, downloaded once
         "sherpa_model_dir": None,                 # None -> <duborchestra home>/models/sherpa
         "sherpa_embedding": "nemo_en_titanet_small",   # or "3dspeaker_eres2net_zh_en"
@@ -108,7 +113,9 @@ DEFAULTS: dict = {
         "fps": None,
         "crf": 18,
         "preset": "fast",
-        "bed": "original",
+        "bed": "separated",        # separated = Demucs keeps only the music/SFX under the dub (auto-installed) | original = raw original track | none = dubbed voices only
+        "bed_model": "auto",       # auto -> htdemucs_ft on a GPU (best quality), htdemucs on CPU (4x faster) | htdemucs | htdemucs_ft
+        "bed_device": "auto",      # auto -> CUDA when torch sees a GPU, else CPU
         "bed_volume": 0.30,
         "audio_sr": 48000,
         "burn_subtitles": False,

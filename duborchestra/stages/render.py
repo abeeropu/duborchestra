@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -51,19 +52,110 @@ def retime_video(input_path: str | Path, shots: list[dict], meta: dict, cfg, out
 
 
 # ------------------------------------------------------------------------ audio
-def _demucs_bed(input_path: str | Path, workdir: Path) -> Path | None:
-    """Separate music/background (no_vocals) with Demucs; None on failure."""
-    try:
-        from demucs.api import Separator, save_audio
+def _decode_stereo(path: str | Path, sr: int) -> np.ndarray:
+    """Decode any audio/video file to stereo float32 (2, n) at `sr` Hz (for the separator, which expects stereo)."""
+    cmd = [bin_path("ffmpeg"), "-v", "error", "-i", str(path), "-vn", "-ac", "2", "-ar", str(sr), "-f", "f32le", "-"]
+    raw = subprocess.run(cmd, check=True, capture_output=True).stdout
+    return np.frombuffer(raw, dtype=np.float32).reshape(-1, 2).T.copy()
 
-        sep = Separator(model="htdemucs")
-        _origin, separated = sep.separate_audio_file(str(input_path))
-        out = workdir / "bed_demucs.wav"
-        save_audio(separated["no_vocals"], str(out), samplerate=sep.samplerate)
+
+def _bed_model_name(cfg, device: str) -> str:
+    want = str(cfg.get("render.bed_model", "auto") or "auto").strip().lower()
+    if want in ("auto", ""):
+        return "htdemucs_ft" if device == "cuda" else "htdemucs"
+    return want
+
+
+def _separate_bed(input_path: str | Path, workdir: Path, cfg, log=print) -> Path | None:
+    """Vocal separation: keep only the music / sound effects (Demucs `no_vocals`) as the background bed.
+
+    Loads the audio with ffmpeg and runs the separator on tensors directly (no torchaudio I/O), averages
+    the stereo result to mono, and caches it as <workdir>/bed_demucs.wav (reused on resume). Returns
+    None on any failure so the caller can fall back to the original track.
+    """
+    out = Path(workdir) / "bed_demucs.wav"
+    if out.exists() and out.stat().st_size > 1000:
         return out
-    except Exception as exc:  # noqa: BLE001 - optional dependency
-        print(f"[render] demucs unavailable ({exc}); falling back to the original track as bed")
+    try:
+        import torch
+        from demucs.api import Separator
+    except Exception as exc:  # noqa: BLE001 - optional dependency (auto-installed by deps)
+        log(f"[render] vocal separation unavailable ({type(exc).__name__}: {exc}); falling back to the original track as bed")
         return None
+    try:
+        want_dev = str(cfg.get("render.bed_device", "auto") or "auto").strip().lower()
+        cuda = bool(torch.cuda.is_available())
+        device = "cuda" if cuda and want_dev != "cpu" else "cpu"
+        model = _bed_model_name(cfg, device)
+        log(f"[render] separating music/background from speech (Demucs {model} on {device}, first run downloads the weights) ...")
+        sep = Separator(model=model, device=device)
+        wav = torch.from_numpy(_decode_stereo(input_path, 44100))
+        _origin, separated = sep.separate_tensor(wav, sr=44100)
+        no_vocals = separated["no_vocals"]
+        mono = no_vocals.mean(dim=0).detach().cpu().numpy().astype(np.float32)
+        write_wav(mono, 44100, out)
+        log(f"[render] vocal separation done -> {out.name} ({len(mono) / 44100:.1f}s)")
+        return out
+    except Exception as exc:  # noqa: BLE001 - never fail the render over the bed
+        log(f"[render] vocal separation failed ({type(exc).__name__}: {exc}); falling back to the original track as bed")
+        return None
+
+
+def _atempo_chain(speed: float) -> str:
+    """ffmpeg atempo filter string for any speed (atempo itself only accepts 0.5..2.0, so chain it)."""
+    parts: list[str] = []
+    s = float(speed)
+    while s > 2.0:
+        parts.append("atempo=2.0")
+        s /= 2.0
+    while s < 0.5:
+        parts.append("atempo=0.5")
+        s /= 0.5
+    parts.append(f"atempo={s:.6f}")
+    return ",".join(parts)
+
+
+def _atempo(samples: np.ndarray, sr: int, speed: float) -> np.ndarray:
+    """Pitch-preserving time stretch of a mono float32 clip through ffmpeg (stdin/stdout f32le)."""
+    cmd = [bin_path("ffmpeg"), "-v", "error", "-f", "f32le", "-ar", str(sr), "-ac", "1", "-i", "-",
+           "-af", _atempo_chain(speed), "-f", "f32le", "-ar", str(sr), "-ac", "1", "-"]
+    raw = subprocess.run(cmd, check=True, input=np.ascontiguousarray(samples, dtype=np.float32).tobytes(),
+                         capture_output=True).stdout
+    return np.frombuffer(raw, dtype=np.float32).copy()
+
+
+def _place_bed_per_shot(buf: np.ndarray, bed: np.ndarray, shots: list[dict], sr: int, gain: float) -> bool:
+    """Lay each shot's slice of the bed (original timeline) onto its new position, retimed by the shot's speed.
+
+    The video is retimed shot by shot (setpts=PTS/speed), so the bed must follow the same speed changes;
+    a single global atempo drifts against the video wherever shots were sped up or slowed down.
+    Returns False (caller falls back to the global retime) when the shot list is unusable.
+    """
+    if not shots:
+        return False
+    placed = 0
+    for s in shots:
+        try:
+            a, b = float(s["orig_start"]), float(s["orig_end"])
+            ns = float(s["new_start"])
+            sp = s.get("speed", 1.0)
+            speed = 1.0 if sp is None else float(sp)
+        except (KeyError, TypeError, ValueError):
+            return False
+        if speed <= 0.0 or b <= a or ns < 0.0:
+            return False
+        s0, s1 = max(0, int(round(a * sr))), min(len(bed), int(round(b * sr)))
+        if s1 <= s0:
+            continue
+        seg = bed[s0:s1]
+        if abs(speed - 1.0) > 1e-4:
+            seg = _atempo(seg, sr, speed)
+        pos = int(round(ns * sr))
+        end = min(len(buf), pos + len(seg))
+        if end > pos:
+            buf[pos:end] += seg[: end - pos] * gain
+            placed += 1
+    return placed > 0
 
 
 def build_audio(
@@ -74,6 +166,7 @@ def build_audio(
     cfg,
     out_dir: Path,
     workdir: Path,
+    shots: list[dict] | None = None,
 ) -> Path:
     """Assemble the dub track on the new timeline: lines + (optional) music bed."""
     sr = int(cfg.get("render.audio_sr", 48000))
@@ -92,18 +185,28 @@ def build_audio(
         if end > pos:
             buf[pos:end] += samples[: end - pos]
 
-    bed_mode = str(cfg.get("render.bed", "none"))
-    if bed_mode in ("original", "demucs") and meta.get("has_audio") and total_new > 0:
+    bed_mode = str(cfg.get("render.bed", "separated") or "none").strip().lower()
+    if bed_mode in ("original", "demucs", "separated") and meta.get("has_audio") and total_new > 0:
         orig_total = float(meta.get("duration") or 0.0)
         bed_src: str | Path = input_path
-        if bed_mode == "demucs":
-            bed_src = _demucs_bed(input_path, workdir) or input_path
-        rate = (orig_total / total_new) if orig_total > 0 else 1.0
-        af = f"atempo={rate:.6f}" if abs(rate - 1.0) > 1e-4 and 0.5 <= rate <= 2.0 else None
-        bed = decode_audio(bed_src, sr=sr, af=af)
+        if bed_mode in ("demucs", "separated"):
+            # music / SFX only: the original speech is separated out so it never plays under the dub
+            bed_src = _separate_bed(input_path, workdir, cfg) or input_path
         gain = float(cfg.get("render.bed_volume", 0.30))
-        m = min(len(buf), len(bed))
-        buf[:m] += bed[:m] * gain
+        bed = decode_audio(bed_src, sr=sr)
+        placed = False
+        if shots:
+            try:
+                placed = _place_bed_per_shot(buf, bed, shots, sr, gain)
+            except Exception as exc:  # noqa: BLE001 - any ffmpeg hiccup -> global retime below
+                print(f"[render] per-shot bed retime failed ({type(exc).__name__}: {exc}); using a single global retime")
+                placed = False
+        if not placed:
+            rate = (orig_total / total_new) if orig_total > 0 else 1.0
+            af = f"atempo={rate:.6f}" if abs(rate - 1.0) > 1e-4 and 0.5 <= rate <= 2.0 else None
+            bed_g = decode_audio(bed_src, sr=sr, af=af)
+            m = min(len(buf), len(bed_g))
+            buf[:m] += bed_g[:m] * gain
 
     peak = float(np.max(np.abs(buf))) if buf.size else 1.0
     if peak > 1.0:
@@ -134,7 +237,8 @@ def run_render(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     video = retime_video(input_path, timeline["shots"], meta, cfg, out_dir, workdir)
-    audio = build_audio(input_path, meta, timeline["lines"], float(timeline["total_new"]), cfg, out_dir, workdir)
+    audio = build_audio(input_path, meta, timeline["lines"], float(timeline["total_new"]), cfg, out_dir, workdir,
+                        shots=timeline.get("shots"))
 
     final = out_dir / "final.mp4"
     mux(video, audio, final)
@@ -184,7 +288,7 @@ def run_render(
         "total_orig": timeline.get("total_orig"),
         "total_new": timeline.get("total_new"),
         "final_duration": probe(final).get("duration"),
-        "background": str(cfg.get("render.bed", "original")),
+        "background": str(cfg.get("render.bed", "separated")),
         "subtitles": sub_info,
         "lines": [
             {

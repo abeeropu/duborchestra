@@ -63,6 +63,15 @@ class TestHftokenModule(_HomeCase):
             hftoken.save_token("not-a-token")
         self.assertFalse((self.home / "hf_token").exists())
 
+    @unittest.skipIf(os.name != "posix", "POSIX file permissions only")
+    def test_saved_token_is_private_from_creation(self):
+        import stat
+        p = hftoken.save_token(GOOD)
+        self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+        p.chmod(0o644)                                       # a loosened file is tightened again on the next save
+        hftoken.save_token(GOOD)
+        self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+
     def test_env_wins_over_file(self):
         self.home.mkdir(parents=True, exist_ok=True)
         (self.home / "hf_token").write_text("hf_" + "f" * 30 + "\n", encoding="utf-8")

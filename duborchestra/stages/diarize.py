@@ -1,15 +1,17 @@
 """Stage 3: diarize - who spoke when.
 
-Two backends:
-  * pyannote (default when a Hugging Face token is available): pyannote/speaker-diarization-community-1,
-    the most accurate open diarizer. The weights are gated on Hugging Face, so it needs HF_TOKEN
-    (free account + accept the license) - see README 'Hugging Face token'.
-  * sherpa (token-free): sherpa-onnx ONNX diarization (pyannote segmentation-3.0 + NeMo TitaNet
-    embeddings + agglomerative clustering). Models come from GitHub releases - no account, no token,
-    downloaded once into <home>/models/sherpa. Used automatically when no HF_TOKEN is set, or with
-    `diarize.backend: sherpa`.
-If the pyannote backend fails for any reason (no token, gated model, download error) the stage
-falls back to sherpa, so a job never dies on the diarizer.
+Three backends, best first:
+  * nemotron (default, token-free): NVIDIA Nemotron 3 Diarization on ONNX Runtime - the most accurate
+    open diarizer for up to 8 speakers (see nemotron_diarize.py). No account, no token; the 398 MB
+    ONNX export is downloaded once into <home>/models/nemotron3.
+  * pyannote (with a Hugging Face token): pyannote/speaker-diarization-community-1. The weights are
+    gated on Hugging Face, so it needs HF_TOKEN (free account + accept the license) - see README
+    'Hugging Face token'. Strongest option for more than 8 speakers.
+  * sherpa (token-free fallback): sherpa-onnx ONNX diarization (pyannote segmentation-3.0 + NeMo
+    TitaNet embeddings + agglomerative clustering), models from GitHub releases.
+Fallback chain: nemotron -> pyannote (only when a token is available) -> sherpa, so a job never dies
+on the diarizer. `diarize.backend`: auto (default) = nemotron; "nemotron" / "pyannote" / "sherpa"
+force one backend (sherpa still falls back to nothing else, pyannote falls back to sherpa).
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from .. import deps, sherpa_diarize
+from .. import deps, nemotron_diarize, sherpa_diarize
 from ..utils import save_json
 
 
@@ -36,6 +38,10 @@ def _torch_device_name(cfg) -> str:
     """Which PyTorch device the diarizer should use: cuda | xpu | mps | cpu."""
     want = str(cfg.get("diarize.device", cfg.get("device", "cpu")) or "cpu").strip().lower()
     return want if want in ("cuda", "xpu", "mps") else "cpu"
+
+
+def _has_token(cfg) -> bool:
+    return bool(str(cfg.get("diarize.hf_token") or os.environ.get("HF_TOKEN") or "").strip())
 
 
 def _run_pyannote(wav_path: str | Path, cfg) -> list[dict]:
@@ -70,19 +76,38 @@ def _run_pyannote(wav_path: str | Path, cfg) -> list[dict]:
 
 def run_diarize(wav_path: str | Path, cfg, out_path: str | Path, log=print) -> dict:
     backend = deps.diarize_backend(cfg)
-    used = backend
+    if backend == "nemotron":
+        # pyannote community-1 is the second choice, but its weights are gated: without a token skip it
+        order = ["nemotron", "pyannote", "sherpa"] if _has_token(cfg) else ["nemotron", "sherpa"]
+    elif backend == "pyannote":
+        order = ["pyannote", "sherpa"]
+    else:
+        order = ["sherpa"]
+    runners = {
+        "nemotron": lambda: nemotron_diarize.diarize(wav_path, cfg, log=log),
+        "pyannote": lambda: _run_pyannote(wav_path, cfg),
+        "sherpa": lambda: sherpa_diarize.diarize(wav_path, cfg, log=log),
+    }
+    errors: list[str] = []
     turns = None
-    if backend == "pyannote":
+    used = None
+    for i, name in enumerate(order):
         try:
-            turns = _run_pyannote(wav_path, cfg)
-        except Exception as exc:  # noqa: BLE001 - never let the diarizer kill the job
+            turns = runners[name]()
+            used = name
+            break
+        except Exception as exc:  # noqa: BLE001 - never let one diarizer kill the job
             first = (str(exc).strip().splitlines() or [type(exc).__name__])[0][:160]
-            log(f"[diarize] pyannote backend unavailable ({type(exc).__name__}: {first}) - "
-                f"using the token-free sherpa-onnx backend instead")
-            turns = None
-    if turns is None:
-        used = "sherpa"
-        turns = sherpa_diarize.diarize(wav_path, cfg, log=log)
+            errors.append(f"{name}: {type(exc).__name__}: {first}")
+            if i == len(order) - 1:
+                raise RuntimeError("all diarizer backends failed - " + " | ".join(errors)) from exc
+            nxt = order[i + 1]
+            if name == "pyannote" or nxt == "sherpa":
+                log(f"[diarize] {name} backend unavailable ({type(exc).__name__}: {first}) - "
+                    f"using the token-free sherpa-onnx backend instead")
+            else:
+                log(f"[diarize] {name} backend unavailable ({type(exc).__name__}: {first}) - "
+                    f"trying the {nxt} backend instead")
     data = {"turns": turns, "backend": used}
     save_json(out_path, data)
     return data

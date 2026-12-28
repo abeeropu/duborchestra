@@ -559,7 +559,7 @@ class TestCliRunFlags(unittest.TestCase):
         cli._apply_run_overrides(cfg, args)
         self.assertEqual(cfg.get("subtitles.language"), "none")
         self.assertIs(cfg.get("subtitles.burn"), True)
-        self.assertEqual(cfg.get("render.bed"), "original")
+        self.assertEqual(cfg.get("render.bed"), "separated")
 
 
 if __name__ == "__main__":

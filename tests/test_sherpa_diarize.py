@@ -25,37 +25,50 @@ from duborchestra.stages import diarize
 
 
 class TestDiarizeBackend(unittest.TestCase):
-    def test_auto_is_pyannote_best_even_without_token(self):
-        # the best open diarizer is the default; the UI / launcher asks the user for a free HF token
+    def test_auto_is_nemotron_best_token_free(self):
+        # the best open diarizer for <= 8 speakers needs no account and no token
         with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(deps.diarize_backend(Config()), "pyannote")
+            self.assertEqual(deps.diarize_backend(Config()), "nemotron")
 
-    def test_auto_with_env_token_is_pyannote(self):
+    def test_auto_with_env_token_is_still_nemotron(self):
         with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_x"}, clear=True):
-            self.assertEqual(deps.diarize_backend(Config()), "pyannote")
+            self.assertEqual(deps.diarize_backend(Config()), "nemotron")
 
-    def test_cfg_token_selects_pyannote(self):
+    def test_cfg_token_keeps_nemotron(self):
         with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(deps.diarize_backend(Config({"diarize": {"hf_token": "hf_x"}})), "pyannote")
+            self.assertEqual(deps.diarize_backend(Config({"diarize": {"hf_token": "hf_x"}})), "nemotron")
 
     def test_explicit_backend_wins(self):
         with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_x"}, clear=True):
             self.assertEqual(deps.diarize_backend(Config({"diarize": {"backend": "sherpa"}})), "sherpa")
             self.assertEqual(deps.diarize_backend(Config({"diarize": {"backend": "sherpa_onnx"}})), "sherpa")
-        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(deps.diarize_backend(Config({"diarize": {"backend": "nemotron"}})), "nemotron")
+            self.assertEqual(deps.diarize_backend(Config({"diarize": {"backend": "nemotron3"}})), "nemotron")
             self.assertEqual(deps.diarize_backend(Config({"diarize": {"backend": "pyannote"}})), "pyannote")
+            self.assertEqual(deps.diarize_backend(Config({"diarize": {"backend": "community-1"}})), "pyannote")
 
 
 class TestDiarizeRequirements(unittest.TestCase):
-    def test_diarize_installs_best_plus_token_free_fallback(self):
+    def test_diarize_installs_nemotron_plus_token_free_and_pyannote_fallbacks(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(deps.required(["diarize"], Config()),
-                             [("pyannote.audio", "pyannote.audio>=4.0"), ("sherpa_onnx", "sherpa-onnx>=1.12")])
+                             [("onnxruntime", "onnxruntime>=1.16"), ("sherpa_onnx", "sherpa-onnx>=1.12"),
+                              ("pyannote.audio", "pyannote.audio>=4.0")])
 
-    def test_diarize_installs_pyannote_with_token(self):
+    def test_diarize_auto_with_token_installs_same_set(self):
         with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_x"}, clear=True):
             self.assertEqual(deps.required(["diarize"], Config()),
-                             [("pyannote.audio", "pyannote.audio>=4.0"), ("sherpa_onnx", "sherpa-onnx>=1.12")])
+                             [("onnxruntime", "onnxruntime>=1.16"), ("sherpa_onnx", "sherpa-onnx>=1.12"),
+                              ("pyannote.audio", "pyannote.audio>=4.0")])
+
+    def test_explicit_nemotron_is_token_free_only(self):
+        with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_x"}, clear=True):
+            self.assertEqual(deps.required(["diarize"], Config({"diarize": {"backend": "nemotron"}})),
+                             [("onnxruntime", "onnxruntime>=1.16"), ("sherpa_onnx", "sherpa-onnx>=1.12")])
+
+    def test_explicit_pyannote_keeps_pyannote_plus_sherpa(self):
+        self.assertEqual(deps.required(["diarize"], Config({"diarize": {"backend": "pyannote"}})),
+                         [("pyannote.audio", "pyannote.audio>=4.0"), ("sherpa_onnx", "sherpa-onnx>=1.12")])
 
     def test_explicit_sherpa_ignores_token(self):
         with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_x"}, clear=True):
@@ -65,6 +78,9 @@ class TestDiarizeRequirements(unittest.TestCase):
     def test_config_defaults(self):
         c = Config()
         self.assertEqual(c.get("diarize.backend"), "auto")
+        self.assertEqual(c.get("diarize.nemotron_model_dir"), None)
+        self.assertEqual(c.get("diarize.nemotron_threshold"), 0.5)
+        self.assertEqual(c.get("diarize.nemotron_threads"), 4)
         self.assertEqual(c.get("diarize.sherpa_embedding"), "nemo_en_titanet_small")
         self.assertEqual(c.get("diarize.sherpa_threshold"), 0.5)
         self.assertEqual(c.get("diarize.sherpa_min_duration_off"), 1.0)
@@ -324,26 +340,87 @@ class TestRunDiarizeBackends(unittest.TestCase):
         cfg = Config({"diarize": {"backend": "sherpa"}})
         turns = [{"start": 0.0, "end": 1.5, "speaker": "S0"}]
         with mock.patch.object(diarize, "_run_pyannote", side_effect=AssertionError("must not call pyannote")), \
+                mock.patch.object(diarize.nemotron_diarize, "diarize", side_effect=AssertionError("must not call nemotron")), \
                 mock.patch.object(diarize.sherpa_diarize, "diarize", mock.MagicMock(return_value=turns)) as sd:
             data = diarize.run_diarize("a.wav", cfg, self.out, log=lambda *_: None)
         self.assertEqual(data, {"turns": turns, "backend": "sherpa"})
         self.assertTrue(self.out.exists())
         self.assertEqual(sd.call_count, 1)
 
-    def test_auto_without_token_tries_best_then_falls_back(self):
+    def test_auto_uses_nemotron_first(self):
+        turns = [{"start": 0.0, "end": 1.5, "speaker": "S0"}]
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(diarize.nemotron_diarize, "diarize", mock.MagicMock(return_value=turns)) as nd, \
+                mock.patch.object(diarize, "_run_pyannote", side_effect=AssertionError("must not call pyannote")), \
+                mock.patch.object(diarize.sherpa_diarize, "diarize", side_effect=AssertionError("must not call sherpa")):
+            data = diarize.run_diarize("a.wav", Config(), self.out, log=lambda *_: None)
+        self.assertEqual(data, {"turns": turns, "backend": "nemotron"})
+        self.assertEqual(nd.call_count, 1)
+
+    def test_auto_without_token_skips_gated_pyannote_and_falls_back_to_sherpa(self):
         turns = [{"start": 0.0, "end": 1.5, "speaker": "S0"}]
         logs: list[str] = []
 
-        def no_token(w, c):
-            raise RuntimeError("401 Client Error: gated repo - token required")
+        def nemotron_boom(w, c, log=print):
+            raise RuntimeError("onnxruntime is not installed")
 
         with mock.patch.dict(os.environ, {}, clear=True), \
-                mock.patch.object(diarize, "_run_pyannote", no_token), \
+                mock.patch.object(diarize.nemotron_diarize, "diarize", nemotron_boom), \
+                mock.patch.object(diarize, "_run_pyannote", side_effect=AssertionError("no token: must not call pyannote")), \
                 mock.patch.object(diarize.sherpa_diarize, "diarize", lambda w, c, log=print: turns):
             data = diarize.run_diarize("a.wav", Config(), self.out, log=logs.append)
         self.assertEqual(data["backend"], "sherpa")
         self.assertEqual(data["turns"], turns)
+        self.assertTrue(any("nemotron backend unavailable" in ln and "token-free sherpa-onnx" in ln for ln in logs))
+        self.assertTrue(any("onnxruntime is not installed" in ln for ln in logs))
+
+    def test_auto_with_token_tries_pyannote_after_nemotron(self):
+        turns = [{"start": 0.0, "end": 2.0, "speaker": "SPEAKER_00"}]
+        logs: list[str] = []
+
+        def nemotron_boom(w, c, log=print):
+            raise RuntimeError("Nemotron model download failed")
+
+        with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_x"}, clear=True), \
+                mock.patch.object(diarize.nemotron_diarize, "diarize", nemotron_boom), \
+                mock.patch.object(diarize, "_run_pyannote", lambda w, c: turns), \
+                mock.patch.object(diarize.sherpa_diarize, "diarize", side_effect=AssertionError("must not call sherpa")):
+            data = diarize.run_diarize("a.wav", Config(), self.out, log=logs.append)
+        self.assertEqual(data, {"turns": turns, "backend": "pyannote"})
+        self.assertTrue(any("nemotron backend unavailable" in ln and "trying the pyannote backend" in ln for ln in logs))
+
+    def test_auto_with_token_chain_ends_in_sherpa(self):
+        turns = [{"start": 0.0, "end": 2.0, "speaker": "S0"}]
+        logs: list[str] = []
+
+        def nemotron_boom(w, c, log=print):
+            raise RuntimeError("nemotron down")
+
+        def pyannote_boom(w, c):
+            raise RuntimeError("401 Client Error: gated repo, token required\nsecond line")
+
+        with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_x"}, clear=True), \
+                mock.patch.object(diarize.nemotron_diarize, "diarize", nemotron_boom), \
+                mock.patch.object(diarize, "_run_pyannote", pyannote_boom), \
+                mock.patch.object(diarize.sherpa_diarize, "diarize", lambda w, c, log=print: turns):
+            data = diarize.run_diarize("a.wav", Config(), self.out, log=logs.append)
+        self.assertEqual(data["backend"], "sherpa")
+        self.assertEqual(data["turns"], turns)
+        self.assertTrue(any("nemotron backend unavailable" in ln and "trying the pyannote backend" in ln for ln in logs))
         self.assertTrue(any("pyannote backend unavailable" in ln and "token-free sherpa-onnx" in ln for ln in logs))
+
+    def test_all_backends_failing_raises(self):
+        cfg = Config({"diarize": {"backend": "sherpa"}})
+
+        def sherpa_boom(w, c, log=print):
+            raise RuntimeError("sherpa exploded")
+
+        with mock.patch.object(diarize.sherpa_diarize, "diarize", sherpa_boom):
+            with self.assertRaises(RuntimeError) as ctx:
+                diarize.run_diarize("a.wav", cfg, self.out, log=lambda *_: None)
+        self.assertIn("all diarizer backends failed", str(ctx.exception))
+        self.assertIn("sherpa exploded", str(ctx.exception))
+        self.assertFalse(self.out.exists())
 
     def test_pyannote_success(self):
         cfg = Config({"diarize": {"backend": "pyannote"}})
@@ -383,6 +460,13 @@ class TestSpeakerBankEmbeddingFallback(unittest.TestCase):
         with mock.patch.object(speakers, "_default_embed", side_effect=AssertionError("pyannote must not load")), \
                 mock.patch.object(sherpa_diarize, "embed_clip", lambda p, c, log=print: [0.6, 0.8]):
             self.assertEqual(speakers._pick_embed("clip.wav", cfg), [0.6, 0.8])
+
+    def test_nemotron_backend_uses_token_free_embedding(self):
+        # auto -> nemotron: the speaker bank must not pull pyannote/embedding (gated, needs a token)
+        for cfg in (Config(), Config({"diarize": {"backend": "nemotron"}})):
+            with mock.patch.object(speakers, "_default_embed", side_effect=AssertionError("pyannote must not load")), \
+                    mock.patch.object(sherpa_diarize, "embed_clip", lambda p, c, log=print: [0.8, 0.6]):
+                self.assertEqual(speakers._pick_embed("clip.wav", cfg), [0.8, 0.6])
 
     def test_pyannote_backend_uses_pyannote_embedding(self):
         cfg = Config({"diarize": {"backend": "pyannote"}})

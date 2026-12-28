@@ -50,12 +50,13 @@ def _default_embed(wav_path: str) -> list[float]:
 
 
 def _pick_embed(wav_path: str, cfg) -> list[float]:
-    """Speaker embedding: pyannote/embedding when the pyannote backend is active (HF token), else the
-    token-free sherpa-onnx TitaNet embedding. If the pyannote embedding cannot load (gated/offline),
-    fall back to TitaNet so speaker identity still works without any Hugging Face token."""
+    """Speaker embedding: pyannote/embedding only for the pyannote backend (HF token), else the
+    token-free sherpa-onnx TitaNet embedding (used by the nemotron and sherpa backends). If the
+    pyannote embedding cannot load (gated/offline), fall back to TitaNet so speaker identity still
+    works without any Hugging Face token."""
     from . import deps, sherpa_diarize
 
-    if deps.diarize_backend(cfg) == "sherpa":
+    if deps.diarize_backend(cfg) in ("sherpa", "nemotron"):
         return sherpa_diarize.embed_clip(wav_path, cfg)
     try:
         return _default_embed(wav_path)

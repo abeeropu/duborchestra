@@ -111,11 +111,12 @@ def token_markdown(cfg) -> str:
     """One-line speaker-diarization status shown in the UI token box."""
     st = hftoken.status(cfg)
     if st["has_token"]:
-        return (f"**Speaker diarization:** best model — pyannote community-1 · Hugging Face token connected "
-                f"(`{st['masked']}`, from {st['source']})")
-    return ("**Speaker diarization:** no Hugging Face token yet — the best diarizer (pyannote community-1) needs a "
-            "free token. Paste it here (or set the `HF_TOKEN` Kaggle/Colab secret). Until then the token-free "
-            "sherpa-onnx diarizer is used as a fallback.")
+        return (f"**Speaker diarization:** default — Nemotron 3 (token-free) · extra fallback unlocked — pyannote "
+                f"community-1 · Hugging Face token connected (`{st['masked']}`, from {st['source']})")
+    return ("**Speaker diarization:** no Hugging Face token yet — the default diarizer (NVIDIA Nemotron 3, "
+            "token-free) works without one. A free token adds pyannote community-1 as the fallback (strongest "
+            "above 8 speakers) and pyannote/embedding for cross-chunk voices. Paste it here (or set the "
+            "`HF_TOKEN` Kaggle/Colab secret).")
 
 
 def save_hf_token(raw) -> tuple[str, str | None]:
@@ -173,8 +174,8 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
     job_dir.mkdir(parents=True, exist_ok=True)
     c.set("workdir", str(job_dir))
 
-    # "Remove background sound": ON -> dubbed voices only (no bed); OFF -> keep the config bed.
-    c.set("render.bed", "none" if opts.get("remove_bg") else cfg.get("render.bed", "original"))
+    # "Remove background sound": ON -> dubbed voices only (no bed); OFF -> keep the config bed (vocal-separated by default).
+    c.set("render.bed", "none" if opts.get("remove_bg") else cfg.get("render.bed", "separated"))
 
     # Subtitles: none (default) | english | source (original language) | target (dub language)
     sub_lang = str(opts.get("subs_lang") or cfg.get("subtitles.language", "none") or "none").lower()
@@ -512,18 +513,21 @@ def launch(cfg) -> None:
                                   info="Auto = detected by the model")
                 tgt = gr.Dropdown(choices=tgt_choices, value=tgt_default, label="Dub language")
                 remove_bg = gr.Checkbox(
-                    value=str(cfg.get("render.bed", "original")) == "none",
+                    value=str(cfg.get("render.bed", "separated")) == "none",
                     label="Remove background sound",
-                    info="Keep only the dubbed voices — strips music and noise",
+                    info="Keep only the dubbed voices — off: music and sound effects stay under the dub "
+                         "(speech is separated out first, so the original voices never play)",
                     elem_classes="switch",
                 )
-                with gr.Accordion("Speaker diarization — best quality (free Hugging Face token)", open=not hftoken.status(cfg)["has_token"]):
+                with gr.Accordion("Speaker diarization — optional: pyannote community-1 (free Hugging Face token)", open=False):
                     hf_status = gr.Markdown(token_markdown(cfg), elem_id="hf-status")
                     with gr.Row():
                         hf_token_in = gr.Textbox(
                             label="Hugging Face token", type="password", scale=5, placeholder="hf_…",
-                            info="Free: accept the terms at huggingface.co/pyannote/speaker-diarization-community-1, "
-                                 "create a Read token at huggingface.co/settings/tokens, paste it here. "
+                            info="Optional — the default diarizer (NVIDIA Nemotron 3) needs no token. Free token: "
+                                 "accept the terms at huggingface.co/pyannote/speaker-diarization-community-1, "
+                                 "create a Read token at huggingface.co/settings/tokens, paste it here. Unlocks "
+                                 "pyannote community-1 as fallback (best above 8 speakers). "
                                  "Stored only on this machine (never written to job files).",
                         )
                         hf_save = gr.Button("Save token", scale=1, min_width=110)

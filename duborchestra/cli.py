@@ -85,7 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--install-gpu", action="store_true", help="pip-install the PyTorch wheel that matches this GPU")
     d.add_argument("--yes", action="store_true", help="do not ask before the GPU wheel download")
 
-    tk = sub.add_parser("token", help="save / check your free Hugging Face token for the best speaker diarizer (pyannote community-1)")
+    tk = sub.add_parser("token", help="save / check an optional free Hugging Face token (unlocks pyannote community-1 as a second diarizer; the default Nemotron 3 diarizer needs no token)")
     tk.add_argument("value", nargs="?", default=None, help="the token (hf_...) to save; omit to show the current status")
     tk.add_argument("--clear", action="store_true", help="remove the saved token")
 
@@ -184,7 +184,8 @@ def doctor(cfg, install_gpu: bool = False, yes: bool = False) -> int:
     else:
         print("ffmpeg : NOT FOUND - install ffmpeg and put it on PATH")
     print("packages:")
-    for mod, role in (("faster_whisper", "asr"), ("pyannote.audio", "diarize (pyannote, HF token)"),
+    for mod, role in (("faster_whisper", "asr"), ("onnxruntime", "diarize (Nemotron 3, token-free default)"),
+                      ("pyannote.audio", "diarize (pyannote community-1, optional HF token)"),
                       ("sherpa_onnx", "diarize (token-free)"), ("llama_cpp", "translate (GGUF)"),
                       ("voxcpm", "tts voice clone"), ("edge_tts", "tts draft"), ("scenedetect", "shot detection"),
                       ("gradio", "web ui"), ("huggingface_hub", "model downloads")):
@@ -218,6 +219,9 @@ def _before_job(cfg, raw_argv: list[str], stages: list[str], log=print) -> dict:
             os.execv(sys.executable, python_cmd(*raw_argv))
         elif res.get("status") in ("needs_manual", "update_available", "diverged", "rolled_back", "dirty", "error", "busy"):
             log(f"[update] {res.get('message', res.get('status'))}")
+        # the loop guard is only for the re-exec right after an update; never leak it into child jobs
+        # (a UI server that updated once would otherwise stop its later jobs from re-exec'ing on updates)
+        os.environ.pop("DUBORCHESTRA_REEXEC", None)
     # 2) auto-install missing dependencies into this venv (never system Python, never drivers)
     try:
         out = deps.ensure(cfg, stages, log=log)
@@ -240,7 +244,7 @@ def _before_job(cfg, raw_argv: list[str], stages: list[str], log=print) -> dict:
 
 
 def _token_cmd(args) -> int:
-    """`duborchestra token [hf_...] [--clear]`: save/verify the free HF token for the best diarizer."""
+    """`duborchestra token [hf_...] [--clear]`: save/verify the optional free HF token (pyannote community-1 fallback)."""
     from . import hftoken
 
     if getattr(args, "clear", False):
@@ -261,8 +265,8 @@ def _token_cmd(args) -> int:
         return 0 if (res.get("ok") or res.get("unverified")) else 1
     st = hftoken.status()
     if not st["has_token"]:
-        print("[token] no Hugging Face token set - the token-free sherpa-onnx diarizer is used as fallback")
-        print("[token] for the best diarizer (pyannote community-1): accept "
+        print("[token] no Hugging Face token set - the default diarizer (NVIDIA Nemotron 3, token-free) works without one")
+        print("[token] optional: a free token unlocks pyannote community-1 as a second diarizer (best above 8 speakers): accept "
               "https://huggingface.co/pyannote/speaker-diarization-community-1, create a Read token at "
               "https://huggingface.co/settings/tokens, then run: duborchestra token hf_...")
         return 0

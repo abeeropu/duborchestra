@@ -37,12 +37,15 @@ asr:
   beam_size: 5
 
 diarize:
-  backend: auto            # auto -> pyannote community-1 (best; free HF token via UI / `duborchestra token` / HF_TOKEN) with token-free sherpa-onnx fallback; "sherpa" forces token-free
-  model: pyannote/speaker-diarization-community-1
+  backend: auto            # auto -> NVIDIA Nemotron 3 (token-free ONNX, up to 8 speakers) with fallbacks pyannote community-1 (if a HF token is set) -> sherpa-onnx; nemotron | pyannote | sherpa force one
+  model: pyannote/speaker-diarization-community-1   # pyannote backend only
   device: auto             # auto -> PyTorch device (cuda/xpu/mps) when memory allows, else cpu (pyannote only)
   num_speakers: null       # null = auto-detect (recommended); set 2/3 only if auto gets it wrong
-  hf_token: null           # or export HF_TOKEN - only for the pyannote backend (gated model)
-  sherpa_model_dir: null   # token-free backend models dir (null -> <home>/models/sherpa; auto-downloaded)
+  hf_token: null           # optional - unlocks pyannote community-1 as fallback; or export HF_TOKEN
+  nemotron_model_dir: null # default backend models dir (null -> <home>/models/nemotron3; SHA-256-pinned download)
+  nemotron_threshold: 0.5  # speech/silence probability threshold
+  nemotron_threads: 4      # ONNX Runtime threads
+  sherpa_model_dir: null   # token-free fallback backend models dir (null -> <home>/models/sherpa; auto-downloaded)
   sherpa_embedding: nemo_en_titanet_small   # or 3dspeaker_eres2net_zh_en
   sherpa_threshold: 0.5    # clustering distance threshold (lower -> more speakers)
   sherpa_min_duration_on: 0.3
@@ -101,7 +104,9 @@ render:
   fps: null                 # null = keep source fps
   crf: 18
   preset: fast
-  bed: original             # none | original | demucs
+  bed: separated            # separated (Demucs vocal separation: music/SFX only) | original | demucs | none
+  bed_model: auto           # auto -> htdemucs_ft on a CUDA GPU, htdemucs on CPU; or a Demucs model name
+  bed_device: auto          # auto | cpu | cuda (Demucs)
   bed_volume: 0.30          # music bed gain under the dub
   audio_sr: 48000
   burn_subtitles: false

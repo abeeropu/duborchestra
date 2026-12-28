@@ -53,17 +53,20 @@ def _env_disabled() -> bool:
 
 
 def diarize_backend(cfg) -> str:
-    """Which diarizer a job uses: 'pyannote' (best quality, gated HF model, needs a free HF token) or 'sherpa' (token-free ONNX).
+    """Which diarizer a job uses: 'nemotron' (best open diarizer for up to 8 speakers, token-free ONNX),
+    'pyannote' (community-1, gated HF model, needs a free token; strongest above 8 speakers) or 'sherpa'
+    (token-free ONNX fallback).
 
-    `diarize.backend`: auto (default) -> pyannote community-1 (the best open diarizer; the UI / launcher asks
-    the user for a free Hugging Face token); 'sherpa' forces the token-free ONNX backend. The diarize stage
-    still falls back to sherpa if pyannote cannot be used (no token, gated model, download error), so a job
-    never dies on the diarizer.
+    `diarize.backend`: auto (default) -> nemotron; 'pyannote' / 'sherpa' force that backend; 'nemotron'
+    forces Nemotron and installs only the token-free packages. The diarize stage still falls back
+    (nemotron -> pyannote when a token is available -> sherpa), so a job never dies on the diarizer.
     """
     b = str(cfg.get("diarize.backend", "auto") or "auto").strip().lower()
     if b in ("sherpa", "sherpa_onnx", "sherpa-onnx"):
         return "sherpa"
-    return "pyannote"
+    if b in ("pyannote", "community-1", "community1"):
+        return "pyannote"
+    return "nemotron"
 
 
 def required(stages, cfg) -> list[tuple[str, str]]:
@@ -71,11 +74,25 @@ def required(stages, cfg) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     for s in stages:
         if s == "diarize":
-            if diarize_backend(cfg) == "sherpa":
+            backend = diarize_backend(cfg)
+            raw = str(cfg.get("diarize.backend", "auto") or "auto").strip().lower()
+            if backend == "sherpa":
                 out.append(("sherpa_onnx", "sherpa-onnx>=1.12"))
+            elif backend == "nemotron":
+                out.append(("onnxruntime", "onnxruntime>=1.16"))    # Nemotron 3 Diarization (default, token-free)
+                out.append(("sherpa_onnx", "sherpa-onnx>=1.12"))    # token-free fallback
+                if raw in ("", "auto"):
+                    # auto keeps the pyannote community-1 fallback installed (used when a HF token is saved)
+                    out.append(("pyannote.audio", "pyannote.audio>=4.0"))
             else:
-                out += STAGE_SPECS.get(s, [])                       # pyannote.audio (best diarizer)
+                out += STAGE_SPECS.get(s, [])                       # pyannote.audio (community-1)
                 out.append(("sherpa_onnx", "sherpa-onnx>=1.12"))    # token-free fallback if pyannote cannot load
+            continue
+        if s == "render":
+            # vocal separation for the background bed (Demucs); not needed for bed: original / none
+            bed = str(cfg.get("render.bed", "separated") or "none").strip().lower()
+            if bed in ("separated", "demucs"):
+                out.append(("demucs", "demucs>=4.0"))
             continue
         out += STAGE_SPECS.get(s, [])
         if s == "translate":

@@ -147,6 +147,21 @@ def wants_english_subtitles(cfg) -> bool:
     return str(cfg.get("subtitles.language", "none") or "none").strip().lower() == "english"
 
 
+def _items_from_output(text: str) -> list[tuple[int, str]]:
+    """(id, text) pairs from a model reply. Malformed items (not an object, bad/missing id) are skipped
+    one by one so a single bad entry never discards the rest of the batch."""
+    out: list[tuple[int, str]] = []
+    for item in parse_json_array(text):
+        if not isinstance(item, dict) or "id" not in item or "text" not in item:
+            continue
+        try:
+            i = int(item["id"])
+        except (TypeError, ValueError):
+            continue
+        out.append((i, str(item["text"]).strip()))
+    return out
+
+
 def _translate_into(translator, lines: list[dict], cfg, key: str = "translation", flag_prefix: str = "") -> None:
     """Translate `lines` with `cfg`'s source/target language into lines[i][key] (in place)."""
     batch_size = max(1, int(cfg.get("translate.batch_size", 8)))
@@ -154,9 +169,8 @@ def _translate_into(translator, lines: list[dict], cfg, key: str = "translation"
         batch = lines[i:i + batch_size]
         got: dict[int, str] = {}
         try:
-            for item in parse_json_array(translator.chat(build_prompt(batch, cfg))):
-                if "id" in item and "text" in item:
-                    got[int(item["id"])] = str(item["text"]).strip()
+            for item_id, item_text in _items_from_output(translator.chat(build_prompt(batch, cfg))):
+                got[item_id] = item_text
         except Exception as exc:  # noqa: BLE001 - retried per line below
             print(f"[translate] batch {i // batch_size} failed ({exc}); retrying per line")
 
@@ -164,9 +178,9 @@ def _translate_into(translator, lines: list[dict], cfg, key: str = "translation"
             text = got.get(int(ln["id"]), "")
             if not text:
                 try:
-                    for item in parse_json_array(translator.chat(build_prompt([ln], cfg))):
-                        if int(item.get("id", -1)) == int(ln["id"]):
-                            text = str(item.get("text", "")).strip()
+                    for item_id, item_text in _items_from_output(translator.chat(build_prompt([ln], cfg))):
+                        if item_id == int(ln["id"]):
+                            text = item_text
                 except Exception:  # noqa: BLE001
                     text = ""
             if not text:
