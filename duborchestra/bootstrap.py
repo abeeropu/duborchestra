@@ -113,8 +113,12 @@ def load_cloud_secrets(log=print, env=None) -> str | None:
 
 
 # ------------------------------------------------------------------ ffmpeg
-def _exe(name: str) -> str:
-    return name + ".exe" if os.name == "nt" else name
+def _is_windows(platform_name: str | None = None) -> bool:
+    return (platform_name or sys.platform).lower().startswith("win")
+
+
+def _exe(name: str, platform_name: str | None = None) -> str:
+    return name + ".exe" if _is_windows(platform_name) else name
 
 
 def ffmpeg_tools_dir(home) -> Path:
@@ -126,14 +130,19 @@ def ffmpeg_build_url(platform_name: str | None = None, machine: str | None = Non
     if plat.startswith("win"):
         plat = "win32"
     if machine is None:
-        if hasattr(os, "uname"):
+        if plat == "win32":
+            # the host may not be Windows (tests / cross-platform callers): pick the machine for the
+            # REQUESTED platform, never the host's uname (which says "x86_64", not "amd64", on Linux)
+            import platform as _platform
+
+            m = (os.environ.get("PROCESSOR_ARCHITECTURE") or _platform.machine() or "amd64").lower()
+            machine = {"x86_64": "amd64", "x64": "amd64", "aarch64": "arm64"}.get(m, m) or "amd64"
+        elif hasattr(os, "uname"):
             machine = os.uname().machine
         else:
             import platform as _platform
 
-            machine = os.environ.get("PROCESSOR_ARCHITECTURE") or _platform.machine()
-            if not machine and plat == "win32":
-                machine = "amd64"            # stripped environment: every Windows PC we ship to is x64
+            machine = _platform.machine()
     return FFMPEG_BUILDS.get((plat, (machine or "").lower()))
 
 
@@ -181,7 +190,7 @@ def ensure_ffmpeg(home, log=print, downloader=None, platform_name: str | None = 
     if shutil.which("ffmpeg") and shutil.which("ffprobe"):
         return None
     tools = ffmpeg_tools_dir(home)
-    names = (_exe("ffmpeg"), _exe("ffprobe"))
+    names = (_exe("ffmpeg", platform_name), _exe("ffprobe", platform_name))
     if all((tools / n).exists() for n in names):
         _prepend_path(tools)
         return str(tools)

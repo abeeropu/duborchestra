@@ -10,6 +10,7 @@ import io
 import json
 import os
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -351,6 +352,18 @@ class TestBootstrapProvision(unittest.TestCase):
         self.assertTrue(bootstrap.ffmpeg_build_url("linux", "aarch64").endswith("linuxarm64-gpl.tar.xz"))
         self.assertIsNone(bootstrap.ffmpeg_build_url("darwin", "arm64"))
 
+    def test_ffmpeg_build_url_win32_from_any_host(self):
+        # platform_name="win32" must resolve the Windows build even when the host is Linux/macOS
+        # (host uname says "x86_64"/"arm64", the builds table wants "amd64")
+        with mock.patch.dict(os.environ, {"PROCESSOR_ARCHITECTURE": "AMD64"}, clear=True):
+            self.assertTrue(bootstrap.ffmpeg_build_url("win32").endswith("win64-gpl.zip"))
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch("platform.machine", lambda: "x86_64"):
+            self.assertTrue(bootstrap.ffmpeg_build_url("win32").endswith("win64-gpl.zip"))
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch("platform.machine", lambda: "ARM64"):
+            self.assertIsNone(bootstrap.ffmpeg_build_url("win32"))
+
     def test_ensure_ffmpeg_reuses_tools_dir(self):
         home = self.base / "h"
         tools = bootstrap.ffmpeg_tools_dir(home)
@@ -364,19 +377,50 @@ class TestBootstrapProvision(unittest.TestCase):
             self.assertTrue(os.environ["PATH"].startswith(str(tools)))
 
     def test_ensure_ffmpeg_extracts_download(self):
+        # platform_name="win32" -> the zip holds ffmpeg.exe/ffprobe.exe; the expected names must follow
+        # the REQUESTED platform, not the host OS (this test runs on Linux in CI)
         home = self.base / "h"
-        exe, probe = bootstrap._exe("ffmpeg"), bootstrap._exe("ffprobe")
+        exe, probe = "ffmpeg.exe", "ffprobe.exe"
         data = _zip_bytes({f"ffmpeg-build/bin/{exe}": "bin", f"ffmpeg-build/bin/{probe}": "bin",
                            "ffmpeg-build/README.txt": "hi"})
         logs: list[str] = []
         env = {"PATH": "/usr/bin"}
-        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(bootstrap.shutil, "which", lambda *_: None):
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("platform.machine", lambda: "x86_64"), \
+                mock.patch.object(bootstrap.shutil, "which", lambda *_: None):
             got = bootstrap.ensure_ffmpeg(home, log=logs.append, downloader=lambda url, dst: Path(dst).write_bytes(data),
                                           platform_name="win32")
             path_after = os.environ["PATH"]
         tools = bootstrap.ffmpeg_tools_dir(home)
         self.assertEqual(got, str(tools))
         self.assertTrue((tools / exe).exists() and (tools / probe).exists())
+        self.assertFalse((tools / "README.txt").exists())
+        self.assertTrue(path_after.startswith(str(tools)))
+
+    def test_ensure_ffmpeg_extracts_linux_tarball(self):
+        # platform_name="linux" -> tar.xz with plain ffmpeg/ffprobe (no .exe), same on any host
+        home = self.base / "h"
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:xz") as t:
+            for name, body in (("ffmpeg-build/bin/ffmpeg", b"bin"), ("ffmpeg-build/bin/ffprobe", b"bin"),
+                               ("ffmpeg-build/README.txt", b"hi")):
+                info = tarfile.TarInfo(name)
+                info.size = len(body)
+                t.addfile(info, io.BytesIO(body))
+        data = buf.getvalue()
+        logs: list[str] = []
+        env = {"PATH": "/usr/bin"}
+        # fake a Linux host uname on every OS (platform.machine() is cached and env-dependent on Windows)
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(bootstrap.os, "uname", lambda: SimpleNamespace(machine="x86_64"), create=True), \
+                mock.patch.object(bootstrap.shutil, "which", lambda *_: None):
+            got = bootstrap.ensure_ffmpeg(home, log=logs.append, downloader=lambda url, dst: Path(dst).write_bytes(data),
+                                          platform_name="linux")
+            path_after = os.environ["PATH"]
+        tools = bootstrap.ffmpeg_tools_dir(home)
+        self.assertEqual(got, str(tools), logs)
+        self.assertTrue((tools / "ffmpeg").exists() and (tools / "ffprobe").exists())
+        self.assertFalse((tools / "ffmpeg.exe").exists())
         self.assertFalse((tools / "README.txt").exists())
         self.assertTrue(path_after.startswith(str(tools)))
 
