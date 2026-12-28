@@ -118,6 +118,9 @@ def required(stages, cfg) -> list[tuple[str, str]]:
             elif backend == "mms":
                 out += [("transformers", "transformers>=4.33"), ("soundfile", "soundfile"),
                         ("edge_tts", "edge-tts>=7.0")]
+            elif backend == "maya":
+                out += [("maya3", "maya3[server] @ git+https://github.com/MayaResearch/maya2-native"),
+                        ("soundfile", "soundfile"), ("edge_tts", "edge-tts>=7.0")]
             else:
                 out.append(("edge_tts", "edge-tts>=7.0"))
             if str(cfg.get("tts.denoise_refs", "auto") or "auto").strip().lower() in ("true", "1", "yes", "on"):

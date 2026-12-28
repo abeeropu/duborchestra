@@ -322,11 +322,11 @@ TIER_PLANS: dict[str, dict] = {
     "8g": {"asr": "large-v3-turbo/fp16", "translate": "Hy-MT3-7B Q4_K_M (~7 GB @ 8K)",
            "tts": "voxcpm (borderline) or chatterbox", "lipsync": "musetalk-1.5 (fp16)", "bed": "htdemucs_ft"},
     "12g": {"asr": "large-v3-turbo/fp16", "translate": "Hy-MT3-7B Q8_0 (~10.6 GB @ 8K)",
-            "tts": "voxcpm", "lipsync": "musetalk-1.5 / latentsync-1.5", "bed": "htdemucs_ft"},
+            "tts": "voxcpm (or maya2-native for hi/bn/indic)", "lipsync": "musetalk-1.5 / latentsync-1.5", "bed": "htdemucs_ft"},
     "16g": {"asr": "large-v3-turbo/fp16", "translate": "Hy-MT3-7B Q8_0",
-            "tts": "voxcpm", "lipsync": "musetalk-1.5 (latentsync-1.6 needs 18 GB)", "bed": "htdemucs_ft"},
+            "tts": "voxcpm (or maya2-native for hi/bn/indic)", "lipsync": "musetalk-1.5 (latentsync-1.6 needs 18 GB)", "bed": "htdemucs_ft"},
     "24g": {"asr": "large-v3-turbo/fp16", "translate": "Hy-MT3-30B-A3B Q4_K_M (~21 GB)",
-            "tts": "voxcpm", "lipsync": "latentsync-1.6", "bed": "htdemucs_ft"},
+            "tts": "voxcpm (or maya2-native for hi/bn/indic)", "lipsync": "latentsync-1.6", "bed": "htdemucs_ft"},
 }
 
 
@@ -416,7 +416,7 @@ def resolve(cfg, info: dict | None = None) -> dict:
             tts, tts_device = "mms", "cpu"                     # student mode: open draft voice (CC-BY-NC), fully local
         else:
             tts, tts_device = "edge", ""
-    elif tts in ("voxcpm", "chatterbox", "xtts"):
+    elif tts in ("voxcpm", "chatterbox", "xtts", "maya"):
         tts_device = "cpu" if tts_dev_cfg == "cpu" else device
     elif tts == "mms":
         tts_device = "cpu"

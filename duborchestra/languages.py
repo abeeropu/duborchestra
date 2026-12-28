@@ -89,6 +89,12 @@ MMS_TTS_REPOS: dict[str, str] = {
 }
 
 
+# Maya 2 Native (Apache-2.0, 2.5B, 24 kHz, 20 built-in voices + zero-shot clone): 11 Indian languages
+# + English. Note `bn` is here: Maya is the only clone-capable model that covers Bengali. It does NOT
+# cover Urdu (`ur`) or Turkish (`tr`). Codes are the same ISO codes as the dub targets.
+MAYA_LANGS: set[str] = {"as", "bn", "en", "gu", "hi", "kn", "ml", "mr", "or", "pa", "ta", "te"}
+
+
 def xtts_supported(code: str) -> bool:
     """True if XTTS-v2 (non-commercial student-mode clone) covers this dub language."""
     return str(code or "").strip().lower() in XTTS_LANGS
@@ -97,6 +103,11 @@ def xtts_supported(code: str) -> bool:
 def mms_supported(code: str) -> bool:
     """True if a built-in MMS-TTS draft voice exists for this dub language."""
     return str(code or "").strip().lower() in MMS_TTS_REPOS
+
+
+def maya_supported(code: str) -> bool:
+    """True if Maya 2 Native (Apache-2.0, permissive clone + 20 voices) covers this dub language."""
+    return str(code or "").strip().lower() in MAYA_LANGS
 
 
 def dub_label(code: str) -> str:

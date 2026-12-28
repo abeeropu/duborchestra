@@ -98,7 +98,7 @@ DEFAULTS: dict = {
         "speaker_genders": {},   # optional, e.g. {"S0": "female", "S1": "male"}: correct grammatical gender per speaker
     },
     "tts": {
-        "backend": "auto",       # auto -> voxcpm (clone) on GPU >= 7.5 GB | chatterbox on 5-7.5 GB | voxcpm CPU-RAM | xtts (student mode) | mms (student mode, ur/bn) | edge draft | voxcpm | chatterbox | xtts | mms | edge
+        "backend": "auto",       # auto -> voxcpm (clone) on GPU >= 7.5 GB | chatterbox on 5-7.5 GB | voxcpm CPU-RAM | xtts (student mode) | mms (student mode, ur/bn) | edge draft | voxcpm | chatterbox | maya | xtts | mms | edge
         "device": "auto",        # auto -> the GPU for the clone, "cpu" -> force the clone to run in system RAM (slow)
         "cpu_clone": True,       # GPU below min_vram_clone_gb but RAM >= min_ram_clone_gb -> clone on the CPU instead of edge draft
         "fallback_to_edge": True,  # if the clone cannot start on the GPU or on the CPU, drop back to edge draft
@@ -115,6 +115,8 @@ DEFAULTS: dict = {
         "cfg_weight": 0.5,       # chatterbox pacing guidance (lower = slower, more deliberate pacing)
         "xtts_model": "tts_models/multilingual/multi-dataset/xtts_v2",   # tts.backend: xtts (CPML, non-commercial; student mode)
         "mms_model": None,       # tts.backend: mms (CC-BY-NC; student mode); None -> facebook/mms-tts-* for the target language
+        "maya_model": "maya-research/maya2-native",   # tts.backend: maya (Apache-2.0; 2.5B, 24 kHz, 12 languages incl. hi + bn; Linux + NVIDIA, ~8-10 GB)
+        "maya_voice": None,      # maya: None = clone each speaker from the reference clip; or a built-in voice name (e.g. "Ahana", "Abhay", "Nivedita")
         "edge_voices": ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"],   # fallback when the target has no locale map
         "edge_voices_by_lang": {},   # optional per-language override, e.g. {"ur": ["ur-PK-UzmaNeural", "ur-PK-AsadNeural"]}
     },

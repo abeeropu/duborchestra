@@ -315,12 +315,15 @@ from references too); `edge`/`mms` skip the separator entirely. `profile["licens
 
 ### 14.2 Candidates (registry only — not wired yet)
 
-- **Maya 2 Native (2.5B, Apache-2.0!)** — 11 Indian languages + English, 20 voices + short-audio clone,
-  #2 on VoiceArena Hindi real-time. It is *permissive*, so it is the best next wiring target for Hindi
-  clone quality on 8–12 GB cards (ahead of XTTS for Hindi when the license matters).
-- **OpenAudio S1-mini (0.5B, CC-BY-NC-SA)**, **F5-TTS** (NC weights, community hi/ur finetunes) — TTS
-  candidates for student mode.
-- **Tower+ 9B / NLLB-200** — translation candidates (benchmark against Hy-MT3-7B before adopting).
+> Updated in §15: **Maya 2 Native is now wired** (`tts.backend: maya`); OpenAudio S1-mini turned out
+> to have no Hindi/Turkish (cannot dub tr→hi); F5-TTS has a CC-BY-4.0 Hindi finetune but no Urdu.
+
+- **Maya 2 Native (2.5B, Apache-2.0)** — 12 languages (11 Indian + English), 20 voices + zero-shot
+  clone, 24 kHz — **wired in §15** as `tts.backend: maya` (permissive).
+- **OpenAudio S1-mini (0.5B, CC-BY-NC-SA)** — 13 languages, **no Hindi/Turkish** → not usable here.
+- **F5-TTS** — Hindi finetune `SPRINGLab/F5-Hindi-24KHz` is CC-BY-4.0; no Urdu finetune → candidate
+  only (Hindi).
+- **Tower+ 9B / NLLB-200** — translation candidates (Hy-MT3-7B already stronger on tr→hi).
 - **InfiniteTalk (Apache-2.0, heavy)** — lip-sync quality frontier; plugs in through `lipsync.command`
   + `{plan}` today without code changes.
 - **Resemble Enhance (MIT)** — heavier denoise/super-resolution alternative to DeepFilterNet3.
@@ -358,3 +361,81 @@ from references too); `edge`/`mms` skip the separator entirely. `profile["licens
   not a real-model run yet; first real run downloads weights (~1 GB RoFormer, ~2 MB DFN3) once.
 - `speaker_genders` is manual (`{S0: female}`); automatic gender detection from the reference audio is
   not wired yet.
+
+## 15. Blueprint v2.1 — "is the non-permissive list worth it?" (Maya 2 Native wired)
+
+**Question (from the user):** if the non-commercial models can make us equal to HeyGen, use them; if
+the permissive ones already match them, say so. **Checked on the model cards (Dec 29, 2026):**
+
+| Candidate | License | Verdict for a Turkish → Hindi / Urdu / Bengali dubbing job |
+|---|---|---|
+| **OpenAudio S1-mini (0.5B)** | CC-BY-NC-SA | **Cannot dub Hindi or Turkish.** Its 13 languages are en zh ja de fr es ko ar ru nl it pl pt (HF card, Dec 2026) — no `hi`, no `tr`. Earlier registry note ("incl. Hindi") was wrong; fixed. Not wired. |
+| **F5-TTS** | Hindi finetune `SPRINGLab/F5-Hindi-24KHz` is **CC-BY-4.0** (attribution); base zh/en weights CC-BY-NC-4.0; code MIT | Hindi finetune is permissive-class, small (24 kHz, dim 768 / depth 18), but **no Urdu finetune exists** in the official SHARED.md list. Quality vs VoxCPM2 2B unproven → candidate only, registry class corrected to `permissive` (Hindi). |
+| **Tower+ 9B / NLLB-200** | CC-BY-NC | English-centric / older; Hy-MT3-7B (Apache-2.0) already beats them on tr→hi. No gain. |
+| **Wav2Lip / Sonic** | research / NC | Older and worse than MuseTalk 1.5 (MIT) / LatentSync (Apache-2.0). No gain. |
+| **XTTS-v2 / MMS-TTS** | CPML / CC-BY-NC | Already wired in student mode (§14) for small GPUs / CPU and the local Urdu-Bengali draft voice. Kept there. |
+| **Maya 2 Native (2.5B)** | **Apache-2.0** (weights + inference code) | **The one that actually helps — and it is permissive.** 24 kHz, 12 languages (`as bn en gu hi kn ml mr or pa ta te`), 20 built-in voices **and** zero-shot cloning (reference clip + transcript, cross-lingual), no audio watermark, streaming. Covers **Hindi and Bengali with cloning** (Maya is the only clone-capable model for Bengali). No Urdu / Turkish. Linux + NVIDIA only, ~7.7 GB steady / 9.2 GB peak → 12 GB+ card (fits Kaggle T4 16 GB). |
+
+**Conclusion:** the non-commercial tools do **not** close the HeyGen gap. The remaining gap is not a
+licence question: it is (1) actually running a lip-sync engine — MuseTalk 1.5 (MIT), LatentSync
+(Apache-2.0) or InfiniteTalk (Apache-2.0), all permissive, through `lipsync.command` + `{plan}` — and
+(2) translation tone. For voice quality the strongest permissive option is Maya 2 Native, so it is
+wired now instead of more NC weights. Student mode (`models.license: any`) stays as the opt-in for
+small GPUs (XTTS) and the local Urdu draft voice (MMS).
+
+### 15.1 What got wired
+
+- `duborchestra/languages.py`: `MAYA_LANGS` + `maya_supported(code)` (12 codes, includes `bn`).
+- `duborchestra/stages/tts.py`: `MayaBackend` (`tts.backend: maya`): `Maya3TTS.from_pretrained(
+  "maya-research/maya2-native", max_seats=1)`; `tts.maya_voice: null` registers each speaker once
+  from its clean reference clip (`register_voice(name, ref_audio=..., ref_text=..., lang=...)`,
+  `lang` = `source_lang` when Maya speaks it, else `"en"` for cross-lingual cloning) and calls
+  `generate(text, lang=target, voice=..., normalize=True)`; set `tts.maya_voice: "Ahana"` (or any of
+  the 20 built-in voices) to skip cloning. 24 kHz float32 wav written via soundfile.
+  `run_tts` guards: `maya` on a non-Maya target → Edge draft with a log line; Maya failing to start
+  (no NVIDIA / OOM) → Edge draft when `tts.fallback_to_edge` (no CPU retry — Maya has no CPU path).
+  Clean reference clips are also cut for `maya` (it clones from references).
+- `duborchestra/hardware.py`: explicit `tts.backend: maya` → device follows `device`/`tts.device`;
+  the **auto** chain is unchanged (VoxCPM2 stays default on ≥ 7.5 GB; Maya is an explicit A/B option,
+  not a silent replacement). `TIER_PLANS` 12g/16g/24g mention `maya2-native` as the option.
+- `duborchestra/deps.py`: `tts.backend: maya` → `maya3[server] @ git+https://github.com/MayaResearch/maya2-native`
+  (+ soundfile, edge-tts).
+- `duborchestra/registry.py`: Maya entry updated (wired, Apache-2.0, 10 GB, 12 languages, clone,
+  no watermark, Linux+NVIDIA); OpenAudio S1-mini corrected (no Hindi/Turkish → cannot dub tr→hi);
+  F5-TTS corrected (Hindi finetune CC-BY-4.0, no Urdu finetune → permissive class, candidate only).
+- `config.py` / `config.example.yaml`: `tts.maya_model: "maya-research/maya2-native"`,
+  `tts.maya_voice: null`.
+
+### 15.2 How to use it (A/B on Kaggle T4 16 GB)
+
+```yaml
+tts:
+  backend: maya        # instead of voxcpm / auto
+  maya_voice: null     # clone the hosts from their reference clips; or "Ahana" / "Abhay" / "Nivedita"
+```
+
+Run the same job once with `tts.backend: voxcpm` and once with `maya` and compare — the rest of the
+pipeline (translation, timing, bed, loudness, lip-sync) is identical, so the voice is the only
+variable. For Bengali (`target_lang: bn`) `tts.backend: maya` gives a cloned Bengali voice instead
+of the Edge draft.
+
+### 15.3 Validation
+
+- New `tests/test_maya_backend.py` — 15 tests: registry entry permissive + wired + no Urdu; corrected
+  OpenAudio/F5 notes; language coverage (12 true, tr/ur/sw/fr/zh false); explicit `maya` → `cuda`,
+  auto unchanged, stage plan mentions maya2-native on big cards; `MayaBackend` with fake `maya3` +
+  soundfile (built-in voice, clone per speaker registered once, `lang` fallback `tr→en` and `hi→hi`,
+  default voice without ref, `normalize=True`, 24 kHz float32); `make_backend` dispatch; `run_tts`
+  guards (tr → edge, start failure → edge); deps git spec; clean refs for Bengali.
+- Full suite: **526 tests OK** (2 skipped), `compileall` clean, `config.example.yaml` == `DEFAULTS`.
+
+### 15.4 Known limits
+
+- Maya needs Linux + NVIDIA (Kaggle/Colab GPU: fine; Windows laptop: not supported) and 12 GB+ VRAM;
+  the `maya3` package is installed from GitHub (first install is slow).
+- Maya's cloning is approximate ("similarity and accent vary" per the card) — the 20 built-in Hindi
+  voices may be more consistent for a two-host podcast than cloning a Turkish voice into Hindi.
+- Not run against the real model in this pass (no GPU here); wiring is covered by fakes. The A/B above
+  is the real test.
+- No open clone model covers Urdu yet (F5-TTS has no Urdu finetune); Urdu stays draft voice (Edge, or
+  local MMS in student mode).

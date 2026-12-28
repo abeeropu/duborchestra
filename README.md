@@ -32,6 +32,7 @@ video.mp4
 | **Dub voice (clone)** | VoxCPM2 (Apache-2.0) | **30** + 9 Chinese dialects |
 | Draft voice (no clone) | Edge-TTS | per-language locale voices for all 32 dub languages |
 | Clone, student mode | XTTS-v2 (CPML, non-commercial) | **17** incl. Hindi, Turkish, Arabic (`models.license: any`) |
+| Clone, Hindi / Bengali option | Maya 2 Native (Apache-2.0) | **12** (11 Indian + English incl. Hindi, Bengali) via `tts.backend: maya` |
 | Draft voice, student mode | MMS-TTS (CC-BY-NC, local) | Urdu, Bengali (+ Hindi, Turkish via `tts.mms_model`) |
 
 **Matrix: any of 99 source languages → any of 32 dub languages** (30 voice-cloned + Bengali and Urdu as draft voices; every pair inside Hy-MT3's 102-language set).
@@ -371,6 +372,27 @@ tts:
   backend: edge            # CPU, free, no voice cloning (hi-IN-SwaraNeural / hi-IN-MadhurNeural)
 ```
 
+## Maya 2 Native — permissive Hindi / Bengali voice clone (`tts.backend: maya`)
+
+The strongest open voice model for Hindi and Bengali is also **permissive** (Apache-2.0, weights and
+inference code): **Maya 2 Native** (2.5B, 24 kHz, Oct 2026, 12 languages: Assamese, Bengali, English,
+Gujarati, Hindi, Kannada, Malayalam, Marathi, Odia, Punjabi, Tamil, Telugu). It has **20 built-in
+voices** and **zero-shot cloning** from a reference clip + transcript (cross-lingual), streams, and
+carries **no audio watermark**. Maya is the only clone-capable model for Bengali. It does **not**
+cover Urdu or Turkish. Needs Linux + NVIDIA GPU (~7.7 GB steady / 9.2 GB peak, 12 GB+ card — fits
+Kaggle T4 16 GB); the `maya3` package is installed from GitHub on first use.
+
+```yaml
+tts:
+  backend: maya        # instead of voxcpm / auto (auto stays VoxCPM2 on >= 7.5 GB; maya is an explicit option)
+  maya_voice: null     # null = clone each speaker from its reference clip; or a built-in voice, e.g. "Ahana", "Abhay", "Nivedita"
+```
+
+For the Turkish → Hindi job: run the same job once with `voxcpm` and once with `maya` and compare —
+everything else (translation, timing, bed, loudness, lip-sync) is identical, so the voice is the only
+variable. For Bengali, `tts.backend: maya` gives a cloned voice instead of the Edge draft. If Maya
+cannot start (no NVIDIA / OOM) the job falls back to Edge draft (`tts.fallback_to_edge`).
+
 ## Student mode (`models.license: any`)
 
 By default DubOrchestra only uses **permissive** weights (MIT / Apache-2.0 / OpenMDW-1.1). Students and
@@ -439,7 +461,8 @@ What student mode turns on (each one still falls back cleanly if the package is 
 | `translate.context_lines` / `speaker_genders` | `1` = neighbouring source lines given to the prompt as meaning-only context (`0` = off); optional per-speaker gender map, e.g. `{S0: female, S1: male}`, for correct grammatical gender in Hindi/Turkish/Arabic |
 | `translate.n_gpu_layers` | `auto` (default) → `-1` if all blocks + KV cache fit, else the number of blocks that fit, else `0` (CPU) |
 | `asr.compute_type` | `auto` (default) → `float16` on CUDA, `int8_float16` below 4 GB VRAM, `int8` on CPU |
-| `tts.backend` / `fallback_to_edge` | `auto` (default: `voxcpm` clone on the GPU when VRAM ≥ 7.5 GB → `chatterbox` on 5–7.5 GB cards → `voxcpm` on the CPU in system RAM when RAM ≥ 12 GB → `xtts` on small GPUs / CPU and `mms` for ur/bn in student mode → `edge` draft; Bengali uses edge in permissive mode) \| `voxcpm` \| `chatterbox` \| `xtts` \| `mms` \| `edge`; clone failure on GPU → CPU/RAM retry → edge |
+| `tts.backend` / `fallback_to_edge` | `auto` (default: `voxcpm` clone on the GPU when VRAM ≥ 7.5 GB → `chatterbox` on 5–7.5 GB cards → `voxcpm` on the CPU in system RAM when RAM ≥ 12 GB → `xtts` on small GPUs / CPU and `mms` for ur/bn in student mode → `edge` draft; Bengali uses edge in permissive mode) \| `voxcpm` \| `chatterbox` \| `maya` \| `xtts` \| `mms` \| `edge`; clone failure on GPU → CPU/RAM retry → edge |
+| `tts.maya_model` / `maya_voice` | Maya 2 Native (Apache-2.0, 2.5B, 24 kHz, 12 languages incl. Hindi + Bengali): repo id `maya-research/maya2-native`; `maya_voice: null` = clone each speaker from its reference clip, or a built-in voice name (`Ahana`, `Abhay`, `Nivedita`, … 20 voices) |
 | `tts.chatterbox_model` / `exaggeration` / `cfg_weight` | low-VRAM clone (MIT, 0.5B, 23 languages incl. Hindi, ~2–4 GB): repo id (`ResembleAI/chatterbox`), expressiveness 0.5 (0 = flat, 1 = dramatic), pacing hint 0.5 (lower = slower) |
 | `tts.xtts_model` / `mms_model` | student-mode backends: XTTS-v2 model id (`tts_models/multilingual/multi-dataset/xtts_v2`, CPML) and optional MMS-TTS repo override (`null` → `facebook/mms-tts-*` for ur/bn/hi/tr, CC-BY-NC) |
 | `tts.denoise_refs` | `auto` (default: DeepFilterNet3-denoise the clean reference clips when `deepfilternet` is installed) \| `true` (auto-install it) \| `off` |
@@ -516,6 +539,7 @@ duborchestra/
 │   ├── test_render_bed.py       22 tests (vocal-separated bed: Demucs separation + cache + fallbacks with fake torch/demucs (the bed is the sum of the non-vocal stems drums/bass/other; a ready-made `no_vocals` stem is used directly when a build provides one; a vocals-only result becomes mix − vocals; the vocals stem is also written for clean clone references; a failed separation drops the bed — the original voices are never mixed under the dub), atempo chains, per-shot bed retiming against a real ffmpeg retime vs the drifting global retime, slowed shot really stretches (ffmpeg `-t` before `-i`) and a sped-up shot really shortens; end-to-end solve -> retime -> mix -> mux: the reel is stretched to the dub timeline, final.mp4 as long as total_new)
 │   ├── test_hftoken.py          24 tests (HF token flow: mask/format, save/load/clear in DUBORCHESTRA_HOME, 0600 file permissions, env beats file, live check (whoami + model terms), CLI `duborchestra token`, UI helpers: job env HF_TOKEN injection, status markdown, save_hf_token outcomes)
 │   ├── test_student_mode.py     40 tests (student mode `models.license: any`: license-tagged registry + table, policy modes, student hardware plan (permissive unchanged; 4 GB GPU → xtts/cuda, CPU PC → xtts/cpu, 12 GB → voxcpm, 6 GB → chatterbox, 4 GB+16 RAM → voxcpm CPU-RAM, ur/bn → mms/cpu, ja → xtts), XTTS-v2 backend with fake torch/TTS (language code, zh→zh-cn, speaker_wav, device fallback), MMS-TTS backend with fake transformers/soundfile (repo per language, 16 kHz, override, unknown raises), run_tts guards (xtts/mms unsupported → edge), dependency specs, translation context lines + speaker gender prompt, DeepFilterNet3 reference denoise (cache, failure fallback, clean-refs wiring per backend), Mel-Band RoFormer separation (cache, vocals-only → mix−vocals, failure → Demucs, auto/demucs selection), lip-sync `{plan}` placeholder + `lipsync_plan.json` end-to-end in `run_render`)
+│   ├── test_maya_backend.py     15 tests (Maya 2 Native `tts.backend: maya` (Apache-2.0, permissive): registry entry + corrected non-commercial notes (OpenAudio S1-mini has no Hindi/Turkish, F5-TTS Hindi finetune is CC-BY-4.0 and there is no Urdu finetune), language coverage (12 codes incl. bn, not tr/ur), explicit backend → GPU, auto plan unchanged, stage plan mention, `MayaBackend` with fake maya3 + soundfile (built-in voice, clone per speaker registered once with `lang` fallback tr→en / hi→hi, default voice without ref, normalize=True, 24 kHz float32), `make_backend` dispatch, `run_tts` guards (tr → edge, start failure → edge), deps git spec, clean refs for Bengali)
 │   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed; burns subtitles, then SRT-file mode)
 ├── .github/workflows/tests.yml   GitHub Actions: test suite + smoke render on every push (no GPU, no models)
 ├── quickstart.py              the one-liner bootstrapper (stdlib only: clone/update, private venv, editable install, hand-over)
@@ -532,7 +556,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 511 tests, no GPU
+python -m unittest discover -s tests -v     # 526 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 
@@ -543,10 +567,10 @@ The same two commands run in GitHub Actions on every push (`.github/workflows/te
 - **v0.2** glossary editor + per-speaker voice map persisted in `speakers.json` (reuse across episodes).
 - **v0.3** SRT burn-in presets, batch mode (one config, many episodes), Nemotron fp16/int8 ONNX variants.
 - **v0.3** Hugging Face Space (Colab runner and UI auto-exposure on Kaggle/Colab/headless are done).
-- **v0.4** wire Maya 2 Native (Apache-2.0, 11 Indic languages, short-audio clone) as a permissive Hindi clone option; automatic speaker-gender detection; optional OpenAudio S1-mini / F5-TTS backends in student mode.
+- **v0.4** automatic speaker-gender detection; lip-sync runner recipe (MuseTalk 1.5) consuming `{plan}`; optional F5-TTS Hindi finetune (CC-BY-4.0) backend.
 
 ## Ethics & licenses
 
 - Voice cloning needs **written consent** from the speaker; label AI-dubbed content where the platform requires it.
-- Code: **MIT**. Models are downloaded separately by the user and keep their own licenses (faster-whisper MIT, NVIDIA Nemotron 3 Diarization OpenMDW-1.1, pyannote MIT, sherpa-onnx Apache-2.0, Hy-MT3-7B Apache-2.0, VoxCPM2 Apache-2.0, Chatterbox MIT, Demucs MIT, DeepFilterNet3 MIT, Mel-Band RoFormer MIT). No weights are redistributed in this repo.
+- Code: **MIT**. Models are downloaded separately by the user and keep their own licenses (faster-whisper MIT, NVIDIA Nemotron 3 Diarization OpenMDW-1.1, pyannote MIT, sherpa-onnx Apache-2.0, Hy-MT3-7B Apache-2.0, VoxCPM2 Apache-2.0, Chatterbox MIT, Maya 2 Native Apache-2.0 (codec Mimi CC-BY-4.0), Demucs MIT, DeepFilterNet3 MIT, Mel-Band RoFormer MIT). No weights are redistributed in this repo.
 - **Student mode (`models.license: any`)** adds non-commercial open weights: XTTS-v2 (Coqui Public Model License — non-commercial, model and outputs) and MMS-TTS (CC-BY-NC 4.0). The default `permissive` policy never selects them. Use student mode for learning, research and personal projects; for paid client work keep `license: permissive` or deliver with the permissive chain. `duborchestra models` shows each model's license class.

@@ -14,8 +14,8 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from ..languages import (EDGE_VOICES, MMS_TTS_REPOS, XTTS_LANGS, clone_supported, mms_supported,
-                         xtts_supported)
+from ..languages import (EDGE_VOICES, MAYA_LANGS, MMS_TTS_REPOS, XTTS_LANGS, clone_supported, maya_supported,
+                         mms_supported, xtts_supported)
 from ..utils import audio_duration, cut_audio, input_stamp, load_json, save_json
 
 
@@ -63,7 +63,8 @@ def _clean_voice_source(audio_src: str | Path, workdir: Path, cfg) -> str | Path
         return audio_src
     backend = str(cfg.get("tts.backend", "auto") or "auto").strip().lower()
     target = str(cfg.get("target_lang", "hi") or "hi").strip().lower()
-    if backend not in ("voxcpm", "chatterbox", "xtts", "auto") or not (clone_supported(target) or xtts_supported(target)):
+    if backend not in ("voxcpm", "chatterbox", "xtts", "maya", "auto") or not (
+            clone_supported(target) or xtts_supported(target) or maya_supported(target)):
         return audio_src                     # draft voices do not use reference clips
     try:
         from . import render as render_mod
@@ -393,6 +394,58 @@ class MmsBackend:
         sf.write(str(out_path), arr, self.sr)
 
 
+class MayaBackend:
+    """Maya 2 Native (Apache-2.0, permissive): 2.5B, 24 kHz, 12 languages (11 Indian + English incl.
+    Hindi AND Bengali), 20 built-in voices + zero-shot cloning from a reference clip + transcript.
+
+    Linux + NVIDIA GPU only (~7.7 GB steady / 9.2 GB peak, 12 GB+ card recommended). Package `maya3`
+    from the MayaResearch/maya2-native repo. With `tts.maya_voice` null each speaker is registered
+    once from its clean reference clip; set a built-in voice name (e.g. "Ahana", "Abhay") to skip
+    cloning. No audio watermark.
+    """
+
+    DEFAULT_VOICE = "Ahana"
+
+    def __init__(self, cfg):
+        from maya3 import Maya3TTS
+
+        self.cfg = cfg
+        self.model_id = str(cfg.get("tts.maya_model", "maya-research/maya2-native") or "maya-research/maya2-native")
+        self.tts = Maya3TTS.from_pretrained(self.model_id, max_seats=1)
+        self.sr = 24000
+        self.voice = str(cfg.get("tts.maya_voice") or "").strip() or None
+        self._registered: dict[str, str] = {}     # reference audio path -> registered voice name
+
+    def _clone_voice(self, ref: dict) -> str:
+        audio = str(ref.get("audio") or "")
+        if audio in self._registered:
+            return self._registered[audio]
+        name = f"dub_{len(self._registered)}"
+        src = str(self.cfg.get("source_lang", "en") or "en").strip().lower()
+        # register_voice(lang=...) is the language of the REFERENCE clip; Maya has no Turkish/Urdu, so a
+        # reference in a language Maya does not speak falls back to "en" (cross-lingual cloning still works).
+        kw = dict(ref_audio=audio, lang=src if src in MAYA_LANGS else "en")
+        text = str(ref.get("text") or "").strip()
+        if text:
+            kw["ref_text"] = text
+        self.tts.register_voice(name, **kw)
+        self._registered[audio] = name
+        return name
+
+    def synth(self, text: str, out_path: Path, ref: dict | None = None) -> None:
+        import numpy as np
+        import soundfile as sf
+
+        target = str(self.cfg.get("target_lang", "hi") or "hi").strip().lower()
+        voice = self.voice or (self._clone_voice(ref) if ref and ref.get("audio") else self.DEFAULT_VOICE)
+        wav = self.tts.generate(text, lang=target, voice=voice, normalize=True)
+        if hasattr(wav, "detach"):
+            wav = wav.detach().cpu().numpy()
+        arr = np.asarray(wav, dtype=np.float32).reshape(-1)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(out_path), arr, self.sr)
+
+
 def _torch_no_grad():
     """torch.no_grad() when torch is importable, else a no-op context manager (keeps tests torch-free)."""
     try:
@@ -426,6 +479,8 @@ def make_backend(cfg):
         return XttsBackend(cfg)
     if backend == "mms":
         return MmsBackend(cfg)
+    if backend == "maya":
+        return MayaBackend(cfg)
     if backend == "edge":
         return EdgeBackend(cfg)
     raise ValueError(f"unknown tts backend: {backend}")
@@ -534,6 +589,9 @@ def run_tts(lines: list[dict], refs: dict, cfg, workdir: Path, out_path: str | P
     elif target and backend_name == "mms" and not mms_supported(target) and not cfg.get("tts.mms_model"):
         print(f"[tts] no MMS-TTS model for '{target}' - using Edge draft voices for it")
         cfg = _cfg_with(cfg, "tts.backend", "edge")
+    elif target and backend_name == "maya" and not maya_supported(target):
+        print(f"[tts] '{target}' is not a Maya 2 Native language - using Edge draft voices for it")
+        cfg = _cfg_with(cfg, "tts.backend", "edge")
     try:
         backend = make_backend(cfg)
     except Exception as exc:  # noqa: BLE001 - clone could not start on the chosen device
@@ -551,7 +609,8 @@ def run_tts(lines: list[dict], refs: dict, cfg, workdir: Path, out_path: str | P
             except Exception as exc2:  # noqa: BLE001
                 print(f"[tts] CPU clone unavailable too ({type(exc2).__name__}: {exc2})")
         if backend is None:
-            if clone and bool(cfg.get("tts.fallback_to_edge", True)):
+            can_fallback = clone or str(cfg.get("tts.backend", "auto")) == "maya"   # maya is NVIDIA-only: no CPU retry
+            if can_fallback and bool(cfg.get("tts.fallback_to_edge", True)):
                 print("[tts] voice clone unavailable on this machine; falling back to edge draft voices")
                 cfg = _cfg_with(cfg, "tts.backend", "edge")
                 backend = make_backend(cfg)

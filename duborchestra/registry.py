@@ -4,7 +4,7 @@
 `models.license: any` ("student mode") also allows open weights published under
 non-commercial terms (CC-BY-NC, CPML, CC-BY-NC-SA) - XTTS-v2 (small-GPU / CPU voice clone),
 MMS-TTS (open draft voice for Urdu / Bengali instead of the proprietary Edge cloud voice),
-OpenAudio S1-mini, F5-TTS, NLLB, ... Every entry carries its license and a one-line note,
+Tower+, NLLB, Wav2Lip/Sonic, ... Every entry carries its license and a one-line note,
 so `duborchestra models` shows exactly which picks are non-commercial. The orchestrator code
 stays MIT; which weights you download is your call (non-commercial weights are not licensed
 for paid client work - that risk is yours, the tag is here so you can see it).
@@ -60,8 +60,11 @@ MODELS: list[dict] = [
          languages="23 languages incl. Hindi", vram_gb=4.0, role="5-7.5 GB GPUs",
          notes="zero-shot clone, exaggeration/cfg_weight knobs, PerTh watermark"),
     dict(stage="tts", id="Maya 2 Native (2.5B)", license="Apache-2.0", license_class="permissive",
-         languages="11 Indian languages + English", vram_gb=7.0, role="candidate (not wired)",
-         notes="Oct 2026, Apache-2.0, streaming, 20 voices + short-audio clone, #2 on VoiceArena Hindi real-time"),
+         languages="as bn en gu hi kn ml mr or pa ta te (11 Indian + English)", vram_gb=10.0,
+         role="option: tts.backend: maya (12 GB+ NVIDIA)",
+         notes="Oct 2026 open weights + inference code; 24 kHz, 20 built-in voices + zero-shot clone (ref clip + transcript, "
+               "cross-lingual), streaming, no audio watermark; Linux + NVIDIA only (~7.7 GB steady / 9.2 GB peak); "
+               "covers Bengali with cloning; no Urdu/Turkish; package maya3 (MayaResearch/maya2-native)"),
     dict(stage="tts", id="XTTS-v2 (Coqui, coqui-tts fork)", license="CPML (non-commercial)", license_class="noncommercial",
          languages="17 languages incl. Hindi, Turkish, Arabic", vram_gb=3.0, role="student mode: small-GPU / CPU clone",
          notes="zero-shot clone from ~6 s, 24 kHz, 1.9 GB; wired as tts.backend: xtts (auto in student mode on < 5 GB GPUs and CPU)"),
@@ -69,11 +72,15 @@ MODELS: list[dict] = [
          languages="~1100 languages incl. Urdu, Bengali, Hindi, Turkish", vram_gb=0.0, role="student mode: open draft voice (ur, bn)",
          notes="VITS, CPU, single voice, no cloning; replaces the proprietary Edge cloud voice so the job stays local; wired as tts.backend: mms"),
     dict(stage="tts", id="OpenAudio S1-mini (0.5B)", license="CC-BY-NC-SA 4.0", license_class="noncommercial",
-         languages="~13 languages incl. Hindi", vram_gb=4.0, role="candidate (not wired)",
-         notes="Fish Speech successor, very natural; weights NC, code Apache-2.0"),
-    dict(stage="tts", id="F5-TTS (base + community hi/ur finetunes)", license="CC-BY-NC 4.0 (weights) / MIT (code)",
-         license_class="noncommercial", languages="zh/en base; community Hindi / Urdu finetunes", vram_gb=3.0,
-         role="candidate (not wired)", notes="fast flow-matching clone; only community finetunes cover hi/ur"),
+         languages="13 languages (en zh ja de fr es ko ar ru nl it pl pt) - NO Hindi, NO Turkish", vram_gb=4.0,
+         role="not usable for tr->hi (kept for reference)",
+         notes="Fish Audio S1 distilled; natural with emotion markers + zero-shot clone, but Hindi/Turkish are not supported "
+               "- checked on the HF card (Dec 2026), so it cannot dub this job"),
+    dict(stage="tts", id="F5-TTS (Hindi finetune SPRINGLab/F5-Hindi-24KHz)", license="CC-BY-4.0 (hi finetune) / CC-BY-NC-4.0 (base weights) / MIT (code)",
+         license_class="permissive", languages="zh/en base; Hindi finetune (hi); NO Urdu finetune", vram_gb=2.0,
+         role="candidate (not wired): Hindi only",
+         notes="fast flow-matching clone, 24 kHz small model; the Hindi finetune is CC-BY-4.0 (attribution) but there is "
+               "no Urdu finetune - Urdu still has no open clone model"),
     dict(stage="tts", id="Edge-TTS draft voices", license="proprietary cloud service", license_class="permissive",
          languages="32 dub languages", vram_gb=0.0, role="draft fallback",
          notes="online Microsoft service (not open, needs internet); kept as the last-resort draft voice"),
