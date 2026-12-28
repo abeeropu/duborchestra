@@ -37,7 +37,7 @@ asr:
   beam_size: 5
 
 diarize:
-  backend: auto            # auto -> pyannote when HF_TOKEN is set (best), else sherpa (token-free ONNX)
+  backend: auto            # auto -> pyannote community-1 (best; free HF token via UI / `duborchestra token` / HF_TOKEN) with token-free sherpa-onnx fallback; "sherpa" forces token-free
   model: pyannote/speaker-diarization-community-1
   device: auto             # auto -> PyTorch device (cuda/xpu/mps) when memory allows, else cpu (pyannote only)
   num_speakers: null       # null = auto-detect (recommended); set 2/3 only if auto gets it wrong

@@ -13,7 +13,7 @@ video.mp4
    ├─ 1  extract     probe + 16 kHz wav
    ├─ 2  shots       camera-cut detection (per-speaker shots)
    ├─ 3  asr         faster-whisper large-v3-turbo      (MIT)         99 languages
-   ├─ 4  diarize     pyannote community-1 (HF token, optional) or sherpa-onnx (token-free)   who spoke when
+   ├─ 4  diarize     pyannote community-1 (best; free HF token via UI) + sherpa-onnx fallback   who spoke when
    ├─ 5  segments    speaker-attributed lines + merge
    ├─ 6  translate   Hy-MT3-7B GGUF via llama.cpp        (Apache-2.0)  102 languages, duration-aware
    ├─ 7  tts         VoxCPM2 zero-shot cloning           (Apache-2.0)  30 languages (+ Bengali draft voice)
@@ -105,7 +105,12 @@ Run the same line again any time: it updates the code, skips what is already ins
 
 **Where things live:** app + virtualenv in `~/.duborchestra/` (`app/`, `venv/`, `work/`); results in `~/.duborchestra/work/09_render/final.mp4` (+ `dub.srt`, `timing_report.json`). On Kaggle work files live in `/kaggle/temp/work` and finished files are copied to `/kaggle/working/out/`; on Colab to `/content/out/`. Nothing is installed into your system Python.
 
-**Speaker diarization — no token or account needed (optional HF token for the most accurate model):** the diarizer picks itself. With no `HF_TOKEN` it uses the **token-free sherpa-onnx** backend (ONNX Runtime, no PyTorch: pyannote segmentation-3.0 + NeMo TitaNet embeddings + clustering; ~46 MB downloaded once from the k2-fsa/sherpa-onnx GitHub releases into `~/.duborchestra/models/sherpa` — plain file downloads, no gate, no login). If you want the most accurate open diarizer (`pyannote/speaker-diarization-community-1`, gated on Hugging Face), accept its terms at https://huggingface.co/pyannote/speaker-diarization-community-1, create a **Read** token at https://huggingface.co/settings/tokens, then either `export HF_TOKEN=hf_xxx` (PowerShell: `$env:HF_TOKEN = "hf_xxx"`) or save it as a Kaggle / Colab secret named `HF_TOKEN` — the launcher picks it up and switches to pyannote automatically. Force one backend with `diarize.backend: sherpa|pyannote`. If the pyannote backend fails for any reason (no token, gated, download error) the stage falls back to sherpa, so a job never dies on the diarizer. Honest difference: community-1 is ~3–6 DER points better on hard benchmarks; on clean 2–3 host audio both assign the right speaker per turn (see the diarization note in "Honest limits").
+**Speaker diarization — the best open model, and how the token works:** by default DubOrchestra uses **`pyannote/speaker-diarization-community-1`**, the most accurate open diarizer (VoxConverse 11.2 % / AMI 17.0 % DER, collar 0). Its weights are gated on Hugging Face, so it needs a **free** Hugging Face token — asked from the user, never shipped in the repo:
+- **Web UI**: the "Speaker diarization — best quality" box on the main screen has a **Hugging Face token** field + **Save token** button. It validates the token with Hugging Face, tells you if the model terms are not accepted yet, and saves it to `~/.duborchestra/hf_token` (this machine only; never written to job files or logs — jobs get it through the `HF_TOKEN` env var).
+- **First local run**: the one-liner asks for the token on the terminal (press Enter to skip).
+- **CLI**: `duborchestra token hf_xxx` (save + verify), `duborchestra token` (status), `duborchestra token --clear`. On Kaggle / Colab also works as a secret named `HF_TOKEN` (the launcher picks it up automatically).
+- To get a token (2 minutes, free): accept the terms at https://huggingface.co/pyannote/speaker-diarization-community-1, create a **Read** token at https://huggingface.co/settings/tokens.
+- **Fallback**: if no token is set (or the token is invalid / terms not accepted), the diarize stage automatically falls back to the **token-free sherpa-onnx** backend (ONNX Runtime: pyannote segmentation-3.0 + NeMo TitaNet embeddings, ~46 MB auto-downloaded once from the k2-fsa/sherpa-onnx GitHub releases into `~/.duborchestra/models/sherpa`) so a job never dies on the diarizer. Force it with `diarize.backend: sherpa`. Honest difference: sherpa is ~3–6 DER points behind community-1 on hard benchmarks (on clean 2–3 host audio both assign the right speaker per turn).
 
 ## Plug and play
 
@@ -329,7 +334,8 @@ tts:
 | `hardware.llm_layers` / `llm_layer_gb` / `llm_reserve_gb` / `llm_kv_gb` / `llm_min_layers` | partial translator offload: 28 blocks × 0.185 GB, 1.5 GB reserve, 1.2 GB KV cache for full fit, min 4 blocks |
 | `deps.auto_install` / `auto_gpu_torch` | auto pip-install missing stage packages / the vendor PyTorch wheel before a job (both `true`; opt out with `DUBORCHESTRA_NO_INSTALL=1`) |
 | `update.mode` / `channel` / `interval_hours` | guarded auto-update before every job: `auto` (default) \| `notify` \| `off`; `stable` \| `main`; throttle (24 h); never while a job runs |
-| `diarize.backend` | `auto` (default) → pyannote community-1 when `HF_TOKEN` is set, else **sherpa-onnx** (token-free ONNX, models auto-downloaded from GitHub releases); `pyannote` \| `sherpa` forces one; a failing pyannote backend falls back to sherpa |
+| `diarize.backend` | `auto` (default) → **pyannote community-1** (best open diarizer; needs a free HF token asked in the UI / `duborchestra token` / `HF_TOKEN`) with automatic fallback to token-free **sherpa-onnx** if it cannot load; `sherpa` forces token-free; `pyannote` forces pyannote |
+| `diarize.hf_token` | optional token in config (prefer the UI box / `duborchestra token` / `HF_TOKEN` env; the UI never writes it into job files) |
 | `diarize.num_speakers` | always auto-detected (`null`); set 2 or 3 only if auto gets it wrong |
 | `diarize.sherpa_embedding` / `sherpa_threshold` | token-free backend: embedding model `nemo_en_titanet_small` (default) or `3dspeaker_eres2net_zh_en`; clustering distance threshold 0.5 (lower → more speakers) |
 | `diarize.sherpa_min_duration_on` / `sherpa_min_duration_off` / `sherpa_threads` | speech segment cleanup: drop segments < 0.3 s, merge gaps < 1.0 s (sentence pauses), ONNX threads (4) |
@@ -379,7 +385,8 @@ duborchestra/
 │   ├── universal.py     UniversalDubber: any duration -> single pass or chunked pieces + speaker bank + stitch
 │   ├── chunker.py       pause detection (ffmpeg silencedetect), sentence-aware chunk planning (5-6 min window), piece cutting
 │   ├── speakers.py      SpeakerBank: cross-piece speaker identity (pyannote/embedding or token-free TitaNet) + reference clips
-│   ├── sherpa_diarize.py  token-free diarization backend: sherpa-onnx ONNX models auto-download (GitHub releases) + TitaNet embeddings
+│   ├── sherpa_diarize.py  token-free fallback diarization backend: sherpa-onnx ONNX models auto-download (GitHub releases) + TitaNet embeddings
+│   ├── hftoken.py       Hugging Face token handling: lookup order (config -> env -> ~/.duborchestra/hf_token), mask, format check, live validation (whoami + pyannote community-1 terms), save/clear
 │   ├── cli.py           no-arg = UI; run [--no-chunk] / ui / update / doctor [--install-gpu] / stages / langs
 │   ├── stages/          extract, shots, asr, diarize, segments, translate, tts, align, render
 │   ├── utils/           ffmpeg (incl. stitch_videos), srt, ass (subtitle styling), json
@@ -393,8 +400,9 @@ duborchestra/
 │   ├── test_fetch_format.py     19 tests (YouTube-only whitelist, yt-dlp command + retry, error mapping, rotation-aware probe, subtitle scale, UI import stream)
 │   ├── test_languages_subtitles.py  35 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, SRT-file vs burn render modes, UI subtitle options)
 │   ├── test_universal.py        36 tests (5-6 min sentence-pause planning: longest pause wins, short breaths skipped, hard max, stub tail absorbed, hard-cut fallback; silence detection; real cut + stitch; SpeakerBank identity + degradation; speaker bank in segments/tts; UniversalDubber chunk/stitch/merged SRT/resume/force/partial-stage run; force or new input re-cuts pieces; --no-chunk)
-│   ├── test_quickstart.py       67 tests (one-line setup: quickstart env/app-dir/zip fallback + reuse/venv/install skip/old-python guard, cwd-shadow-proof hand-over; bootstrap argv mapping, ffmpeg bootstrap, cloud secrets, provisioning stages, workdir/export per host, shim launcher only in a venv; fresh-interpreter restart whenever pip installed/upgraded a package in-process; import preflight + clean self-heal of a broken numpy/pandas/gradio on notebook hosts + private-venv fallback; prebuilt llama.cpp wheel matrix + fallback, load-probe self-heal of a broken CUDA wheel, CPU wheel on small GPUs, minimum-version checks for preinstalled packages, cwd-safe child commands; DUBORCHESTRA_WORKDIR precedence)
-│   ├── test_sherpa_diarize.py   26 tests (token-free sherpa-onnx diarization: backend resolution auto/sherpa/pyannote, conditional dependency specs, model download/extract/cache from GitHub releases with local overrides, diarize turn mapping + config wiring, TitaNet embedding normalisation, pyannote -> sherpa fallback in the diarize stage and in SpeakerBank embeddings)
+│   ├── test_quickstart.py       68 tests (one-line setup: quickstart env/app-dir/zip fallback + reuse/venv/install skip/old-python guard, cwd-shadow-proof hand-over; bootstrap argv mapping, ffmpeg bootstrap, cloud secrets, provisioning stages, workdir/export per host, shim launcher only in a venv; fresh-interpreter restart whenever pip installed/upgraded a package in-process; import preflight + clean self-heal of a broken numpy/pandas/gradio on notebook hosts + private-venv fallback; prebuilt llama.cpp wheel matrix + fallback, load-probe self-heal of a broken CUDA wheel, CPU wheel on small GPUs, minimum-version checks for preinstalled packages, cwd-safe child commands; DUBORCHESTRA_WORKDIR precedence)
+│   ├── test_sherpa_diarize.py   26 tests (fallback sherpa-onnx diarization: backend resolution auto->pyannote best / sherpa / pyannote, dependency specs (pyannote + sherpa fallback), model download/extract/cache from GitHub releases with local overrides, diarize turn mapping + config wiring, TitaNet embedding normalisation, pyannote -> sherpa fallback in the diarize stage and in SpeakerBank embeddings)
+│   ├── test_hftoken.py          23 tests (HF token flow: mask/format, save/load/clear in DUBORCHESTRA_HOME, env beats file, live check (whoami + model terms), CLI `duborchestra token`, UI helpers: job env HF_TOKEN injection, status markdown, save_hf_token outcomes)
 │   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed; burns subtitles, then SRT-file mode)
 ├── .github/workflows/tests.yml   GitHub Actions: test suite + smoke render on every push (no GPU, no models)
 ├── quickstart.py              the one-liner bootstrapper (stdlib only: clone/update, private venv, editable install, hand-over)
@@ -411,7 +419,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 265 tests, no GPU
+python -m unittest discover -s tests -v     # 289 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 

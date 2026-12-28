@@ -85,6 +85,10 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--install-gpu", action="store_true", help="pip-install the PyTorch wheel that matches this GPU")
     d.add_argument("--yes", action="store_true", help="do not ask before the GPU wheel download")
 
+    tk = sub.add_parser("token", help="save / check your free Hugging Face token for the best speaker diarizer (pyannote community-1)")
+    tk.add_argument("value", nargs="?", default=None, help="the token (hf_...) to save; omit to show the current status")
+    tk.add_argument("--clear", action="store_true", help="remove the saved token")
+
     sub.add_parser("stages", help="list pipeline stages")
     sub.add_parser("langs", help="show language coverage")
     return p
@@ -235,6 +239,39 @@ def _before_job(cfg, raw_argv: list[str], stages: list[str], log=print) -> dict:
     return out
 
 
+def _token_cmd(args) -> int:
+    """`duborchestra token [hf_...] [--clear]`: save/verify the free HF token for the best diarizer."""
+    from . import hftoken
+
+    if getattr(args, "clear", False):
+        removed = hftoken.clear_token()
+        print("[token] saved token removed" if removed else "[token] no saved token to remove")
+        return 0
+    tok = (getattr(args, "value", None) or "").strip()
+    if tok:
+        res = hftoken.check_token(tok)
+        if res.get("ok") or res.get("unverified"):
+            try:
+                path = hftoken.save_token(tok)
+            except ValueError as exc:
+                print(f"[token] {exc}")
+                return 1
+            print(f"[token] saved to {path}")
+        print(f"[token] {res['message']}")
+        return 0 if (res.get("ok") or res.get("unverified")) else 1
+    st = hftoken.status()
+    if not st["has_token"]:
+        print("[token] no Hugging Face token set - the token-free sherpa-onnx diarizer is used as fallback")
+        print("[token] for the best diarizer (pyannote community-1): accept "
+              "https://huggingface.co/pyannote/speaker-diarization-community-1, create a Read token at "
+              "https://huggingface.co/settings/tokens, then run: duborchestra token hf_...")
+        return 0
+    res = hftoken.check_token(hftoken.load_token())
+    print(f"[token] source: {st['source']} ({st['masked']})")
+    print(f"[token] {res['message']}")
+    return 0 if res.get("ok") else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
     args = build_parser().parse_args(raw_argv)
@@ -257,6 +294,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     cfg = _load_cfg(args)
+
+    if args.cmd == "token":
+        return _token_cmd(args)
 
     if args.cmd == "doctor":
         return doctor(cfg, install_gpu=bool(getattr(args, "install_gpu", False)), yes=bool(getattr(args, "yes", False)))

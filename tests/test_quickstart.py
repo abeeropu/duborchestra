@@ -629,6 +629,17 @@ class TestBootstrapMain(unittest.TestCase):
         self.assertEqual(calls["fallback"], [])
         self.assertEqual(rc, 0)                               # CLI still gets its chance (e.g. `doctor`)
 
+    def test_saved_hf_token_file_is_loaded(self):
+        home = self.base / "h"
+        home.mkdir(parents=True, exist_ok=True)
+        tok = "hf_" + "d" * 30
+        (home / "hf_token").write_text(tok + "\n", encoding="utf-8")
+        rc, calls, logs = self._run_main(["doctor"], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive", "DUBORCHESTRA_HOME": str(home)})
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls["hf_token"], tok)
+        self.assertTrue(any("HF token loaded from" in ln for ln in logs))
+        self.assertFalse(any("HF_TOKEN is not set" in ln for ln in logs))
+
     def test_local_heal_failure_warns_but_runs_the_cli(self):
         rc, calls, logs = self._run_main([], {"DUBORCHESTRA_HOME": str(self.base / "h")}, heal_result=(False, "boom"))
         self.assertEqual(rc, 0)

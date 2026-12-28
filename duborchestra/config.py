@@ -44,7 +44,7 @@ DEFAULTS: dict = {
         "beam_size": 5,
     },
     "diarize": {
-        "backend": "auto",          # auto -> pyannote when HF_TOKEN is set (best quality), else sherpa (token-free ONNX)
+        "backend": "auto",          # auto -> pyannote community-1 (best open diarizer; needs a free HF token, asked in the UI / launcher) with token-free sherpa-onnx fallback; "sherpa" forces token-free
         "model": "pyannote/speaker-diarization-community-1",
         "device": "auto",           # auto -> the PyTorch device (cuda/xpu/mps) when memory allows, else cpu
         "num_speakers": None,   # None = auto-detect; set 2/3 only if auto gets it wrong

@@ -457,6 +457,16 @@ def export_outputs(workdir, dest, names=("final.mp4", "dub.srt", "timing_report.
 
 
 # ------------------------------------------------------------------ main
+def _can_prompt() -> bool:
+    """Ask for the HF token only once, only on an interactive local terminal (never on notebooks / CI)."""
+    if os.environ.get("DUBORCHESTRA_NO_PROMPT") or os.environ.get("DUBORCHESTRA_PROMPT_DONE"):
+        return False
+    try:
+        return bool(sys.stdin is not None and sys.stdin.isatty())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def main(argv=None, log=print) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     os.environ.setdefault("PYTHONSAFEPATH", "1")     # child `python -m duborchestra ...` jobs ignore cwd (3.11+)
@@ -468,9 +478,36 @@ def main(argv=None, log=print) -> int:
 
     load_cloud_secrets(log)
     if not os.environ.get("HF_TOKEN"):
-        log("[setup] note: HF_TOKEN is not set - speaker diarization will use the token-free sherpa-onnx "
-            "backend (no account needed). Set HF_TOKEN only for the more accurate pyannote community-1 "
-            "diarizer (README: 'Hugging Face token')")
+        from . import hftoken
+
+        saved = hftoken.load_token()                 # saved earlier by `duborchestra token` or the web UI token box
+        if saved:
+            os.environ["HF_TOKEN"] = saved
+            log(f"[setup] HF token loaded from {hftoken.token_path()} ({hftoken.mask(saved)})")
+        elif kind == "local" and _can_prompt():
+            log("[setup] The best speaker diarizer (pyannote community-1) needs a free Hugging Face token.")
+            log("[setup]   1) accept the terms: https://huggingface.co/pyannote/speaker-diarization-community-1")
+            log("[setup]   2) create a Read token: https://huggingface.co/settings/tokens")
+            try:
+                ans = input("[setup] paste the token here (or press Enter to use the token-free sherpa-onnx fallback): ").strip()
+            except (EOFError, KeyboardInterrupt):
+                ans = ""
+            os.environ["DUBORCHESTRA_PROMPT_DONE"] = "1"
+            if ans:
+                res = hftoken.check_token(ans)
+                if res.get("ok") or res.get("unverified"):
+                    try:
+                        hftoken.save_token(ans)
+                        log(f"[setup] {res['message']}")
+                    except ValueError as exc:
+                        log(f"[setup] {exc} - continuing with the token-free sherpa-onnx diarizer")
+                else:
+                    log(f"[setup] {res['message']} - continuing with the token-free sherpa-onnx diarizer")
+    if not os.environ.get("HF_TOKEN"):
+        log("[setup] note: HF_TOKEN is not set - the best speaker diarizer (pyannote community-1) needs a free Hugging Face "
+            "token: paste it in the web UI ('Hugging Face token' box) or run `duborchestra token hf_...` (accept "
+            "https://huggingface.co/pyannote/speaker-diarization-community-1, create a Read token at "
+            "https://huggingface.co/settings/tokens); until then the token-free sherpa-onnx diarizer is used as fallback")
 
     if not os.environ.get("DUBORCHESTRA_WORKDIR"):
         os.environ["DUBORCHESTRA_WORKDIR"] = str(default_workdir(kind, home))

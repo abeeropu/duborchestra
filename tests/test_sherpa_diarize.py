@@ -25,9 +25,10 @@ from duborchestra.stages import diarize
 
 
 class TestDiarizeBackend(unittest.TestCase):
-    def test_auto_without_token_is_sherpa(self):
+    def test_auto_is_pyannote_best_even_without_token(self):
+        # the best open diarizer is the default; the UI / launcher asks the user for a free HF token
         with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(deps.diarize_backend(Config()), "sherpa")
+            self.assertEqual(deps.diarize_backend(Config()), "pyannote")
 
     def test_auto_with_env_token_is_pyannote(self):
         with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_x"}, clear=True):
@@ -46,13 +47,15 @@ class TestDiarizeBackend(unittest.TestCase):
 
 
 class TestDiarizeRequirements(unittest.TestCase):
-    def test_diarize_is_token_free_by_default(self):
+    def test_diarize_installs_best_plus_token_free_fallback(self):
         with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(deps.required(["diarize"], Config()), [("sherpa_onnx", "sherpa-onnx>=1.12")])
+            self.assertEqual(deps.required(["diarize"], Config()),
+                             [("pyannote.audio", "pyannote.audio>=4.0"), ("sherpa_onnx", "sherpa-onnx>=1.12")])
 
-    def test_diarize_uses_pyannote_with_token(self):
+    def test_diarize_installs_pyannote_with_token(self):
         with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_x"}, clear=True):
-            self.assertEqual(deps.required(["diarize"], Config()), [("pyannote.audio", "pyannote.audio>=4.0")])
+            self.assertEqual(deps.required(["diarize"], Config()),
+                             [("pyannote.audio", "pyannote.audio>=4.0"), ("sherpa_onnx", "sherpa-onnx>=1.12")])
 
     def test_explicit_sherpa_ignores_token(self):
         with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_x"}, clear=True):
@@ -327,14 +330,20 @@ class TestRunDiarizeBackends(unittest.TestCase):
         self.assertTrue(self.out.exists())
         self.assertEqual(sd.call_count, 1)
 
-    def test_auto_without_token_uses_sherpa(self):
+    def test_auto_without_token_tries_best_then_falls_back(self):
         turns = [{"start": 0.0, "end": 1.5, "speaker": "S0"}]
+        logs: list[str] = []
+
+        def no_token(w, c):
+            raise RuntimeError("401 Client Error: gated repo - token required")
+
         with mock.patch.dict(os.environ, {}, clear=True), \
-                mock.patch.object(diarize, "_run_pyannote", side_effect=AssertionError("must not call pyannote")), \
+                mock.patch.object(diarize, "_run_pyannote", no_token), \
                 mock.patch.object(diarize.sherpa_diarize, "diarize", lambda w, c, log=print: turns):
-            data = diarize.run_diarize("a.wav", Config(), self.out, log=lambda *_: None)
+            data = diarize.run_diarize("a.wav", Config(), self.out, log=logs.append)
         self.assertEqual(data["backend"], "sherpa")
         self.assertEqual(data["turns"], turns)
+        self.assertTrue(any("pyannote backend unavailable" in ln and "token-free sherpa-onnx" in ln for ln in logs))
 
     def test_pyannote_success(self):
         cfg = Config({"diarize": {"backend": "pyannote"}})

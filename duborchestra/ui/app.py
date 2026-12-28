@@ -25,7 +25,7 @@ from pathlib import Path
 
 import yaml
 
-from .. import python_cmd, update
+from .. import hftoken, python_cmd, update
 from ..languages import dub_choices, dub_label, source_choices
 from . import hostenv, tunnel
 
@@ -100,7 +100,45 @@ def _job_env() -> dict:
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    # the HF token (if any) travels via env only - never through job_config.yaml
+    tok = hftoken.load_token()
+    if tok:
+        env["HF_TOKEN"] = tok
     return env
+
+
+def token_markdown(cfg) -> str:
+    """One-line speaker-diarization status shown in the UI token box."""
+    st = hftoken.status(cfg)
+    if st["has_token"]:
+        return (f"**Speaker diarization:** best model — pyannote community-1 · Hugging Face token connected "
+                f"(`{st['masked']}`, from {st['source']})")
+    return ("**Speaker diarization:** no Hugging Face token yet — the best diarizer (pyannote community-1) needs a "
+            "free token. Paste it here (or set the `HF_TOKEN` Kaggle/Colab secret). Until then the token-free "
+            "sherpa-onnx diarizer is used as a fallback.")
+
+
+def save_hf_token(raw) -> tuple[str, str | None]:
+    """Validate + save the token pasted in the UI. Returns (status markdown, textbox value or None=unchanged)."""
+    tok = str(raw or "").strip()
+    if not tok:
+        return token_markdown(None) + "\n\nPaste a token first.", None
+    res = hftoken.check_token(tok)
+    saved = False
+    if res.get("ok") or res.get("unverified"):
+        try:
+            hftoken.save_token(tok)
+            saved = True
+        except ValueError as exc:
+            return f"**Speaker diarization:** ❌ {exc}", None
+    icon = "✅" if res.get("model_ok") else ("⚠️" if res.get("ok") else "❌")
+    lines = [f"**Speaker diarization:** {icon} {res.get('message', '')}"]
+    if saved:
+        lines.append(token_markdown(None))
+    elif not res.get("ok"):
+        lines.append(token_markdown(None))
+    clear = "" if res.get("model_ok") else None
+    return "\n\n".join(lines), clear
 
 
 def _fetch_command(cfg, url: str) -> list[str]:
@@ -125,6 +163,7 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
         raise gr.Error("Upload a video first.")
 
     c = copy.deepcopy(cfg)
+    c.set("diarize.hf_token", None)              # the token travels via env (HF_TOKEN), never into job_config.yaml
     c.set("source_lang", "auto" if str(src).startswith("Auto") else str(src).split(" ")[0])
     c.set("target_lang", str(tgt).split(" ")[0])
     c.set("diarize.num_speakers", None)          # speakers are always auto-detected
@@ -478,6 +517,16 @@ def launch(cfg) -> None:
                     info="Keep only the dubbed voices — strips music and noise",
                     elem_classes="switch",
                 )
+                with gr.Accordion("Speaker diarization — best quality (free Hugging Face token)", open=not hftoken.status(cfg)["has_token"]):
+                    hf_status = gr.Markdown(token_markdown(cfg), elem_id="hf-status")
+                    with gr.Row():
+                        hf_token_in = gr.Textbox(
+                            label="Hugging Face token", type="password", scale=5, placeholder="hf_…",
+                            info="Free: accept the terms at huggingface.co/pyannote/speaker-diarization-community-1, "
+                                 "create a Read token at huggingface.co/settings/tokens, paste it here. "
+                                 "Stored only on this machine (never written to job files).",
+                        )
+                        hf_save = gr.Button("Save token", scale=1, min_width=110)
                 subs = gr.Dropdown(
                     choices=list(SUB_LANG_MAP), value=sub_default_lang, label="Subtitles",
                     info="None / English / Original language / Dub language — None by default",
@@ -524,6 +573,8 @@ def launch(cfg) -> None:
             toggle_subs, inputs=subs,
             outputs=[srt_file, sub_preset, sub_font, sub_color, sub_ocolor, sub_size, sub_outline, sub_shadow],
         )
+        hf_save.click(save_hf_token, inputs=hf_token_in, outputs=[hf_status, hf_token_in])
+        hf_token_in.submit(save_hf_token, inputs=hf_token_in, outputs=[hf_status, hf_token_in])
         link_btn.click(run_import, inputs=link_in, outputs=[term, link_status, video_in])
         link_in.submit(run_import, inputs=link_in, outputs=[term, link_status, video_in])
         sub_preset.change(apply_preset, inputs=sub_preset,
