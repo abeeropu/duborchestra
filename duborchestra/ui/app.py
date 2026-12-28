@@ -17,6 +17,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -142,6 +143,81 @@ def launch_kwargs(cfg, gr_major: int = 5, theme=None) -> tuple[dict, dict]:
         blocks_kw.update({"theme": theme, "css": CSS})
         launch_kw["show_api"] = False
     return blocks_kw, launch_kw
+
+
+DOWNLOADS_SUBDIR = "DubOrchestra"
+
+
+def downloads_root(env_kind: str | None = None) -> Path | None:
+    """The "Downloads" folder for this host: Kaggle /kaggle/working/Downloads (kept as Output), Colab
+    /content/Downloads, everywhere else the user's own ~/Downloads (e.g. C:/Users/<name>/Downloads).
+    Env DUBORCHESTRA_DOWNLOADS_DIR overrides the folder on any host."""
+    raw = str(os.environ.get("DUBORCHESTRA_DOWNLOADS_DIR", "") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    kind = env_kind or hostenv.detect_env()
+    if kind == "kaggle":
+        return Path("/kaggle/working/Downloads")
+    if kind == "colab":
+        return Path("/content/Downloads")
+    try:
+        return Path.home() / "Downloads"
+    except RuntimeError:                       # stripped environment: no HOME / USERPROFILE
+        return None
+
+
+def save_to_downloads(job_dir, env_kind: str | None = None,
+                      names=("final.mp4", "dub.srt", "timing_report.json")) -> Path | None:
+    """Copy a finished job's results to <Downloads>/DubOrchestra/<job>/; returns that folder (best effort)."""
+    root = downloads_root(env_kind)
+    if root is None:
+        return None
+    src = Path(job_dir) / "09_render"
+    dest = root / DOWNLOADS_SUBDIR / Path(job_dir).name
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            f = src / name
+            if f.is_file():
+                shutil.copy2(f, dest / name)
+        return dest
+    except OSError:
+        return None
+
+
+# On cloud hosts the UI runs in the user's browser but the files live on the server machine: when a job
+# finishes, this saves final.mp4 + dub.srt to the browser's Downloads folder on the user's own PC.
+AUTO_DOWNLOAD_JS = """
+(video, srt) => {
+  const urlOf = (x) => {
+    if (!x) return null;
+    if (typeof x === 'string') return x;
+    if (Array.isArray(x)) { for (const it of x) { const u = urlOf(it); if (u) return u; } return null; }
+    if (typeof x === 'object') {
+      for (const k of ['url', 'video', 'path', 'name', 'value', 'data']) {
+        if (x[k]) { const u = urlOf(x[k]); if (u) return u; }
+      }
+    }
+    return null;
+  };
+  const fix = (u) => (u && u.charAt(0) === '/' && u.indexOf('file=') < 0 ? '/gradio_api/file=' + u : u);
+  const dl = (u, name) => {
+    try {
+      const a = document.createElement('a');
+      a.href = fix(u);
+      a.download = name;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => a.remove(), 2000);
+    } catch (e) {}
+  };
+  const v = urlOf(video), s = urlOf(srt);
+  if (v) setTimeout(() => dl(v, 'final.mp4'), 800);
+  if (s) setTimeout(() => dl(s, 'dub.srt'), 2400);
+}
+"""
 
 
 def subtitle_options_enabled(value) -> bool:
@@ -342,7 +418,9 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
         return "Starting…"
 
     idle = (gr.update(), gr.update(), gr.update(), gr.update())
-    yield (gr.update(visible=True, value=screen("▌")), "Starting…", *idle)
+    # a new job clears the previous result (so a failed job never re-downloads / re-shows an old video)
+    cleared = (gr.update(value=None), gr.update(value=None), gr.update(value=None), gr.update(visible=False))
+    yield (gr.update(visible=True, value=screen("▌")), "Starting…", *cleared)
 
     last_beat = time.time()
     while True:
@@ -377,12 +455,18 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
     out_dir = job_dir / "09_render"
     final, srt = out_dir / "final.mp4", out_dir / "dub.srt"
     summary = json.loads((out_dir / "timing_report.json").read_text(encoding="utf-8")).get("summary", {})
+    saved = save_to_downloads(job_dir)            # Downloads/DubOrchestra/<job>/ (real Downloads on a PC)
     lines.append("")
     lines.append(f"Done in {elapsed:.1f}s -> {final}")
+    if saved is not None:
+        lines.append(f"[ui] saved to Downloads: {saved}")
+    status = (f"Done in {elapsed:.1f}s — **{summary.get('lines', '?')} lines**, "
+              f"{summary.get('needs_review', 0)} flagged for review.")
+    if saved is not None:
+        status += f" Saved to `{saved}`."
     yield (
         gr.update(value=screen("$ ")),
-        f"Done in {elapsed:.1f}s — **{summary.get('lines', '?')} lines**, "
-        f"{summary.get('needs_review', 0)} flagged for review.",
+        status,
         str(final),
         str(srt),
         json.dumps(summary, indent=2),
@@ -659,12 +743,19 @@ def launch(cfg) -> None:
         link_in.submit(run_import, inputs=link_in, outputs=[term, link_status, video_in])
         sub_preset.change(apply_preset, inputs=sub_preset,
                           outputs=[sub_color, sub_ocolor, sub_size, sub_outline, sub_shadow])
-        btn.click(
+        job_event = btn.click(
             run_job,
             inputs=[video_in, src, tgt, remove_bg, subs, srt_file, sub_font, sub_color, sub_ocolor,
                     sub_size, sub_outline, sub_shadow],
             outputs=[term, status, video_out, srt_out, report_out, result_row],
         )
+        if hostenv.detect_env() != "local":
+            # cloud/remote UI: files stay on the server machine -> also save them to the user's own
+            # Downloads folder through their browser when the job finishes
+            try:
+                job_event.then(fn=None, inputs=[video_out, srt_out], js=AUTO_DOWNLOAD_JS)
+            except Exception:  # noqa: BLE001 - older Gradio without js-only chained events
+                pass
 
     demo.queue()
     _serve(demo, cfg, launch_kw)

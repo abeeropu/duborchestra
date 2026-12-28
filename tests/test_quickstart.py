@@ -777,6 +777,51 @@ class TestBootstrapMain(unittest.TestCase):
         self.assertEqual(seen[-1]["allowed_paths"], kaggle)
         self.assertTrue(all(kw.get("allowed_paths") == kaggle for kw in seen))
 
+    def test_downloads_root_per_host_and_env_override(self):
+        from duborchestra.ui import app as ui_app
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DUBORCHESTRA_DOWNLOADS_DIR", None)
+            self.assertEqual(ui_app.downloads_root("kaggle"), Path("/kaggle/working/Downloads"))
+            self.assertEqual(ui_app.downloads_root("colab"), Path("/content/Downloads"))
+            with mock.patch("pathlib.Path.home", return_value=Path(self.base)):
+                self.assertEqual(ui_app.downloads_root("local"), Path(self.base) / "Downloads")
+                self.assertEqual(ui_app.downloads_root("remote"), Path(self.base) / "Downloads")
+        with mock.patch.dict(os.environ, {"DUBORCHESTRA_DOWNLOADS_DIR": str(self.base / "DL")}):
+            self.assertEqual(ui_app.downloads_root("kaggle"), self.base / "DL")
+            self.assertEqual(ui_app.downloads_root("local"), self.base / "DL")
+
+    def test_save_to_downloads_copies_results(self):
+        from duborchestra.ui import app as ui_app
+        job = self.base / "work" / "job_20261228_133812"
+        render = job / "09_render"
+        render.mkdir(parents=True)
+        (render / "final.mp4").write_bytes(b"video")
+        (render / "dub.srt").write_text("1\n", encoding="utf-8")
+        (render / "timing_report.json").write_text("{}", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"DUBORCHESTRA_DOWNLOADS_DIR": str(self.base / "Downloads")}):
+            dest = ui_app.save_to_downloads(job)
+        self.assertEqual(dest, self.base / "Downloads" / "DubOrchestra" / "job_20261228_133812")
+        self.assertEqual((dest / "final.mp4").read_bytes(), b"video")
+        self.assertTrue((dest / "dub.srt").is_file())
+        self.assertTrue((dest / "timing_report.json").is_file())
+        # only existing files are copied; a broken destination never raises
+        (render / "dub.srt").unlink()
+        (render / "timing_report.json").unlink()
+        with mock.patch.dict(os.environ, {"DUBORCHESTRA_DOWNLOADS_DIR": str(self.base / "DL2")}):
+            dest2 = ui_app.save_to_downloads(job)
+        self.assertTrue((dest2 / "final.mp4").is_file())
+        self.assertFalse((dest2 / "dub.srt").exists())
+        blocker = self.base / "not_a_dir"
+        blocker.write_text("x", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"DUBORCHESTRA_DOWNLOADS_DIR": str(blocker)}):
+            self.assertIsNone(ui_app.save_to_downloads(job))
+
+    def test_auto_download_js_targets_video_and_srt(self):
+        from duborchestra.ui import app as ui_app
+        js = ui_app.AUTO_DOWNLOAD_JS
+        for piece in ("final.mp4", "dub.srt", "/gradio_api/file=", "download", "setTimeout"):
+            self.assertIn(piece, js)
+
     def test_kaggle_no_args_opens_ui_with_cloud_workdir(self):
         rc, calls, logs = self._run_main([], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive"})
         self.assertEqual(rc, 0)

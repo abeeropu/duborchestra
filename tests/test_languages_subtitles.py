@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -484,8 +485,9 @@ class TestUiSubtitleOptions(unittest.TestCase):
             video.write_bytes(b"x")
             cfg = Config({"workdir": td, **(cfg_extra or {})})
             frames = []
-            with mock.patch.object(ui_app, "_job_command",
-                                   lambda cfg_path, input_path: [sys.executable, "-c", JOB_SCRIPT, str(cfg_path)]):
+            with mock.patch.dict(os.environ, {"DUBORCHESTRA_DOWNLOADS_DIR": str(Path(td) / "Downloads")}), \
+                    mock.patch.object(ui_app, "_job_command",
+                                      lambda cfg_path, input_path: [sys.executable, "-c", JOB_SCRIPT, str(cfg_path)]):
                 for fr in ui_app.job_stream(_FakeGr, cfg, str(video), "Auto (detect language)", "hi - Hindi", opts):
                     frames.append(fr)
             job_cfg = yaml.safe_load(next(Path(td).glob("job_*/job_config.yaml")).read_text(encoding="utf-8"))
@@ -523,12 +525,34 @@ class TestUiSubtitleOptions(unittest.TestCase):
             video = Path(td) / "in.mp4"
             video.write_bytes(b"x")
             cfg = Config({"workdir": td})
-            with mock.patch.object(ui_app, "_job_command",
-                                   lambda cfg_path, input_path: [sys.executable, "-c", JOB_SCRIPT, str(cfg_path)]):
+            with mock.patch.dict(os.environ, {"DUBORCHESTRA_DOWNLOADS_DIR": str(Path(td) / "Downloads")}), \
+                    mock.patch.object(ui_app, "_job_command",
+                                      lambda cfg_path, input_path: [sys.executable, "-c", JOB_SCRIPT, str(cfg_path)]):
                 list(ui_app.job_stream(_FakeGr, cfg, str(video), "tr - Turkish", dub_label("bn"), {}))
             job_cfg = yaml.safe_load(next(Path(td).glob("job_*/job_config.yaml")).read_text(encoding="utf-8"))
         self.assertEqual(job_cfg["target_lang"], "bn")
         self.assertEqual(job_cfg["source_lang"], "tr")
+
+    def test_job_stream_copies_results_to_downloads(self):
+        with tempfile.TemporaryDirectory() as td:
+            video = Path(td) / "in.mp4"
+            video.write_bytes(b"x")
+            cfg = Config({"workdir": td})
+            dl = Path(td) / "Downloads"
+            with mock.patch.dict(os.environ, {"DUBORCHESTRA_DOWNLOADS_DIR": str(dl)}), \
+                    mock.patch.object(ui_app, "_job_command",
+                                      lambda cfg_path, input_path: [sys.executable, "-c", JOB_SCRIPT, str(cfg_path)]):
+                frames = list(ui_app.job_stream(_FakeGr, cfg, str(video), "Auto (detect language)", "hi - Hindi", {}))
+            job_name = next(Path(td).glob("job_*")).name
+            dest = dl / ui_app.DOWNLOADS_SUBDIR / job_name
+            self.assertEqual((dest / "final.mp4").read_bytes(), b"x")
+            self.assertIn("Hello", (dest / "dub.srt").read_text(encoding="utf-8"))
+            self.assertTrue((dest / "timing_report.json").is_file())
+            self.assertIn(str(dest), frames[-1][1])                 # status line names the Downloads folder
+            self.assertIn("saved to Downloads", frames[-1][0]["value"])   # console line
+            # a new job clears the previous result (so a failed run never re-downloads an old video)
+            self.assertIsNone(frames[0][2]["value"])
+            self.assertIs(frames[0][5]["visible"], False)
 
 
 class TestCliRunFlags(unittest.TestCase):
