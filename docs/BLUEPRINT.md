@@ -1,0 +1,269 @@
+# DubOrchestra — Blueprint: an open-source, local, HeyGen-class dubbing orchestrator
+
+Status: **v1, reviewed** (2026-12-29). Scope: turn DubOrchestra from "a working local dubber" into the
+best open-source dubbing orchestrator for talking-head reels / podcasts (2–3 speakers), on consumer GPUs
+(6 / 8 / 12 / 16 GB VRAM, CPU spill), with zero APIs. Target job: Turkish → Hindi, 2–3 host reel.
+
+This document is the plan; the "What shipped in this pass" section at the bottom lists what is already
+wired in code (and tested) versus what is roadmap.
+
+---
+
+## 1. How HeyGen dubbing actually works (research, Dec 2026)
+
+HeyGen Video Translation / Dubbing is a 5-step pipeline:
+
+1. **Transcribe** the source (single-language source only; auto or manual source language).
+2. **Translate** sentence-by-sentence (Precision mode adds context- and gender-aware translation; brand
+   glossary for terms; Proofread = human-edited SRT before the final render; **no translation prompt /
+   tone / context field** in the API).
+3. **Voice-clone the original speaker** and re-voice the translation (Base language keeps the original
+   accent/identity; "Localized variant" aims for a native accent; optional Enterprise stock voice;
+   `enable_speech_enhancement` boosts clarity).
+4. **Lip-sync** with one engine in two modes — Speed (front-facing, simple shots, ~$0.84/min) and
+   Precision (avatar inference, side profiles / camera cuts / multi-speaker, ~$1.74/min). Audio-only mode
+   skips lip-sync. Lip-sync is controlled by the engine choice, not a toggle.
+5. **Captions + export** (SRT/VTT, burned or clean), `enable_dynamic_duration` (±20 % segment duration
+   stretch/compress to make speech sound natural), `disable_music_track` (optional remove background
+   music; **sound effects are always removed**).
+
+Known HeyGen weak spots (from its own docs + 2026 third-party benchmarks):
+
+- **Multi-speaker is the #1 failure source**: wrong `speaker_num` → voices bleed across speakers; on
+  two-person clips the lip-sync engine sometimes moves the wrong person's mouth or leaves the original
+  mouth on ~37–40 % of talking intervals (Familiar Labs benchmark, 2026-12-03).
+- **Background SFX are always dropped**; only music can be kept.
+- **No tone/context prompt** — tone control only via manual Proofread edits.
+- **Source must be a single language**; mixed-language audio fails or transcribes badly.
+- Lip-sync quality depends on the source: front-facing, well-lit, ≥720p, few cuts.
+- Output URLs expire in 7 days; Precision is slow and expensive; billed per source minute.
+
+**What "beating HeyGen" therefore means for us** — not "have a lip-sync model", but:
+(a) voice that sounds like the person and like a human (not "slightly off / fake"),
+(b) background that is preserved *with* the original sound effects and music, never the original voice,
+(c) timing that follows the voice **without** turning the reel into slow motion,
+(d) speaker separation that is right for 2–3 hosts (diarization + per-speaker voice + per-speaker lip-sync),
+(e) context/tone-aware translation with a glossary (we can prompt; HeyGen cannot),
+(f) everything local, MIT/Apache-clean, on 6–16 GB cards, with fail-closed QA.
+
+## 2. Post-mortem: why the last run was worse than the first
+
+Last run (job with `c7eb971`): music bed restored, clone reference cleaned, QA clean — but the result
+was perceived as much worse. Root cause is a design conflict, not a crash:
+
+- The dub timeline grew 36.47 s → 42.95 s (+17.8 %) because the 12 Hindi lines overflowed their slots
+  (TTS + audio atempo capped at +5 %, translation over budget).
+- The solver did what it was asked (video bends to voice): the **whole reel was slowed to 0.849×** to
+  fill 42.95 s. ffmpeg now renders that correctly, so the entire video plays in slow motion.
+- A talking face slowed by 15 % moves its lips 15 % slower than the speech → **visible lip-sync error**
+  everywhere, and the music bed (retimed with atempo) drags by the same 15 %. That is why it looks
+  "worse than before" even though the bed and clone are technically better.
+- The first run had natural-speed picture and voice, with the defect only at the tail (truncation).
+
+**Lesson** (matches HeyGen's design): "dynamic duration" is **speech pacing** (±20 % on the speech),
+not slow motion of the picture. Slow-mo is only acceptable when the mouth is re-rendered (lip-sync) or
+on non-talking shots. So the timing order must be:
+
+> translation length budget → TTS pace / pitch-preserving atempo → absorb in pauses → small video retime
+> on non-talking shots → (if lip-sync enabled) larger video retime with re-rendered mouth → flag.
+
+## 3. Design principles
+
+1. **Voice is the ruler; the picture bends — but a talking face bends at most a little unless lips are
+   re-rendered.** Hard bounds with visible flags, never silent slow-mo.
+2. **Local-first, license-clean defaults**: MIT / Apache-2.0 models only (VoxCPM2, Hy-MT3, Whisper,
+   Demucs, MuseTalk, DeepFilterNet3, Chatterbox MIT). No non-commercial weights by default (Wav2Lip,
+   Sonic, Fish S2 Pro, XTTS-v2, F5 base are excluded from defaults).
+3. **Fail closed** — a job never ships a video that only looks dubbed (no source-language speech, no
+   untranslated text, no silent 0/N pass); QA block in the report and in the UI.
+4. **One model in VRAM at a time** (sequential stages + `release_gpu_memory`), tiered by VRAM, with
+   explicit CPU spill (llama.cpp partial offload, CPU clone, ONNX diarizer, CPU Demucs).
+5. **Cache everything, keyed to its input** (stamps), so re-runs and long chunked jobs are cheap.
+6. **Every quality claim is measurable** (QA metrics + a listening protocol), so "better" is provable.
+
+## 4. Target architecture
+
+```
+ input video
+   │
+   ├─ 0 extract  (ffprobe meta)                                  [exists]
+   ├─ 1 shots    (PySceneDetect; fallback single shot)           [exists]
+   ├─ 1b faces   (face presence / boxes per shot, for lip-sync)  [roadmap]
+   ├─ 2 asr      faster-whisper large-v3-turbo, word timestamps  [exists]
+   ├─ 3 diarize  Nemotron 3 ONNX → pyannote community-1 → sherpa [exists]
+   ├─ 4 segments sentence units, speaker-true, pause-aware       [exists]
+   ├─ 5 translate Hy-MT3-7B/30B-A3B, glossary, length budget,
+   │              shrink pass for over-budget lines              [upgraded]
+   ├─ 6 stems    Demucs htdemucs_ft (vocals + music/SFX bed)     [exists]
+   │              optional Mel-Band RoFormer for better SDR     [roadmap]
+   ├─ 7 tts      VoxCPM2 (primary) | Chatterbox V3 (low VRAM) |
+   │              Edge draft; clean refs from isolated vocals    [upgraded]
+   ├─ 8 align    speech-rate first, bounded video retime         [upgraded]
+   ├─ 9 render   per-shot retime, bed per-shot atempo, ducking,
+   │              two-pass EBU R128 loudnorm + true peak         [upgraded]
+   ├─ 10 lipsync optional external adapter (MuseTalk/LatentSync) [wired, opt-in]
+   └─ 11 QA      counts, duration drift, loudness, lip-sync,
+                 round-trip WER (roadmap)                        [partly]
+```
+
+## 5. Model registry (defaults are MIT / Apache-2.0)
+
+| Role | Default | License | VRAM (practical) | Why / notes |
+|---|---|---|---|---|
+| ASR | `faster-whisper` `large-v3-turbo` | MIT | ~1.6 GB int8 / ~3.1 GB fp16 | Only mature option covering **Turkish + Hindi** with word timestamps; ~55× real time. Qwen3-ASR-1.7B is better on Hindi but has no Turkish/Hindi forced aligner → optional QA pass (roadmap). |
+| Diarization | Nemotron 3 ONNX → pyannote community-1 → sherpa | MIT / Apache | ONNX CPU or ~2 GB | Speaker count is the #1 quality factor (same as HeyGen's `speaker_num`). |
+| Translation | `Hy-MT3-7B-GGUF` Q4_K_M (1.8B on ≤6 GB, 30B-A3B on 24 GB) | Apache-2.0 | 7 GB @ 8K Q4, 10.6 GB Q8 | Best open tr→hi: 102 languages, XX↔XX evals, glossary/context/style prompt templates. |
+| TTS (primary) | `VoxCPM2` (2B) | Apache-2.0 | ~8 GB | Native Hindi, 48 kHz, controllable clone (style/pace instructions), active; already wired. |
+| TTS (low VRAM) | `Chatterbox Multilingual V3` (0.5B) | MIT | ~2–4 GB | 23 languages incl. Hindi; emotion `exaggeration`; archived + PerTh watermark; no numeric rate knob. |
+| TTS (draft) | `edge-tts` | — (free service) | CPU | Draft preview / fallback only. |
+| Source separation | `htdemucs_ft` (GPU) / `htdemucs` (CPU) | MIT | 2.6–6 GB | 4 stems; bed = drums+bass+other; vocals stem = clean clone reference. Optional Mel-Band RoFormer (MIT, 228M, ~1.5–4 GB, vocal SDR ~11 vs ~8.4). |
+| Lip-sync (opt-in) | MuseTalk 1.5 (≥8 GB) / LatentSync 1.5 (8 GB) / 1.6 (18 GB) | MIT / Apache-2.0 | 4–18 GB | MuseTalk = real-time, 256 px crop, soft detail; LatentSync = sharper 512 px, slow. Wav2Lip/Sonic excluded (non-commercial). |
+| Loudness / mix | ffmpeg `loudnorm` two-pass (EBU R128) + ducking | — | CPU | Targets: −14 LUFS social, −16 podcast, −23 broadcast; true peak −1.5 dBTP. |
+| Ref denoise | DeepFilterNet3 (optional) | MIT/Apache | CPU real-time | Cleaner clone reference; not needed when Demucs vocals is clean. |
+
+Not chosen on purpose: Fish Audio S2/Drama (research / custom licenses), Higgs v2/v3 (≥24 GB, community
+license), IndexTTS 2.5 (no Hindi), Qwen3-TTS (no Hindi), XTTS-v2 / F5 base (non-commercial weights),
+Tower+ (no Turkish), NLLB/SeamlessM4T (older, NC), MOSS-TTSD / SoulX-Podcast (no Indic).
+
+## 6. Hardware tiers (6 / 8 / 12 / 16 / 24 GB + CPU spill)
+
+Rules: stages run sequentially and free VRAM between stages; llama.cpp can keep only some layers on
+the GPU (partial offload); VoxCPM2 can run on CPU in system RAM when RAM ≥ 12 GB; Demucs and the ONNX
+diarizer run on CPU; ONNX diarizer never needs VRAM.
+
+| Tier | ASR | Translate | TTS (auto) | Lip-sync | Separation | Notes |
+|---|---|---|---|---|---|---|
+| **CPU only** | turbo int8 | Hy-MT3-1.8B Q4 or 7B partial | VoxCPM2 CPU if RAM ≥ 12 GB else Edge | off | htdemucs CPU | slow but complete; 16 GB RAM recommended |
+| **6 GB** | turbo int8 | Hy-MT3-1.8B Q4 (or 7B partial offload) | Chatterbox V3 (fits) or VoxCPM2 on CPU RAM | off (MuseTalk fp16 borderline) | htdemucs | the "6 GB laptop" tier |
+| **8 GB** | turbo fp16 | Hy-MT3-7B Q4_K_M (~7 GB @ 8K) | VoxCPM2 (~8 GB, close: close other apps) or Chatterbox | MuseTalk 1.5 fp16 | htdemucs_ft | sweet spot for the client job |
+| **12 GB** | turbo fp16 | Hy-MT3-7B Q8_0 (~10.6 GB @ 8K) | VoxCPM2 comfortable | MuseTalk / LatentSync 1.5 | htdemucs_ft or Mel-Band RoFormer | |
+| **16 GB** | turbo fp16 | Hy-MT3-7B Q8_0 | VoxCPM2 + headroom | MuseTalk (LatentSync 1.6 needs 18 GB → use 1.5) | htdemucs_ft / RoFormer | Kaggle T4 / P100 class |
+| **24 GB** | turbo fp16 | Hy-MT3-30B-A3B Q4_K_M (~21 GB) | VoxCPM2 | LatentSync 1.6 | RoFormer | best quality |
+
+The profile already reports `device / asr / diarize / translate layers / tts`; this pass adds an explicit
+`tier` + `plan` (per-stage recommendation) to `hardware.resolve()` and logs it as `tier=12g`.
+
+## 7. Timing policy v2 ("dynamic duration" without slow motion)
+
+Order of levers (first that fits wins; later levers only for what is left):
+
+1. **Translation length budget** (already in `translate.py`): `max_chars` per line from the slot; this
+   pass adds a **shrink pass**: an over-budget dub line is re-asked once with "must be ≤ N characters";
+   if still over → `over_budget` flag (the flag now fires at > `max_chars`, not > 1.35×).
+2. **Speech pacing** (`align.py`): audio may be sped up by `timing.max_audio_stretch` (now **10 %**,
+   `atempo` keeps pitch; HeyGen's own dynamic duration is ±20 %). Speech is never slowed down.
+3. **Pauses**: overflow ripples into the gap before the next line (`min_gap` stays).
+4. **Video retime**: each shot's rate = orig/new, bounded by policy:
+   - no lip-sync: `[timing.min_video_speed=0.94, timing.max_video_speed=1.08]` — at most 6 % slow-mo,
+     which stays below the lip-sync error threshold on a talking head;
+   - lip-sync enabled (`lipsync.enabled: true`): `[timing.lipsync_min_video_speed=0.88, 1.12]` — the
+     mouth is re-rendered, so the reel may stretch up to ~12 % (a 36 s reel → 40 s) without looking
+     slow;
+   - a shot outside the band is flagged `video_too_slow` / `video_too_fast` and the render QA warns
+     explicitly ("slowed below 94 % — tighten translation or enable lip-sync") — never silent.
+5. **Flag `needs_rewrite`** for lines that still overflow; the render QA counts them.
+
+This keeps the promise "a 36 s reel can stretch to 40 s if needed" while making sure the common case
+(the 18 % overflow of the client reel) is absorbed by shorter translation + faster speech, so the
+picture stays at natural speed.
+
+## 8. Audio chain ("smooth like butter")
+
+- TTS at native rate (VoxCPM2 48 kHz); per-line atempo only when the solver asks (≤ 10 %).
+- Mix bus: dub lines on the new timeline + bed (music/SFX, original voices removed) per-shot retimed.
+- **Ducking**: the bed is attenuated by `render.duck_db` (6 dB) while a dub line is speaking, with
+  ~30 ms attack / ~250 ms release — music sits under the voice and comes back in pauses.
+- **Loudness**: two-pass EBU R128 via ffmpeg `loudnorm` (`render.loudnorm: true`,
+  `render.loudness_lufs: -14.0`, `render.true_peak_db: -1.5`) with `linear=true` (no pumping), applied to
+  the final dub mix; falls back to the raw mix if ffmpeg fails.
+- Optional (roadmap): DeepFilterNet3 on clone references, Mel-Band RoFormer stems, per-line loudness
+  match before the bus.
+
+## 9. Lip-sync (the HeyGen differentiator, opt-in)
+
+- `lipsync.enabled: false` by default (needs a GPU ≥ 8 GB and a model download).
+- `lipsync.command`: argv template with `{video}`, `{audio}`, `{out}`, `{workdir}` placeholders — works
+  with any local tool (MuseTalk inference script, LatentSync `inference.sh`, a custom wrapper).
+- Runs inside `run_render` after mux and before subtitle burn; a missing/failing tool never fails the
+  job (keeps the non-lip-synced final, QA records `lipsync.applied=false` + warning).
+- Recommended defaults: MuseTalk 1.5 (MIT, ~4–7 GB, real-time) for 8–16 GB; LatentSync 1.6 (18 GB) for
+  24 GB; only on shots with a visible face and only for the speaking person's turns (roadmap: face
+  boxes per shot to mask non-speaking mouths).
+- Because lips are re-rendered, the solver unlocks a larger video stretch band (0.88–1.12) when
+  lip-sync is on.
+
+## 10. QA gates & "better than HeyGen" proof
+
+Already in the render QA block: dubbed/silent lines, translate_failed, same_as_source, tts_failed,
+bed used/requested, duration drift > 0.5 s, bed dropped. Added in this pass: slow-shot warnings,
+lipsync applied, loudness measurement.
+
+Roadmap (Phase 2/3): round-trip ASR WER on the dubbed audio vs the translation (Qwen3-ASR or Whisper),
+speaker-similarity cosine between clone reference and TTS output, loudness LUFS/true-peak in the QA
+block, lip-sync SyncNet score. Proof protocol for the client: same reel, 5-point listener preference
+(naturalness, similarity, background, timing) + objective metrics above.
+
+## 11. Roadmap
+
+| Phase | Content | Status |
+|---|---|---|
+| P0 | Bed fix (`no_vocals` KeyError), `-t` retime fix, clean refs, speaker-true transcript | shipped (`c7eb971`) |
+| P1 | Timing policy v2, shrink pass, ducking + R128 loudness, hardware tiers, Chatterbox backend, lip-sync adapter, QA warnings | **this pass** |
+| P2 | MuseTalk/LatentSync turn-aware integration with face detection; Mel-Band RoFormer stems; DeepFilterNet3 refs; round-trip ASR QA + take selection | roadmap |
+| P3 | VoxCPM2 pace/style instructions per line, speaker-bank quality scoring, multi-take selection, LUFS/lip-sync metrics in QA | roadmap |
+
+## 12. Blueprint review (validation pass)
+
+Checked before wiring:
+
+- **Feasibility on 6–16 GB**: every tier's models fit *one at a time* (stage sequencing + VRAM release
+  already in `pipeline.py`); 6 GB uses Chatterbox (2–4 GB) or CPU VoxCPM2; 8 GB runs VoxCPM2 at the
+  edge (documented: close other GPU apps) or Chatterbox; lip-sync only where VRAM allows.
+- **Kaggle budget** (T4/P100 16 GB): whisper-turbo ~1.6–3 GB, Hy-MT3-7B Q4 ~7 GB, VoxCPM2 ~8 GB,
+  Demucs ~2.6–6 GB, MuseTalk ~4–7 GB — all fit sequentially; model downloads ~15 GB total (Demucs 0.3,
+  Whisper 1.5, Hy-MT3 5.2, VoxCPM2 5.0, MuseTalk 4) — fits the ~20 GB working budget, keep lip-sync off
+  by default to stay fast.
+- **Licenses**: defaults MIT/Apache-2.0 only (VoxCPM2 Apache, Chatterbox MIT, Hy-MT3 Apache, Whisper MIT,
+  Demucs MIT, MuseTalk MIT, LatentSync Apache, DeepFilterNet3 MIT/Apache). Non-commercial weights are
+  not defaults (Wav2Lip, Sonic, Fish S2, XTTS, F5 base). Chatterbox outputs carry a PerTh watermark.
+- **Failure modes**: no lip-sync tool → keep video + QA warning; loudnorm failure → raw mix; Demucs
+  failure → voices only; clone failure → CPU retry → Edge draft; TTS 0/N → job stops (fail-closed).
+- **Regression risk**: existing 430 tests were checked; only 6 asserted the old defaults and were updated
+  to the new intent: 3 per-shot bed-retiming tests (they assert absolute bed RMS, so they run with
+  `render.loudnorm: false`; EBU R128 re-gains the whole mix) and 3 hardware-profile tests (6 GB NVIDIA
+  and 6 GB Apple now pick `chatterbox` on the GPU; the CPU-RAM VoxCPM2 path is asserted on a 4 GB card,
+  where Chatterbox does not fit). `max_audio_stretch` 0.05 → 0.10, `min/max_video_speed` 0.90/1.12 →
+  0.94/1.08, `over_budget` threshold 1.35× → `max_chars`; 39 new tests cover every new behaviour
+  (469 total, all green, plus `compileall` and `smoke_render.py`).
+- **Gap found & fixed in review**: (1) the solver's rate band only flags, so the QA must *warn* when a
+  shot is slowed beyond the band — added to `run_render`; (2) `over_budget` at 1.35× let 18 % overflows
+  pass unflagged — tightened; (3) loudnorm on the dub mix must run after ducking and before writing the
+  wav, not on the muxed mp4 — ordered in `build_audio`.
+
+## 13. What shipped in this pass (code map)
+
+- `duborchestra/config.py`: `timing.max_audio_stretch: 0.10`, `timing.min_video_speed: 0.94`,
+  `timing.max_video_speed: 1.08`, `timing.lipsync_min_video_speed: 0.88`,
+  `timing.lipsync_max_video_speed: 1.12`, `render.duck_db: 6.0`, `render.loudnorm: true`,
+  `render.loudness_lufs: -14.0`, `render.true_peak_db: -1.5`, `lipsync.enabled: false`,
+  `lipsync.command: []`, `lipsync.timeout: 3600`, `tts.chatterbox_model`, `tts.exaggeration`,
+  `tts.cfg_weight`.
+- `duborchestra/stages/align.py`: lip-sync-aware speed band, summary `slow_shots`/`fast_shots`.
+- `duborchestra/stages/translate.py`: shrink pass for over-budget dub lines, tighter `over_budget`.
+- `duborchestra/stages/render.py`: bed ducking, two-pass R128 loudnorm, QA warnings (slow shots,
+  needs_rewrite, loudness, lip-sync), lip-sync hook.
+- `duborchestra/stages/lipsync.py`: external command adapter.
+- `duborchestra/stages/tts.py`: `ChatterboxBackend` (low-VRAM tier) + `make_backend` dispatch.
+- `duborchestra/hardware.py`: `tier_for()` + `TIER_PLANS` + `stage_plan()`, `tier` + per-stage `plan`
+  in the `resolve()` profile, `describe` shows `tier=`, 6 GB cards auto-select Chatterbox on the GPU
+  (CPU-RAM VoxCPM2 only below 5 GB VRAM, Edge when RAM is short or the language has no clone).
+- `duborchestra/deps.py`: `chatterbox` specs for the chatterbox TTS backend.
+- `tests/`: `test_blueprint_tiers.py` (12 tests) + `test_blueprint_audio.py` (23 tests) + 4 new solver /
+  translate tests in `test_core.py`; 6 existing tests updated to the new defaults (see §12). Full suite:
+  **469 tests OK** (2 skipped), `python -m compileall duborchestra` clean, `tests/smoke_render.py` OK.
+  README + `config.example.yaml` updated; `config.example.yaml` matches `DEFAULTS` key-for-key.
+
+**Known limits of this pass (deliberate, for the next pass):** lip-sync is an adapter only (no bundled
+model); Mel-Band RoFormer, DeepFilterNet3 denoise, Maya 2 Native and Hy-MT3-30B tier tests are roadmap;
+translation still has no tone/context prompt (same as HeyGen); Chatterbox output carries the PerTh
+watermark; the shrink pass costs one extra LLM call per over-budget line.

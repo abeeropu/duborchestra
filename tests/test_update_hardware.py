@@ -71,9 +71,11 @@ class TestHardwareProfile(unittest.TestCase):
 
     def test_nvidia_6gb_partial_llm(self):
         p = hardware.resolve(Config(), _info("nvidia", 6.0, cc="7.5", tdev="cuda", build="cuda", llama=True))
-        # 6 GB < 7.5 GB: the clone does not fit on the card -> it runs on the CPU in system RAM (16 GB here)
-        self.assertEqual((p["tts_backend"], p["tts_device"]), ("voxcpm", "cpu"))
-        self.assertIn("tts=voxcpm(cpu-ram)", hardware.describe(p))
+        # 6 GB < 7.5 GB: VoxCPM2 does not fit on the card -> the 0.5B Chatterbox clone (~2-4 GB) runs
+        # on the GPU instead of falling back to a slow CPU clone or the Edge draft
+        self.assertEqual((p["tts_backend"], p["tts_device"]), ("chatterbox", "cuda"))
+        self.assertIn("tts=chatterbox", hardware.describe(p))
+        self.assertEqual(p["tier"], "6g")
         self.assertEqual(p["asr_compute_type"], "float16")
         self.assertGreater(p["llm_gpu_layers"], 15)         # partial offload (~24 of 28 blocks)
         self.assertLess(p["llm_gpu_layers"], 28)
@@ -94,16 +96,20 @@ class TestHardwareProfile(unittest.TestCase):
         self.assertEqual(p["llm_gpu_layers"], 0)            # < llm_min_layers -> not worth offloading
 
     def test_clone_in_system_ram_when_gpu_is_too_small(self):
-        # 6 GB card + 16 GB RAM: clone on the CPU (weights in RAM) instead of Edge draft
-        p = hardware.resolve(Config(), _info("nvidia", 6.0, cc="7.5", tdev="cuda", build="cuda", llama=True, ram=16.0))
+        # 4 GB card (< 5 GB for Chatterbox) + 16 GB RAM: the VoxCPM2 clone runs on the CPU in system RAM
+        p = hardware.resolve(Config(), _info("nvidia", 4.0, cc="7.5", tdev="cuda", build="cuda", llama=True, ram=16.0))
         self.assertEqual((p["tts_backend"], p["tts_device"]), ("voxcpm", "cpu"))
+        self.assertIn("tts=voxcpm(cpu-ram)", hardware.describe(p))
         # not enough system RAM for the CPU clone -> Edge draft
-        p2 = hardware.resolve(Config(), _info("nvidia", 6.0, cc="7.5", tdev="cuda", build="cuda", llama=True, ram=8.0))
+        p2 = hardware.resolve(Config(), _info("nvidia", 4.0, cc="7.5", tdev="cuda", build="cuda", llama=True, ram=8.0))
         self.assertEqual(p2["tts_backend"], "edge")
-        # opted out -> Edge draft even with plenty of RAM
+        # opted out of the slow CPU clone -> Edge draft (Chatterbox still needs >= 5 GB of VRAM)
         p3 = hardware.resolve(Config({"tts": {"cpu_clone": False}}),
-                              _info("nvidia", 6.0, cc="7.5", tdev="cuda", build="cuda", llama=True, ram=32.0))
+                              _info("nvidia", 4.0, cc="7.5", tdev="cuda", build="cuda", llama=True, ram=32.0))
         self.assertEqual(p3["tts_backend"], "edge")
+        # 6 GB card: Chatterbox fits the GPU, so neither the CPU clone nor Edge is needed
+        p3b = hardware.resolve(Config(), _info("nvidia", 6.0, cc="7.5", tdev="cuda", build="cuda", llama=True, ram=8.0))
+        self.assertEqual((p3b["tts_backend"], p3b["tts_device"]), ("chatterbox", "cuda"))
         # big GPU always clones on the card, never on the CPU
         p4 = hardware.resolve(Config(), _info("nvidia", 12.0, cc="8.6", tdev="cuda", build="cuda", llama=True, ram=32.0))
         self.assertEqual((p4["tts_backend"], p4["tts_device"]), ("voxcpm", "cuda"))
@@ -111,7 +117,7 @@ class TestHardwareProfile(unittest.TestCase):
         self.assertEqual(hardware.resolve(Config(), _info(ram=32.0))["tts_backend"], "edge")
         p6 = hardware.resolve(Config({"tts": {"device": "cpu"}}), _info(ram=32.0))
         self.assertEqual((p6["tts_backend"], p6["tts_device"]), ("voxcpm", "cpu"))
-        # Bengali has no VoxCPM2 voice -> never cloned, not even in RAM
+        # Bengali has no VoxCPM2 voice -> never cloned, not even in RAM or with Chatterbox
         p7 = hardware.resolve(Config({"target_lang": "bn"}),
                               _info("nvidia", 6.0, cc="7.5", tdev="cuda", build="cuda", llama=True, ram=32.0))
         self.assertEqual(p7["tts_backend"], "edge")
@@ -159,7 +165,8 @@ class TestHardwareProfile(unittest.TestCase):
 
     def test_apple_mps_small_memory(self):
         p = hardware.resolve(Config(), _info("apple", 6.0, llama=True, ram=6.0))
-        self.assertEqual((p["device"], p["diarize_device"], p["tts_backend"]), ("mps", "mps", "edge"))
+        # 6 GB unified memory: VoxCPM2 (8 GB) does not fit, the 0.5B Chatterbox clone does
+        self.assertEqual((p["device"], p["diarize_device"], p["tts_backend"]), ("mps", "mps", "chatterbox"))
 
     def test_auto_cpu_only(self):
         p = hardware.resolve(Config(), _info())

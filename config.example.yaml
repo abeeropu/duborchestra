@@ -9,7 +9,7 @@ workdir: work
 hardware:
   min_vram_asr_fp16_gb: 4.0  # below this VRAM, GPU ASR uses int8_float16
   min_vram_diarize_gb: 3.0   # below this memory, diarization stays on CPU
-  min_vram_clone_gb: 7.5     # below this memory, the clone does not fit on the GPU (see tts.cpu_clone)
+  min_vram_clone_gb: 7.5     # below this memory VoxCPM2 does not fit on the GPU (6 GB cards -> tts Chatterbox, see tts.backend)
   min_ram_clone_gb: 12.0     # system RAM needed to run the VoxCPM2 clone on the CPU (small-GPU fallback)
   min_vram_gpu_gb: 3.0       # below this, a GPU is not worth the automatic 2.5 GB PyTorch download
   llm_layers: 28             # Hy-MT3-7B blocks (partial GPU offload: as many as fit in VRAM)
@@ -46,6 +46,8 @@ diarize:
   nemotron_threshold: 0.5  # speech/silence probability threshold
   nemotron_threads: 4      # ONNX Runtime threads
   sherpa_model_dir: null   # token-free fallback backend models dir (null -> <home>/models/sherpa; auto-downloaded)
+  sherpa_seg_model: null   # optional local ONNX path override for the segmentation model
+  sherpa_embed_model: null # optional local ONNX path override for the speaker embedding model
   sherpa_embedding: nemo_en_titanet_small   # or 3dspeaker_eres2net_zh_en
   sherpa_threshold: 0.5    # clustering distance threshold (lower -> more speakers)
   sherpa_min_duration_on: 0.3
@@ -76,7 +78,7 @@ translate:
   keep_latin: "proper nouns, brand names, English tech terms"
 
 tts:
-  backend: auto             # auto -> voxcpm (clone) on GPU, or on CPU/RAM when the GPU is too small | voxcpm | edge
+  backend: auto             # auto -> voxcpm on the GPU (>= 7.5 GB) | chatterbox on 5-7.5 GB cards | voxcpm in RAM | edge; voxcpm | chatterbox | edge
   device: auto              # auto -> GPU for the clone; "cpu" -> force the clone into system RAM (slow, keeps the voice)
   cpu_clone: true           # GPU below min_vram_clone_gb but RAM >= min_ram_clone_gb -> clone on CPU instead of edge draft
   fallback_to_edge: true    # if the clone cannot start on the GPU or on the CPU, drop back to edge draft
@@ -84,6 +86,9 @@ tts:
   cfg_value: 2.0
   inference_timesteps: 10
   seed: 42
+  chatterbox_model: ResembleAI/chatterbox   # low-VRAM clone (MIT, 0.5B, 23 languages incl. Hindi, ~2-4 GB)
+  exaggeration: 0.5         # Chatterbox emotion / expressiveness (0 = flat, 1 = dramatic)
+  cfg_weight: 0.5           # Chatterbox pacing hint (lower = slower, more deliberate speech)
   ref_min_seconds: 8        # auto-extracted speaker reference clip window
   ref_max_seconds: 20
   clean_refs: true          # cut voice-reference clips from Demucs-isolated speech (cleaner clone) when available
@@ -97,9 +102,11 @@ shots:
 
 timing:
   min_gap: 0.12             # minimum silence between lines (s)
-  max_audio_stretch: 0.05   # never speed TTS audio more than +5%
-  max_video_speed: 1.12     # never speed video above 1.12x
-  min_video_speed: 0.90     # never slow video below 0.90x (flag for QA instead)
+  max_audio_stretch: 0.10   # speech pacing first: TTS audio may be sped up by at most +10%
+  max_video_speed: 1.08     # without lip-sync a talking shot is never sped up above 1.08x
+  min_video_speed: 0.94     # without lip-sync a talking shot is never slowed below 0.94x (slower -> flagged for QA)
+  lipsync_min_video_speed: 0.88   # with lipsync.enabled the mouth is re-rendered, so the shot may bend further
+  lipsync_max_video_speed: 1.12
 
 render:
   fps: null                 # null = keep source fps
@@ -109,8 +116,19 @@ render:
   bed_model: auto           # auto -> htdemucs_ft on a CUDA GPU, htdemucs on CPU; or a Demucs model name
   bed_device: auto          # auto | cpu | cuda (Demucs)
   bed_volume: 0.45          # music bed gain under the dub
+  duck_db: 6.0              # sidechain ducking: the bed dips this many dB under each dub line (0 = off)
+  loudnorm: true            # two-pass EBU R128 loudness normalisation of the final mix (ffmpeg loudnorm, linear)
+  loudness_lufs: -14.0      # target integrated loudness (-14 social/reels, -16 podcast, -23 broadcast)
+  true_peak_db: -1.5        # true-peak ceiling (dBTP)
   audio_sr: 48000
   burn_subtitles: false
+
+lipsync:
+  enabled: false            # re-render the speaker's mouth to the dub audio (off by default; needs a real GPU)
+  command: []               # argv template of your local tool; placeholders {video} {audio} {out} {workdir}
+                            # e.g. ["python", "MuseTalk/scripts/inference.py", "--video", "{video}", "--audio", "{audio}", "--out", "{out}"]
+                            # the tool must write the lip-synced mp4 to {out}; failures never fail the job
+  timeout: 3600             # seconds before the lip-sync tool is abandoned (the plain video is kept)
 
 chunk:
   enabled: true             # long videos: split into pieces, dub each, stitch back into one file

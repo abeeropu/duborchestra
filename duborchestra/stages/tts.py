@@ -244,6 +244,59 @@ class EdgeBackend:
         _run_async(edge_tts.Communicate(text, voice).save(str(out_path)))
 
 
+class ChatterboxBackend:
+    """Chatterbox Multilingual (Resemble AI, MIT, 0.5B, 23 languages incl. Hindi): the low-VRAM clone.
+
+    ~2-4 GB VRAM (fits a 6 GB card, where VoxCPM2's ~8 GB does not): zero-shot clone from a reference
+    clip, emotion via `exaggeration`, pacing hint via `cfg_weight`; the timing solver's atempo handles
+    the rest of the speaking rate. Outputs carry the PerTh watermark.
+    """
+
+    def __init__(self, cfg):
+        import torch
+        from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+
+        self.cfg = cfg
+        dev = str(cfg.get("tts.device", "auto") or "auto").strip().lower()
+        if dev in ("", "auto"):
+            dev = str(cfg.get("device", "cpu") or "cpu").strip().lower()
+        if dev.startswith("cuda") and torch.cuda.is_available():
+            self.device = "cuda"
+        elif dev == "mps":
+            self.device = "mps"
+        else:
+            self.device = "cpu"
+        model = cfg.get("tts.chatterbox_model", "ResembleAI/chatterbox")
+        try:
+            self.model = ChatterboxMultilingualTTS.from_pretrained(device=self.device)
+        except TypeError:                       # older signature takes the repo id positionally
+            self.model = ChatterboxMultilingualTTS.from_pretrained(model, device=self.device)
+        self.sr = int(getattr(self.model, "sr", 24000))
+
+    def synth(self, text: str, out_path: Path, ref: dict | None = None) -> None:
+        import numpy as np
+        import soundfile as sf
+
+        c = self.cfg
+        target = str(c.get("target_lang", "hi") or "hi").strip().lower()
+        kw = dict(language_id=target,
+                  exaggeration=float(c.get("tts.exaggeration", 0.5)),
+                  cfg_weight=float(c.get("tts.cfg_weight", 0.5)))
+        if ref and ref.get("audio"):
+            kw["audio_prompt_path"] = ref["audio"]
+        try:
+            wav = self.model.generate(text, **kw)
+        except TypeError:                       # older builds: no cfg_weight / exaggeration kwargs
+            kw.pop("cfg_weight", None)
+            kw.pop("exaggeration", None)
+            wav = self.model.generate(text, **kw)
+        if hasattr(wav, "detach"):
+            wav = wav.detach().cpu().numpy()
+        arr = np.asarray(wav, dtype=np.float32).reshape(-1)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(out_path), arr, self.sr)
+
+
 def _cfg_with(cfg, path: str, value):
     """Shallow copy of cfg with one dot-path changed (works for Config and dict-like test doubles)."""
     import copy
@@ -259,6 +312,8 @@ def make_backend(cfg):
         backend = "voxcpm"
     if backend == "voxcpm":
         return VoxCPMBackend(cfg)
+    if backend == "chatterbox":
+        return ChatterboxBackend(cfg)
     if backend == "edge":
         return EdgeBackend(cfg)
     raise ValueError(f"unknown tts backend: {backend}")

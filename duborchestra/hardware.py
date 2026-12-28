@@ -294,6 +294,47 @@ def _llm_layers_for(cfg, mem: float) -> int:
     return min(n, total - 1)
 
 
+def tier_for(vram_gb: float, vendor: str = "none") -> str:
+    """VRAM tier bucket: cpu | 6g | 8g | 12g | 16g | 24g (Apple unified memory counts as VRAM)."""
+    v = float(vram_gb or 0.0)
+    if vendor == "none" or v <= 0.0:
+        return "cpu"
+    if v >= 20.0:
+        return "24g"
+    if v >= 14.0:
+        return "16g"
+    if v >= 10.0:
+        return "12g"
+    if v >= 7.0:
+        return "8g"
+    if v >= 4.5:
+        return "6g"
+    return "cpu"
+
+
+# What each VRAM tier runs (one model at a time; stages free VRAM in between). See docs/BLUEPRINT.md.
+TIER_PLANS: dict[str, dict] = {
+    "cpu": {"asr": "large-v3-turbo/int8", "translate": "Hy-MT3-1.8B Q4_K_M (or 7B partial offload)",
+            "tts": "voxcpm on CPU when RAM >= 12 GB, else edge draft", "lipsync": "", "bed": "htdemucs (CPU)"},
+    "6g": {"asr": "large-v3-turbo/int8", "translate": "Hy-MT3-1.8B Q4_K_M (or 7B partial offload)",
+           "tts": "chatterbox (0.5B, ~2-4 GB) or voxcpm on CPU RAM", "lipsync": "", "bed": "htdemucs"},
+    "8g": {"asr": "large-v3-turbo/fp16", "translate": "Hy-MT3-7B Q4_K_M (~7 GB @ 8K)",
+           "tts": "voxcpm (borderline) or chatterbox", "lipsync": "musetalk-1.5 (fp16)", "bed": "htdemucs_ft"},
+    "12g": {"asr": "large-v3-turbo/fp16", "translate": "Hy-MT3-7B Q8_0 (~10.6 GB @ 8K)",
+            "tts": "voxcpm", "lipsync": "musetalk-1.5 / latentsync-1.5", "bed": "htdemucs_ft"},
+    "16g": {"asr": "large-v3-turbo/fp16", "translate": "Hy-MT3-7B Q8_0",
+            "tts": "voxcpm", "lipsync": "musetalk-1.5 (latentsync-1.6 needs 18 GB)", "bed": "htdemucs_ft"},
+    "24g": {"asr": "large-v3-turbo/fp16", "translate": "Hy-MT3-30B-A3B Q4_K_M (~21 GB)",
+            "tts": "voxcpm", "lipsync": "latentsync-1.6", "bed": "htdemucs_ft"},
+}
+
+
+def stage_plan(vram_gb: float, vendor: str = "none") -> dict:
+    """Per-stage recommendation for this machine's VRAM tier."""
+    tier = tier_for(vram_gb, vendor)
+    return dict(TIER_PLANS[tier], tier=tier, vram_gb=round(float(vram_gb or 0.0), 1))
+
+
 def resolve(cfg, info: dict | None = None) -> dict:
     """Resolve every `auto` hardware setting in cfg and return the per-stage plan.
 
@@ -356,11 +397,13 @@ def resolve(cfg, info: dict | None = None) -> dict:
             tts, tts_device = "voxcpm", device
         elif tts_dev_cfg == "cpu" and ram_clone:
             tts, tts_device = "voxcpm", "cpu"                  # explicit opt-in (e.g. CPU-only PC with lots of RAM)
+        elif device != "cpu" and mem >= 5.0 and clone_supported(target):
+            tts, tts_device = "chatterbox", device             # 6 GB class: the 0.5B clone fits the GPU
         elif device != "cpu" and ram_clone:
-            tts, tts_device = "voxcpm", "cpu"                  # GPU too small for the clone -> run it in system RAM
+            tts, tts_device = "voxcpm", "cpu"                  # GPU too small even for chatterbox -> system RAM
         else:
             tts, tts_device = "edge", ""
-    elif tts == "voxcpm":
+    elif tts in ("voxcpm", "chatterbox"):
         tts_device = "cpu" if tts_dev_cfg == "cpu" else device
     else:
         tts_device = ""
@@ -386,6 +429,7 @@ def resolve(cfg, info: dict | None = None) -> dict:
         vendor in ("nvidia", "amd", "intel") and device == "cpu" and gpu.get("driver_ok") and mem >= gpu_min
         and not cuda_build_unusable
     )
+    tier = tier_for(vram if vendor != "none" else 0.0, vendor)
     return {
         "device": device, "torch_build": ti.get("build", "cpu"),
         "asr_device": asr_dev, "asr_compute_type": asr_ct, "diarize_device": dia_dev,
@@ -397,6 +441,7 @@ def resolve(cfg, info: dict | None = None) -> dict:
         "torch": ti, "llama": llama, "needs_gpu_install": needs_gpu_install,
         "ram_gb": float(info.get("ram_gb") or 0.0), "cpu_count": int(info.get("cpu_count") or 1),
         "fallback": fallback, "info": info,
+        "tier": tier, "plan": dict(TIER_PLANS[tier], tier=tier, vram_gb=round(vram, 1)),
     }
 
 
@@ -412,7 +457,8 @@ def describe(p: dict) -> str:
     tts_txt = str(p["tts_backend"])
     if p.get("tts_device") == "cpu" and p.get("device") != "cpu":
         tts_txt += "(cpu-ram)"
-    s = (f"device={p['device']} [{gpu}] | asr={p['asr_device']}/{p['asr_compute_type']} | "
+    s = (f"device={p['device']} [{gpu}] | tier={p.get('tier', tier_for(p.get('vram_gb', 0.0), vendor))} | "
+         f"asr={p['asr_device']}/{p['asr_compute_type']} | "
          f"diarize={p['diarize_device']} | translate={p.get('llm_backend', 'cpu')} layers={p['llm_gpu_layers']} | "
          f"tts={tts_txt}")
     if p.get("fallback"):

@@ -89,7 +89,7 @@ DEFAULTS: dict = {
         "keep_latin": "proper nouns, brand names, English tech terms",
     },
     "tts": {
-        "backend": "auto",       # auto -> voxcpm (clone) on GPU, or on CPU/RAM when the GPU is too small | voxcpm | edge
+        "backend": "auto",       # auto -> voxcpm (clone) on GPU, or on CPU/RAM when the GPU is too small | voxcpm | chatterbox | edge
         "device": "auto",        # auto -> the GPU for the clone, "cpu" -> force the clone to run in system RAM (slow)
         "cpu_clone": True,       # GPU below min_vram_clone_gb but RAM >= min_ram_clone_gb -> clone on the CPU instead of edge draft
         "fallback_to_edge": True,  # if the clone cannot start on the GPU or on the CPU, drop back to edge draft
@@ -100,15 +100,20 @@ DEFAULTS: dict = {
         "ref_min_seconds": 8,
         "ref_max_seconds": 20,
         "clean_refs": True,      # cut the voice-reference clips from Demucs-isolated speech (cleaner clone) when available
+        "chatterbox_model": "ResembleAI/chatterbox",   # tts.backend: chatterbox (MIT, 0.5B, 23 languages incl. Hindi)
+        "exaggeration": 0.5,     # chatterbox emotion/intensity control (0.25-2.0; higher = more expressive, faster)
+        "cfg_weight": 0.5,       # chatterbox pacing guidance (lower = slower, more deliberate pacing)
         "edge_voices": ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"],   # fallback when the target has no locale map
         "edge_voices_by_lang": {},   # optional per-language override, e.g. {"bn": ["bn-IN-TanishaaNeural", "bn-IN-BashkarNeural"]}
     },
     "shots": {"detect": True, "min_shot_seconds": 0.6, "threshold": 27.0},
     "timing": {
         "min_gap": 0.12,
-        "max_audio_stretch": 0.05,
-        "max_video_speed": 1.12,
-        "min_video_speed": 0.90,
+        "max_audio_stretch": 0.10,      # speech pacing: TTS lines may be sped up to +10% (pitch preserved) before the picture moves
+        "max_video_speed": 1.08,        # video retime band without lip-sync: at most +8% / -6% keeps a talking head natural
+        "min_video_speed": 0.94,
+        "lipsync_min_video_speed": 0.88,   # lipsync.enabled: the mouth is re-rendered, so the reel may stretch to ~40 s from 36 s
+        "lipsync_max_video_speed": 1.12,
     },
     "render": {
         "fps": None,
@@ -118,8 +123,19 @@ DEFAULTS: dict = {
         "bed_model": "auto",       # auto -> htdemucs_ft on a GPU (best quality), htdemucs on CPU (4x faster) | htdemucs | htdemucs_ft
         "bed_device": "auto",      # auto -> CUDA when torch sees a GPU, else CPU
         "bed_volume": 0.45,
+        "duck_db": 6.0,            # music/SFX bed is ducked by this much (dB) while a dubbed line is speaking
+        "loudnorm": True,          # two-pass EBU R128 loudness normalisation of the final dub mix (linear, no pumping)
+        "loudness_lufs": -14.0,    # target integrated loudness (-14 social/reels, -16 podcast, -23 broadcast)
+        "true_peak_db": -1.5,      # true-peak ceiling (dBTP)
         "audio_sr": 48000,
         "burn_subtitles": False,
+    },
+    "lipsync": {
+        "enabled": False,          # opt-in: re-render the speaker's mouth to the dubbed audio (GPU >= 8 GB + a local tool)
+        # argv template; placeholders {video} {audio} {out} {workdir}. Example (MuseTalk 1.5):
+        # ["python", "-m", "musetalk.inference", "--video", "{video}", "--audio", "{audio}", "--out", "{out}"]
+        "command": [],
+        "timeout": 3600,
     },
     "chunk": {
         "enabled": True,               # long videos are split into pieces, dubbed, then stitched back

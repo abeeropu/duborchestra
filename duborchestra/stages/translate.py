@@ -71,6 +71,25 @@ def build_line_prompt(text: str, cfg) -> str:
             "translated result without any additional explanation:\n\n" + str(text))
 
 
+def build_shrink_prompt(source_text: str, draft: str, max_chars: int, cfg) -> str:
+    """Ask for a shorter version of an over-budget dub line: the voice stays natural, the line fits.
+
+    A shorter translation is the cheapest timing lever: every character removed here is time the timing
+    solver does not have to win back by speeding the voice up or slowing the picture down.
+    """
+    src = lang_name(cfg.get("source_lang", "tr"))
+    tgt = lang_name(cfg.get("target_lang", "hi"))
+    return (
+        f"The {tgt} translation below is too long for its time slot ({len(draft)} characters, "
+        f"must be at most {max_chars}). Rewrite it shorter in {tgt}, keeping the same meaning, tone and "
+        "natural spoken style; drop filler words and avoid repeating ideas. Output only the translation, "
+        "no explanation.\n\n"
+        f"Source ({src}): {source_text}\n"
+        f"Draft ({tgt}): {draft}\n"
+        f"Shorter {tgt} (max {max_chars} characters):"
+    )
+
+
 def clean_reply(text: str) -> str:
     """Plain-text translation from the model: strip code fences / 'Translation:' / wrapping quotes."""
     t = (text or "").strip()
@@ -236,8 +255,18 @@ def _translate_into(translator, lines: list[dict], cfg, key: str = "translation"
                 failed.append((int(ln["id"]), reason or "empty reply"))
                 text = ln["text"]
                 ln["flags"].append(f"{flag_prefix}translate_failed")
+            limit = int(ln.get("max_chars") or 0)
+            if text and not flag_prefix and limit > 0 and len(text) > limit:
+                # over budget: one shrink pass before the timing solver has to absorb the extra time
+                try:
+                    shorter = clean_reply(translator.chat(build_shrink_prompt(ln["text"], text, limit, cfg)))
+                except Exception as exc:  # noqa: BLE001 - the draft is still usable
+                    shorter = ""
+                    reason = f"{type(exc).__name__}: {exc}"
+                if shorter and len(shorter) < len(text) and shorter.casefold() != str(ln["text"]).strip().casefold():
+                    text = shorter
             ln[key] = text
-            if not flag_prefix and len(text) > ln["max_chars"] * 1.35:
+            if not flag_prefix and limit > 0 and len(text) > limit:
                 ln["flags"].append("over_budget")
             if not flag_prefix and text.strip().casefold() == str(ln["text"]).strip().casefold():
                 ln["flags"].append("same_as_source")     # translated text equals the source line: suspicious

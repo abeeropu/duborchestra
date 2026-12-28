@@ -27,11 +27,18 @@ def _shot_index(shot_starts: list[float], t: float) -> int:
     return max(0, min(k, len(shot_starts) - 1))
 
 
-def solve_timeline(lines: list[dict], shots: list[dict], timing: dict) -> dict:
+def solve_timeline(lines: list[dict], shots: list[dict], timing: dict, lipsync: bool = False) -> dict:
     min_gap = float(timing.get("min_gap", 0.12))
-    max_stretch = float(timing.get("max_audio_stretch", 0.05))
-    max_vspeed = float(timing.get("max_video_speed", 1.12))
-    min_vspeed = float(timing.get("min_video_speed", 0.90))
+    max_stretch = float(timing.get("max_audio_stretch", 0.10))
+    # The video bends to the voice, but a talking face only bends a little before its lips visibly
+    # disagree with the speech: without lip-sync the shot rate stays within ~[0.94, 1.08]; with
+    # lip-sync enabled the mouth is re-rendered, so the reel may stretch further (0.88 .. 1.12).
+    if lipsync:
+        max_vspeed = float(timing.get("lipsync_max_video_speed", 1.12))
+        min_vspeed = float(timing.get("lipsync_min_video_speed", 0.88))
+    else:
+        max_vspeed = float(timing.get("max_video_speed", 1.08))
+        min_vspeed = float(timing.get("min_video_speed", 0.94))
     eps = 1e-6
 
     lines = sorted((dict(ln) for ln in lines), key=lambda ln: (float(ln["start"]), int(ln.get("id", 0))))
@@ -143,13 +150,16 @@ def solve_timeline(lines: list[dict], shots: list[dict], timing: dict) -> dict:
 
     total_orig = float(shots[-1]["end"])
     total_new = float(out_shots[-1]["new_end"])
+    slow_shots = sum(1 for s in out_shots if "video_too_slow" in s["flags"])
+    fast_shots = sum(1 for s in out_shots if "video_too_fast" in s["flags"])
     summary = {
         "lines": len(out_lines),
         "pushed": sum(1 for x in out_lines if "pushed" in x["flags"]),
         "stretched": sum(1 for x in out_lines if "stretched" in x["flags"]),
-        "needs_review": sum(1 for x in out_lines if "needs_rewrite" in x["flags"])
-        + sum(1 for s in out_shots if "video_too_slow" in s["flags"] or "video_too_fast" in s["flags"]),
+        "needs_review": sum(1 for x in out_lines if "needs_rewrite" in x["flags"]) + slow_shots + fast_shots,
         "shots_retimed": sum(1 for s in out_shots if "retimed" in s["flags"]),
+        "slow_shots": slow_shots,
+        "fast_shots": fast_shots,
     }
     return {
         "lines": out_lines,

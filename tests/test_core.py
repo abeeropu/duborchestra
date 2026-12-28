@@ -96,6 +96,35 @@ class TestTimingSolver(unittest.TestCase):
         # 1 line flagged needs_rewrite + 1 shot flagged video_too_slow
         self.assertEqual(tl["summary"]["needs_review"], 2)
 
+    def test_default_band_is_tight_without_lipsync_and_wider_with_lipsync(self):
+        # Timing policy v2: speech pacing first (<= +10%), the picture bends only inside a natural band.
+        # One 10 s shot with an 11.5 s line: even after the +10% audio stretch the line overflows.
+        timing = {"min_gap": 0.12, "max_audio_stretch": 0.10}
+        lines = [line(0, "S0", 0.5, 10.0, 11.5)]
+        shots = [{"start": 0.0, "end": 10.0}]
+        plain = solve_timeline(lines, shots, timing)
+        s = plain["shots"][0]
+        self.assertAlmostEqual(plain["lines"][0]["audio_speed"], 1.10, places=3)
+        self.assertAlmostEqual(s["speed"], 0.903, places=2)          # 10 s -> ~11.07 s
+        self.assertIn("video_too_slow", s["flags"])                  # below the [0.94, 1.08] band
+        self.assertEqual(plain["summary"]["slow_shots"], 1)
+        self.assertEqual(plain["summary"]["fast_shots"], 0)
+        self.assertEqual(plain["summary"]["needs_review"], 2)        # needs_rewrite line + slow shot
+        # with lip-sync the mouth is re-rendered, so the same shot may stretch to 0.88 .. 1.12
+        lip = solve_timeline(lines, shots, timing, lipsync=True)
+        self.assertNotIn("video_too_slow", lip["shots"][0]["flags"])
+        self.assertEqual(lip["summary"]["slow_shots"], 0)
+        self.assertEqual(lip["summary"]["needs_review"], 1)          # only the needs_rewrite line
+        self.assertAlmostEqual(lip["shots"][0]["speed"], s["speed"], places=3)
+
+    def test_lipsync_band_and_stretch_are_configurable(self):
+        timing = {"min_gap": 0.12, "max_audio_stretch": 0.10, "lipsync_min_video_speed": 0.92}
+        tl = solve_timeline([line(0, "S0", 0.5, 10.0, 11.5)], [{"start": 0.0, "end": 10.0}], timing, lipsync=True)
+        self.assertIn("video_too_slow", tl["shots"][0]["flags"])     # 0.903 < 0.92
+        tight = {"min_gap": 0.12, "max_audio_stretch": 0.05}
+        tl2 = solve_timeline([line(0, "S0", 0.0, 4.0, 4.2)], [{"start": 0.0, "end": 4.0}], tight)
+        self.assertAlmostEqual(tl2["lines"][0]["audio_speed"], 1.05, places=3)
+
     def test_short_line_keeps_natural_pause(self):
         tl = solve_timeline([line(0, "S0", 1.0, 4.0, 1.0)], [{"start": 0, "end": 10}], TIMING)
         self.assertAlmostEqual(tl["lines"][0]["new_end"], 2.0, places=3)
@@ -181,6 +210,68 @@ class TestTranslateHelpers(unittest.TestCase):
         self.assertEqual(t.calls, 1)                       # one batch call, no per-line retries
         self.assertFalse(any(ln["flags"] for ln in lines))
         self.assertEqual(_items_from_output('[{"id": null, "text": "x"}, {"id": 2, "text": "ok"}]'), [(2, "ok")])
+
+    def test_over_budget_line_gets_one_shrink_pass(self):
+        from duborchestra.stages.translate import _translate_into
+
+        long_hi = "यह एक बहुत ही लंबा अनुवाद है जो समय सीमा से बाहर चला जाता है"
+        short_hi = "यह छोटा है"                      # 10 characters
+
+        class _T:
+            def __init__(self, shorter=short_hi):
+                self.prompts: list[str] = []
+                self.shorter = shorter
+
+            def chat(self, prompt):
+                self.prompts.append(prompt)
+                if "too long for its time slot" in prompt:
+                    return self.shorter
+                return json.dumps([{"id": 0, "text": long_hi}])
+
+        cfg = Config({"source_lang": "tr", "target_lang": "hi"})
+        lines = [{"id": 0, "start": 0.0, "end": 2.0, "text": "Merhaba", "flags": [], "max_chars": 10}]
+        t = _T()
+        _translate_into(t, lines, cfg)
+        self.assertEqual(lines[0]["translation"], short_hi)       # the shorter draft wins
+        self.assertEqual(len(t.prompts), 2)                       # batch call + exactly one shrink pass
+        self.assertIn("too long for its time slot", t.prompts[1])
+        self.assertIn("max 10 characters", t.prompts[1])
+        self.assertNotIn("over_budget", lines[0]["flags"])
+
+        # a "shorter" reply that is not shorter (or is the source text) is rejected -> draft kept + flag
+        lines2 = [{"id": 0, "start": 0.0, "end": 2.0, "text": "Merhaba", "flags": [], "max_chars": 10}]
+        _translate_into(_T(shorter="Merhaba"), lines2, cfg)
+        self.assertEqual(lines2[0]["translation"], long_hi)
+        self.assertIn("over_budget", lines2[0]["flags"])
+
+        # a failed shrink call never loses the draft
+        class _Boom(_T):
+            def chat(self, prompt):
+                self.prompts.append(prompt)
+                if "too long for its time slot" in prompt:
+                    raise RuntimeError("context overflow")
+                return json.dumps([{"id": 0, "text": long_hi}])
+
+        lines3 = [{"id": 0, "start": 0.0, "end": 2.0, "text": "Merhaba", "flags": [], "max_chars": 10}]
+        _translate_into(_Boom(), lines3, cfg)
+        self.assertEqual(lines3[0]["translation"], long_hi)
+        self.assertIn("over_budget", lines3[0]["flags"])
+
+    def test_over_budget_is_flagged_just_past_the_budget(self):
+        # Regression: the flag used to need > 1.35x the budget, so a 20% overflow reached the timing
+        # solver unflagged and ended up as slow motion. Anything past the budget is now flagged.
+        from duborchestra.stages.translate import _translate_into
+
+        class _T:
+            def chat(self, prompt):
+                if "too long for its time slot" in prompt:
+                    return "नमस्ते दोस्तों आज"            # still over budget after the shrink pass
+                return json.dumps([{"id": 0, "text": "नमस्ते दोस्तों आज"}])
+
+        cfg = Config({"source_lang": "tr", "target_lang": "hi"})
+        lines = [{"id": 0, "start": 0.0, "end": 2.0, "text": "Merhaba", "flags": [], "max_chars": 10}]
+        _translate_into(_T(), lines, cfg)
+        self.assertIn("over_budget", lines[0]["flags"])
 
 
 class TestGpuMemoryRelease(unittest.TestCase):

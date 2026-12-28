@@ -326,7 +326,9 @@ class TestPerShotBedRetiming(unittest.TestCase):
         self.work.mkdir()
         self.inp = self.base / "in.wav"
         _tone_input(self.inp, self.SR)
-        self.cfg = Config({"render": {"bed": "original", "bed_volume": 1.0, "audio_sr": self.SR}})
+        # loudnorm is off here: this class asserts absolute bed levels, and EBU R128 normalisation
+        # deliberately re-gains the whole mix (covered separately in test_blueprint_audio.py)
+        self.cfg = Config({"render": {"bed": "original", "bed_volume": 1.0, "audio_sr": self.SR, "loudnorm": False}})
         self.meta = {"has_audio": True, "duration": 4.0}
         self.hi = 0.5 / np.sqrt(2)      # RMS of the 0.5 tone
         self.lo = 0.15 / np.sqrt(2)     # RMS of the 0.15 tone

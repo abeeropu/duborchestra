@@ -106,6 +106,9 @@ def required(stages, cfg) -> list[tuple[str, str]]:
             if backend == "voxcpm":
                 out += [("voxcpm", "voxcpm"), ("soundfile", "soundfile"),
                         ("edge_tts", "edge-tts>=7.0")]      # draft voice + fallback_to_edge need it
+            elif backend == "chatterbox":
+                out += [("chatterbox", "chatterbox-tts"), ("soundfile", "soundfile"),
+                        ("edge_tts", "edge-tts>=7.0")]
             else:
                 out.append(("edge_tts", "edge-tts>=7.0"))
     seen: set[str] = set()

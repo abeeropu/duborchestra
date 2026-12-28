@@ -211,7 +211,8 @@ class Pipeline:
         ex = load_json(self.art("extract"))
         lines = load_json(self.art("tts"))
         shots = shots_stage.load_or_default_shots(self.workdir, float(ex["meta"]["duration"]))
-        timeline = align.solve_timeline(lines, shots, self.cfg.get("timing"))
+        timeline = align.solve_timeline(lines, shots, self.cfg.get("timing"),
+                                        lipsync=bool(self.cfg.get("lipsync.enabled", False)))
         save_json(self.art("align"), timeline)
         s = timeline.get("summary", {})
         self.log(

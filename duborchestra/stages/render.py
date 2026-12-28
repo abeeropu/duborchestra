@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -213,6 +215,90 @@ def _place_bed_per_shot(buf: np.ndarray, bed: np.ndarray, shots: list[dict], sr:
     return placed > 0
 
 
+def _duck_gain(lines: list[dict], n: int, sr: int, depth_db: float,
+               attack_ms: float = 40.0, release_ms: float = 280.0):
+    """Per-sample gain for the music/SFX bed: 1.0 in pauses, 10^(-depth_db/20) while a dub line speaks.
+
+    A linear attack ramp runs just before each line and a release ramp just after it, so the music
+    dips under the voice without clicking and comes back up in the gaps. None when ducking is off.
+    """
+    if depth_db <= 0 or n <= 0:
+        return None
+    depth = float(10.0 ** (-abs(depth_db) / 20.0))
+    duck = np.ones(n, dtype=np.float32)
+    att = max(1, int(round(attack_ms / 1000.0 * sr)))
+    rel = max(1, int(round(release_ms / 1000.0 * sr)))
+    for ln in lines:
+        if not ln.get("audio_path"):
+            continue
+        try:
+            a = int(round(float(ln.get("new_start", 0.0)) * sr))
+            b = int(round(float(ln.get("new_end", ln.get("new_start", 0.0))) * sr))
+        except (TypeError, ValueError):
+            continue
+        if b <= a:
+            continue
+        a0, b1 = max(0, a - att), min(n, b + rel)
+        if b1 <= a0:
+            continue
+        prof = np.full(b1 - a0, depth, dtype=np.float32)
+        if a > a0:
+            prof[: a - a0] = np.linspace(1.0, depth, a - a0, dtype=np.float32)
+        if b1 > b:
+            prof[b - a0:] = np.linspace(depth, 1.0, b1 - b, dtype=np.float32)
+        duck[a0:b1] = np.minimum(duck[a0:b1], prof)
+    return duck
+
+
+def _loudnorm_wav(wav: Path, cfg) -> dict | None:
+    """Two-pass EBU R128 loudness normalisation of a wav (ffmpeg loudnorm, linear=true, no pumping).
+
+    Pass 1 measures, pass 2 applies the measured values linearly; returns the measured stats or None
+    when ffmpeg/loudnorm is unavailable or the audio is silent (the mix is then left untouched).
+    """
+    target_i = float(cfg.get("render.loudness_lufs", -14.0))
+    tp = float(cfg.get("render.true_peak_db", -1.5))
+    sr = int(cfg.get("render.audio_sr", 48000))
+    ff = bin_path("ffmpeg")
+    base = f"loudnorm=I={target_i}:TP={tp}:LRA=11"
+    try:
+        r1 = subprocess.run([ff, "-hide_banner", "-nostats", "-i", str(wav), "-af", base + ":print_format=json",
+                             "-f", "null", "-"], capture_output=True, text=True)
+    except Exception:  # noqa: BLE001 - loudness is polish, never a job failure
+        return None
+    m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", (r1.stderr or "") + (r1.stdout or ""), re.S)
+    if not m:
+        return None
+    try:
+        st = json.loads(m.group(0))
+        measured = {k: float(st[k]) for k in ("input_i", "input_tp", "input_lra", "input_thresh")}
+        offset = float(st.get("target_offset", 0.0))
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+    if any(v != v or abs(v) == float("inf") for v in measured.values()):   # NaN / -inf (silent input)
+        return None
+    af = (f"{base}:measured_I={measured['input_i']}:measured_TP={measured['input_tp']}:"
+          f"measured_LRA={measured['input_lra']}:measured_thresh={measured['input_thresh']}:"
+          f"offset={offset}:linear=true")
+    tmp = wav.with_name(wav.stem + "_ln.wav")
+    try:
+        r2 = subprocess.run([ff, "-y", "-hide_banner", "-nostats", "-i", str(wav), "-af", af,
+                             "-ar", str(sr), "-c:a", "pcm_s16le", str(tmp)], capture_output=True, text=True)
+        if r2.returncode != 0 or not tmp.exists() or tmp.stat().st_size <= 44:
+            return None
+        tmp.replace(wav)
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+    return {"input_lufs": round(measured["input_i"], 2), "input_tp": round(measured["input_tp"], 2),
+            "target_lufs": target_i, "target_tp": tp}
+
+
 def build_audio(
     input_path: str | Path,
     meta: dict,
@@ -224,10 +310,11 @@ def build_audio(
     shots: list[dict] | None = None,
     info: dict | None = None,
 ) -> Path:
-    """Assemble the dub track on the new timeline: lines + (optional) music bed.
+    """Assemble the dub track on the new timeline: lines + (optional, ducked) music bed, then loudness.
 
     `info` (optional dict) is filled with what actually went into the mix:
-    {"bed": "none"|"original"|"separated", "bed_requested": ..., "bed_fallback": bool}.
+    {"bed": "none"|"original"|"separated", "bed_requested": ..., "bed_fallback": bool,
+     "duck_db": float, "loudness": {...} | None}.
     """
     sr = int(cfg.get("render.audio_sr", 48000))
     total_samples = int(round(total_new * sr))
@@ -250,6 +337,8 @@ def build_audio(
     bed_mode = str(cfg.get("render.bed", "separated") or "none").strip().lower()
     bed_used = "none"
     bed_fallback = False
+    duck_db = float(cfg.get("render.duck_db", 6.0) or 0.0)
+    duck_used = False
     if bed_mode in ("original", "demucs", "separated") and meta.get("has_audio") and total_new > 0:
         orig_total = float(meta.get("duration") or 0.0)
         bed_src: str | Path = input_path
@@ -272,23 +361,26 @@ def build_audio(
         if bed_src is not None:
             gain = float(cfg.get("render.bed_volume", 0.45))
             bed = decode_audio(bed_src, sr=sr)
+            bed_buf = np.zeros_like(buf)              # mixed in after ducking so only the bed is ducked
             placed = False
             if shots:
                 try:
-                    placed = _place_bed_per_shot(buf, bed, shots, sr, gain)
+                    placed = _place_bed_per_shot(bed_buf, bed, shots, sr, gain)
                 except Exception as exc:  # noqa: BLE001 - any ffmpeg hiccup -> global retime below
                     print(f"[render] per-shot bed retime failed ({type(exc).__name__}: {exc}); using a single global retime")
                     placed = False
             if not placed:
+                bed_buf[:] = 0.0
                 rate = (orig_total / total_new) if orig_total > 0 else 1.0
                 af = f"atempo={rate:.6f}" if abs(rate - 1.0) > 1e-4 and 0.5 <= rate <= 2.0 else None
                 bed_g = decode_audio(bed_src, sr=sr, af=af)
-                m = min(len(buf), len(bed_g))
-                buf[:m] += bed_g[:m] * gain
-
-    if info is not None:
-        info.update({"bed": bed_used, "bed_requested": bed_mode, "bed_fallback": bed_fallback,
-                     "dubbed_lines": dubbed_lines})
+                m = min(len(bed_buf), len(bed_g))
+                bed_buf[:m] += bed_g[:m] * gain
+            duck = _duck_gain(lines, len(bed_buf), sr, duck_db) if bed_used != "none" else None
+            if duck is not None:
+                bed_buf *= duck
+                duck_used = True
+            buf += bed_buf
 
     peak = float(np.max(np.abs(buf))) if buf.size else 1.0
     if peak > 1.0:
@@ -296,6 +388,16 @@ def build_audio(
 
     out_wav = out_dir / "dub_audio.wav"
     write_wav(buf[:total_samples], sr, out_wav)
+    loud = None
+    if bool(cfg.get("render.loudnorm", True)):
+        loud = _loudnorm_wav(out_wav, cfg)
+        if loud is None:
+            print("[render] loudness normalisation skipped (ffmpeg loudnorm unavailable or silent mix)")
+
+    if info is not None:
+        info.update({"bed": bed_used, "bed_requested": bed_mode, "bed_fallback": bed_fallback,
+                     "dubbed_lines": dubbed_lines, "duck_db": duck_db if duck_used else 0.0,
+                     "loudness": loud})
     return out_wav
 
 
@@ -334,6 +436,12 @@ def run_render(
 
     final = out_dir / "final.mp4"
     mux(video, audio, final)
+    # optional lip-sync (re-renders the mouth to the dub audio) runs on the muxed video, before the
+    # subtitles are burned in, so captions stay crisp; a failure keeps the non-lip-synced video
+    from . import lipsync as lipsync_stage
+    lip = lipsync_stage.run_lipsync(final, audio, out_dir, workdir, cfg)
+    if lip.get("applied"):
+        Path(lip["video"]).replace(final)
     srt_path = out_dir / "dub.srt"
 
     # subtitles: none | english | target (dub language) | source (original language)
@@ -381,6 +489,10 @@ def run_render(
     n_tr_failed = sum(1 for f in all_flags if str(f).endswith("translate_failed"))
     n_tts_failed = sum(1 for f in all_flags if f == "tts_failed")
     n_same = sum(1 for f in all_flags if f == "same_as_source")
+    n_rewrite = sum(1 for f in all_flags if f == "needs_rewrite")
+    shots_rep = timeline.get("shots") or []
+    slow_shots = sum(1 for s in shots_rep if "video_too_slow" in (s.get("flags") or []))
+    fast_shots = sum(1 for s in shots_rep if "video_too_fast" in (s.get("flags") or []))
     if n_tr_failed:
         qa_warnings.append(f"{n_tr_failed} line(s) kept the source-language text (translation failed)")
     if n_same:
@@ -389,8 +501,19 @@ def run_render(
         qa_warnings.append(f"{n_tts_failed} line(s) failed in TTS")
     if silent:
         qa_warnings.append(f"{silent} of {len(lines)} line(s) have no dubbed audio (silent gaps)")
+    if slow_shots:
+        qa_warnings.append(
+            f"{slow_shots} shot(s) had to be slowed below the natural band (slow-motion look) - "
+            "tighten the translation or enable lip-sync"
+        )
+    if fast_shots:
+        qa_warnings.append(f"{fast_shots} shot(s) had to be sped up above the natural band")
+    if n_rewrite:
+        qa_warnings.append(f"{n_rewrite} line(s) still overflow their slot (needs_rewrite)")
     if mix_info.get("bed_fallback"):
         qa_warnings.append("vocal separation failed: the music bed was dropped (dubbed voices only)")
+    if bool(cfg.get("lipsync.enabled", False)) and not lip.get("applied"):
+        qa_warnings.append(f"lip-sync was requested but not applied ({lip.get('reason') or 'unknown reason'})")
     final_duration = probe(final).get("duration")
     total_new = float(timeline.get("total_new") or 0.0)
     if final_duration and total_new > 0 and abs(float(final_duration) - total_new) > 0.5:
@@ -399,6 +522,8 @@ def run_render(
             f"rendered video is {float(final_duration):.2f}s but the dub timeline is {total_new:.2f}s - "
             "audio and video may drift out of sync"
         )
+    lip_info = {"enabled": bool(cfg.get("lipsync.enabled", False)), "applied": bool(lip.get("applied")),
+                "backend": lip.get("backend", ""), "reason": lip.get("reason", "")}
     qa = {
         "ok": not qa_warnings,
         "lines": len(lines),
@@ -408,9 +533,15 @@ def run_render(
         "same_as_source": n_same,
         "tts_failed": n_tts_failed,
         "no_audio": sum(1 for f in all_flags if f == "no_audio"),
+        "needs_rewrite": n_rewrite,
+        "slow_shots": slow_shots,
+        "fast_shots": fast_shots,
         "dubbed_seconds": round(sum(float(ln.get("audio_dur") or 0.0) for ln in voiced), 2),
         "bed": mix_info.get("bed", "none"),
         "bed_requested": mix_info.get("bed_requested", str(cfg.get("render.bed", "separated"))),
+        "duck_db": mix_info.get("duck_db", 0.0),
+        "loudness": mix_info.get("loudness"),
+        "lipsync": lip_info,
         "warnings": qa_warnings,
     }
     report = {
@@ -419,6 +550,7 @@ def run_render(
         "total_new": timeline.get("total_new"),
         "final_duration": final_duration,
         "background": str(cfg.get("render.bed", "separated")),
+        "lipsync": lip_info,
         "qa": qa,
         "subtitles": sub_info,
         "lines": [
