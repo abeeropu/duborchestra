@@ -76,6 +76,9 @@ class LlamaCppTranslator:
     """In-process GGUF inference through llama-cpp-python (no server, no API)."""
 
     def __init__(self, cfg):
+        from .. import deps
+
+        deps.preload_cuda_libs()                  # a CUDA llama.cpp wheel needs torch's bundled CUDA libs
         from llama_cpp import Llama
 
         self.cfg = cfg

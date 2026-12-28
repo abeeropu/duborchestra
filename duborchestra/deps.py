@@ -274,14 +274,90 @@ def _pip_uninstall(pkg: str, log=print, runner=None) -> bool:
     return getattr(r, "returncode", 1) == 0
 
 
+_CUDA_LIBS = ("libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12")
+
+
+def _cuda_lib_dirs() -> list[Path]:
+    """Folders where pip-installed CUDA runtime libraries live: torch/lib and the nvidia-* wheels
+    (site-packages/nvidia/cuda_runtime/lib, .../cublas/lib). Empty when torch is not installed."""
+    dirs: list[Path] = []
+    try:
+        spec = importlib.util.find_spec("torch")
+        if spec and spec.submodule_search_locations:
+            base = Path(list(spec.submodule_search_locations)[0])
+            site = base.parent
+            dirs += [base / "lib", site / "nvidia" / "cuda_runtime" / "lib", site / "nvidia" / "cublas" / "lib"]
+    except Exception:  # noqa: BLE001
+        pass
+    out: list[Path] = []
+    for d in dirs:
+        try:
+            if d.is_dir() and d not in out:
+                out.append(d)
+        except OSError:
+            pass
+    return out
+
+
+def cuda_lib_path_env(env: dict | None = None) -> dict:
+    """Copy of `env` with the pip-installed CUDA runtime folders prepended to LD_LIBRARY_PATH (Linux), so a
+    dynamically linked llama.cpp CUDA wheel finds libcudart / libcublas without a system CUDA toolkit."""
+    out = dict(os.environ if env is None else env)
+    if not sys.platform.startswith("linux"):
+        return out
+    dirs = [str(d) for d in _cuda_lib_dirs()]
+    if not dirs:
+        return out
+    old = [p for p in str(out.get("LD_LIBRARY_PATH", "") or "").split(os.pathsep) if p]
+    out["LD_LIBRARY_PATH"] = os.pathsep.join(dirs + [p for p in old if p not in dirs])
+    return out
+
+
+def preload_cuda_libs() -> None:
+    """Preload torch's bundled CUDA runtime libraries (RTLD_GLOBAL) so a CUDA llama.cpp wheel imported later in
+    this process finds them even when LD_LIBRARY_PATH could not be changed before start."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        import ctypes
+
+        for d in _cuda_lib_dirs():
+            for name in _CUDA_LIBS:
+                p = d / name
+                if p.exists():
+                    try:
+                        ctypes.CDLL(str(p), mode=getattr(ctypes, "RTLD_GLOBAL", 0))
+                    except OSError:
+                        pass
+    except Exception:  # noqa: BLE001 - best effort only; llama.cpp reports its own load error if this fails
+        pass
+
+
+def _probe_code(module: str) -> str:
+    """Code run in a fresh interpreter to verify `module` loads."""
+    return f"import {module}\n"
+
+
 def _probe_import(module: str, timeout: float = 180.0) -> bool:
     """Can `module` really be imported in this interpreter? A CUDA/Metal llama.cpp wheel can pip-install
-    fine and still fail to load (missing CUDA runtime DLLs), so installation is verified, not assumed."""
+    fine and still fail to load (missing CUDA runtime libs), so installation is verified, not assumed."""
     try:
-        r = subprocess.run([sys.executable, "-c", f"import {module}"], capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run([sys.executable, "-c", _probe_code(module)], capture_output=True, text=True,
+                           timeout=timeout, env=cuda_lib_path_env())
         return r.returncode == 0
     except Exception:  # noqa: BLE001
         return False
+
+
+def _probe_error(module: str, timeout: float = 180.0) -> str:
+    """Last error line from the import probe (for the log when a wheel installs but does not load)."""
+    try:
+        r = subprocess.run([sys.executable, "-c", _probe_code(module)], capture_output=True, text=True,
+                           timeout=timeout, env=cuda_lib_path_env())
+        lines = ((r.stderr or "") + "\n" + (r.stdout or "")).strip().splitlines()
+        return lines[-1][:240] if lines else f"exit code {r.returncode}"
+    except Exception as exc:  # noqa: BLE001
+        return str(exc)[:240]
 
 
 def _install_one(mod: str, spec: str, info: dict | None, log, runner, min_vram_gb: float = 0.0) -> bool:
@@ -292,8 +368,8 @@ def _install_one(mod: str, spec: str, info: dict | None, log, runner, min_vram_g
         if _run_pip(w["spec"], None, log, runner, extra_index_url=w["index_url"], prefer_binary=True):
             if _probe_import("llama_cpp"):
                 return True
-            log(f"[deps] the {w['flavor']} llama.cpp build does not load on this machine (CUDA/Metal runtime "
-                f"missing?) - reinstalling the CPU wheel")
+            log(f"[deps] the {w['flavor']} llama.cpp build does not load on this machine "
+                f"({_probe_error('llama_cpp') or 'CUDA/Metal runtime missing?'}) - reinstalling the CPU wheel")
             _pip_uninstall("llama-cpp-python", log, runner)
             cpu = {"flavor": "cpu", "index_url": LLAMA_INDEX["cpu"], "spec": "llama-cpp-python>=0.3"}
             if _run_pip(cpu["spec"], None, log, runner, extra_index_url=cpu["index_url"], prefer_binary=True) \

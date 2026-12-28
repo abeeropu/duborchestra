@@ -89,7 +89,10 @@ def _torch_info() -> dict:
         if m:
             out["version"] = m.group(1)
         for key in ("cuda", "hip", "xpu"):
-            m = re.search(rf"^{key}\s*=\s*(None|['\"]?[\w.+-]+)", txt, flags=re.M)
+            # torch >= 2.6 writes annotated lines (`cuda: Optional[str] = '12.8'`); older builds `cuda = '12.4'`.
+            # Matching only the plain form made a CUDA torch look like a CPU build -> the whole plan fell back
+            # to CPU and torch was reinstalled on every start.
+            m = re.search(rf"^{key}\s*(?::[^=\n]+)?=\s*(None|['\"]?[\w.+-]+)", txt, flags=re.M)
             if m:
                 out[key] = None if m.group(1) == "None" else m.group(1).strip("'\"")
     except Exception:  # noqa: BLE001
@@ -205,6 +208,9 @@ def _llama_info(vendor: str) -> dict:
         return out
     out["installed"] = True
     try:
+        from . import deps
+
+        deps.preload_cuda_libs()                  # a CUDA wheel links torch's bundled CUDA runtime libs
         import llama_cpp
 
         fn = getattr(llama_cpp, "llama_supports_gpu_offload", None)
@@ -218,6 +224,20 @@ def _llama_info(vendor: str) -> dict:
     return out
 
 
+def _torch_cuda_probe() -> tuple[bool, str]:
+    """Ask torch itself whether CUDA really works (a CUDA build can still fail on an old driver or a broken
+    runtime). Runs in a subprocess: detection never imports torch unless a CUDA build is installed."""
+    code = "import torch\nprint('CUDA_OK' if torch.cuda.is_available() else 'CUDA_NO')\n"
+    try:
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=180)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"probe failed: {exc}"
+    if "CUDA_OK" in (r.stdout or ""):
+        return True, ""
+    lines = ((r.stderr or "") + "\n" + (r.stdout or "")).strip().splitlines()
+    return False, (lines[-1][:200] if lines else "torch.cuda.is_available() is False")
+
+
 @lru_cache(maxsize=1)
 def detect() -> dict:
     """Machine summary: OS, CPU cores, RAM, GPU vendor, torch build, llama.cpp backend (cached per process)."""
@@ -225,7 +245,10 @@ def detect() -> dict:
     ti = _torch_info()
     apple = sys.platform == "darwin" and platform.machine() in ("arm64", "aarch64")
     vendor = gpu["vendor"]
+    cuda_ok, cuda_err = True, ""
     if ti["cuda"] and vendor == "nvidia":
+        cuda_ok, cuda_err = _torch_cuda_probe()      # cached with detect(): runs once per process
+    if ti["cuda"] and vendor == "nvidia" and cuda_ok:
         build, tdev = "cuda", "cuda"
     elif ti["hip"] and vendor == "amd":
         build, tdev = "rocm", "cuda"          # ROCm builds expose the device as "cuda" in PyTorch
@@ -236,7 +259,7 @@ def detect() -> dict:
     else:
         build = "cuda" if ti["cuda"] else "rocm" if ti["hip"] else "xpu" if ti["xpu"] else "cpu"
         tdev = "cpu"
-    ti = dict(ti, build=build, device=tdev)
+    ti = dict(ti, build=build, device=tdev, cuda_ok=cuda_ok, cuda_error=cuda_err)
     return {
         "os": f"{platform.system()} {platform.release()}",
         "machine": platform.machine(),
@@ -358,8 +381,10 @@ def resolve(cfg, info: dict | None = None) -> dict:
     cfg.set("tts.device", tts_device)
     cfg.set("translate.n_gpu_layers", layers)
 
+    cuda_build_unusable = bool(ti.get("cuda") and ti.get("cuda_ok") is False)
     needs_gpu_install = bool(
         vendor in ("nvidia", "amd", "intel") and device == "cpu" and gpu.get("driver_ok") and mem >= gpu_min
+        and not cuda_build_unusable
     )
     return {
         "device": device, "torch_build": ti.get("build", "cpu"),
@@ -368,6 +393,7 @@ def resolve(cfg, info: dict | None = None) -> dict:
         "llm_backend": (llama.get("backend", "cpu") if llm_ok else "cpu"), "llm_gpu_offload": llm_ok,
         "vendor": vendor, "gpu_kind": vendor, "gpu_name": gpu.get("name", ""), "vram_gb": vram,
         "compute_cap": gpu.get("compute_cap"), "driver_ok": bool(gpu.get("driver_ok")),
+        "cuda_error": str(ti.get("cuda_error", "") or ""),
         "torch": ti, "llama": llama, "needs_gpu_install": needs_gpu_install,
         "ram_gb": float(info.get("ram_gb") or 0.0), "cpu_count": int(info.get("cpu_count") or 1),
         "fallback": fallback, "info": info,
@@ -391,6 +417,8 @@ def describe(p: dict) -> str:
          f"tts={tts_txt}")
     if p.get("fallback"):
         s += " | requested device unavailable -> cpu"
+    if p.get("cuda_error"):
+        s += f" | CUDA torch present but unusable ({p['cuda_error']})"
     if p.get("needs_gpu_install"):
         s += " | GPU idle: run `duborchestra doctor --install-gpu`"
     return s
@@ -404,6 +432,10 @@ def wheel_plan(info: dict | None = None, cfg=None) -> dict | None:
     ti = info.get("torch") or {}
     if vendor == "nvidia":
         if ti.get("device") == "cuda":
+            return None
+        if ti.get("cuda") and ti.get("cuda_ok", True) is False:
+            # a CUDA build is already installed but torch cannot use the GPU (driver/runtime) - reinstalling
+            # the same wheel every start would only loop
             return None
         cc = gpu.get("compute_cap")
         try:

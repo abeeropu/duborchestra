@@ -194,6 +194,89 @@ class TestHardwareProfile(unittest.TestCase):
         self.assertIn(info["torch"]["device"], ("cuda", "xpu", "mps", "cpu"))
         self.assertIn(info["llama"]["backend"], ("cuda", "vulkan", "rocm", "sycl", "metal", "cpu"))
 
+    def test_torch_info_reads_annotated_and_plain_version_py(self):
+        # torch >= 2.6 writes `cuda: Optional[str] = '12.8'`; older builds wrote `cuda = '12.4'`. Both must parse,
+        # otherwise a CUDA torch looks like a CPU build and the whole plan falls back to CPU (Kaggle T4 bug).
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "torch"
+            d.mkdir()
+            fake = SimpleNamespace(submodule_search_locations=[str(d)])
+            with mock.patch.object(hardware.importlib.util, "find_spec", lambda name: fake if name == "torch" else None):
+                (d / "version.py").write_text(
+                    "from typing import Optional\n__version__ = '2.8.0+cu128'\ndebug = False\n"
+                    "cuda: Optional[str] = '12.8'\nhip: Optional[str] = None\nxpu: Optional[str] = None\n",
+                    encoding="utf-8")
+                ti = hardware._torch_info()
+                self.assertEqual((ti["version"], ti["cuda"], ti["hip"], ti["xpu"]), ("2.8.0+cu128", "12.8", None, None))
+                (d / "version.py").write_text("__version__ = '2.4.0+cu124'\ncuda = '12.4'\nhip = None\n", encoding="utf-8")
+                ti = hardware._torch_info()
+                self.assertEqual((ti["version"], ti["cuda"], ti["hip"]), ("2.4.0+cu124", "12.4", None))
+                (d / "version.py").write_text("__version__ = '2.10.0+cpu'\ncuda: Optional[str] = None\n", encoding="utf-8")
+                ti = hardware._torch_info()
+                self.assertIsNone(ti["cuda"])
+
+    def test_detect_probes_cuda_runtime_and_falls_back_cleanly(self):
+        gpu = {"vendor": "nvidia", "name": "Tesla T4", "vram_gb": 15.0, "compute_cap": "7.5", "driver_ok": True}
+        ti = {"installed": True, "version": "2.8.0+cu128", "cuda": "12.8", "hip": None, "xpu": None}
+        llama = {"installed": False, "gpu_offload": False, "backend": "cpu"}
+        with mock.patch.object(hardware, "_detect_gpu", lambda: gpu), \
+                mock.patch.object(hardware, "_torch_info", lambda: dict(ti)), \
+                mock.patch.object(hardware, "_llama_info", lambda vendor: dict(llama)):
+            with mock.patch.object(hardware, "_torch_cuda_probe", lambda: (True, "")):
+                hardware.detect.cache_clear()
+                info = hardware.detect()
+                self.assertEqual((info["torch"]["build"], info["torch"]["device"], info["torch"]["cuda_ok"]),
+                                 ("cuda", "cuda", True))
+            with mock.patch.object(hardware, "_torch_cuda_probe", lambda: (False, "RuntimeError: no driver")):
+                hardware.detect.cache_clear()
+                info = hardware.detect()
+                self.assertEqual((info["torch"]["build"], info["torch"]["device"], info["torch"]["cuda_ok"]),
+                                 ("cuda", "cpu", False))
+                self.assertIn("no driver", info["torch"]["cuda_error"])
+        hardware.detect.cache_clear()
+
+    def test_kaggle_t4_with_annotated_cuda_torch_uses_the_gpu(self):
+        # Regression: torch >= 2.6 writes `cuda: Optional[str] = '12.8'` in version.py. The old parser only
+        # matched `cuda = ...`, so on Kaggle the T4 was ignored (device=cpu, translate=cpu) and torch cu128
+        # was reinstalled on every start. This mirrors that exact machine.
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "torch"
+            d.mkdir()
+            (d / "version.py").write_text(
+                "from typing import Optional\n__version__ = '2.8.0+cu128'\ncuda: Optional[str] = '12.8'\n"
+                "hip: Optional[str] = None\nxpu: Optional[str] = None\n", encoding="utf-8")
+            fake_spec = SimpleNamespace(submodule_search_locations=[str(d)])
+            gpu = {"vendor": "nvidia", "name": "Tesla T4", "vram_gb": 15.0, "compute_cap": "7.5", "driver_ok": True}
+            llama = {"installed": True, "gpu_offload": True, "backend": "cuda"}
+            with mock.patch.object(hardware.importlib.util, "find_spec",
+                                   lambda name: fake_spec if name == "torch" else None), \
+                    mock.patch.object(hardware, "_detect_gpu", lambda: gpu), \
+                    mock.patch.object(hardware, "_llama_info", lambda vendor: llama), \
+                    mock.patch.object(hardware, "_torch_cuda_probe", lambda: (True, "")):
+                hardware.detect.cache_clear()
+                info = hardware.detect()
+                p = hardware.resolve(Config(), info)
+                self.assertIsNone(hardware.wheel_plan(info))        # no torch reinstall
+            hardware.detect.cache_clear()
+        self.assertEqual((p["device"], p["torch_build"], p["asr_device"], p["asr_compute_type"],
+                          p["diarize_device"], p["tts_backend"], p["llm_backend"], p["llm_gpu_layers"]),
+                         ("cuda", "cuda", "cuda", "float16", "cuda", "voxcpm", "cuda", -1))
+        self.assertFalse(p["needs_gpu_install"])
+        self.assertIn("device=cuda [Tesla T4 (15.0 GB)]", hardware.describe(p))
+
+    def test_cuda_torch_that_cannot_init_falls_back_without_reinstall_loop(self):
+        info = _info("nvidia", 15.0, cc="7.5", tdev="cpu", build="cuda")
+        info["torch"]["cuda_ok"] = False
+        info["torch"]["cuda_error"] = "RuntimeError: Found no NVIDIA driver"
+        p = hardware.resolve(Config(), info)
+        self.assertEqual((p["device"], p["asr_device"], p["tts_backend"], p["llm_gpu_layers"]),
+                         ("cpu", "cpu", "edge", 0))
+        self.assertFalse(p["needs_gpu_install"])
+        s = hardware.describe(p)
+        self.assertIn("CUDA torch present but unusable", s)
+        self.assertIn("Found no NVIDIA driver", s)
+        self.assertIsNone(hardware.wheel_plan(info))        # never reinstall the same CUDA wheel in a loop
+
     def test_wheel_plan_pascal_vs_turing(self):
         p_pascal = hardware.wheel_plan(_info("nvidia", 4.0, cc="6.1", tdev="cpu", build="cpu"))
         self.assertEqual(p_pascal["wheel"], "cu126")
@@ -245,6 +328,29 @@ class TestDeps(unittest.TestCase):
     def test_missing_detects_only_absent_modules(self):
         miss = deps.missing([("json", "json"), ("dub_mod_that_does_not_exist_xyz", "nope")])
         self.assertEqual([m for m, _ in miss], ["dub_mod_that_does_not_exist_xyz"])
+
+    def test_llama_probe_preloads_torch_cuda_libs(self):
+        code = deps._probe_code("llama_cpp")
+        self.assertIn("import llama_cpp", code)
+        self.assertEqual(deps._probe_code("json"), "import json\n")
+        with tempfile.TemporaryDirectory() as td:
+            site = Path(td)
+            lib = site / "nvidia" / "cuda_runtime" / "lib"
+            lib.mkdir(parents=True)
+            (site / "torch" / "lib").mkdir(parents=True)
+            fake = SimpleNamespace(submodule_search_locations=[str(site / "torch")])
+            with mock.patch.object(deps.importlib.util, "find_spec", lambda name: fake if name == "torch" else None):
+                dirs = deps._cuda_lib_dirs()
+                self.assertEqual(dirs, [site / "torch" / "lib", lib])
+                with mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": "/opt/x"}):
+                    env = deps.cuda_lib_path_env()
+                if sys.platform.startswith("linux"):
+                    self.assertEqual(env["LD_LIBRARY_PATH"], f"{site / 'torch' / 'lib'}{os.pathsep}{lib}{os.pathsep}/opt/x")
+                else:
+                    self.assertEqual(env["LD_LIBRARY_PATH"], "/opt/x")
+        with mock.patch.object(deps, "_cuda_lib_dirs", lambda: []):
+            self.assertEqual(deps.cuda_lib_path_env({"A": "1"}), {"A": "1"})
+        deps.preload_cuda_libs()                 # must never raise (no CUDA libs / non-Linux)
 
     def test_ensure_installs_missing_with_venv_pip(self):
         cfg = Config({"workdir": str(self.cwd), "deps": {"auto_install": True, "auto_gpu_torch": False},

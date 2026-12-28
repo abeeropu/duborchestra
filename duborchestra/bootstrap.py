@@ -145,14 +145,21 @@ def _supports_symlinks(d: Path) -> bool:
 
 
 def _move_tree(src: Path, dst: Path) -> None:
-    """Move a folder keeping symlinks intact (rename first, symlink-aware copy across filesystems)."""
+    """Move a file or folder keeping symlinks intact (rename first, symlink-aware copy across filesystems)."""
     try:
         os.rename(src, dst)
         return
     except OSError:
         pass
-    shutil.copytree(src, dst, symlinks=True)
-    shutil.rmtree(src, ignore_errors=True)
+    if src.is_dir() and not src.is_symlink():
+        shutil.copytree(src, dst, symlinks=True)
+        shutil.rmtree(src, ignore_errors=True)
+        return
+    shutil.copy2(src, dst, follow_symlinks=False)   # a plain file (or a symlink): copytree would fail on it
+    try:
+        os.unlink(src)
+    except OSError:
+        pass
 
 
 def _adopt_cache(src: Path, dst: Path, log=print) -> None:

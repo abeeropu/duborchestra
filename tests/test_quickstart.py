@@ -284,6 +284,22 @@ class TestBootstrapHelpers(unittest.TestCase):
         self.assertEqual(bootstrap._opt(["--config=x.yaml", "ui"], ("--config", "-c")), "x.yaml")
         self.assertEqual(bootstrap._opt(["ui", "-c", "y.yaml"], ("--config", "-c")), "y.yaml")
 
+    def test_move_tree_moves_plain_files_and_folders(self):
+        src = self.base / "state.json"
+        dst = self.base / "moved" / "state.json"
+        dst.parent.mkdir()
+        src.write_text("hello", encoding="utf-8")
+        bootstrap._move_tree(src, dst)                 # a plain file must not hit shutil.copytree
+        self.assertEqual(dst.read_text(encoding="utf-8"), "hello")
+        self.assertFalse(src.exists())
+        folder = self.base / "cache"
+        (folder / "sub").mkdir(parents=True)
+        (folder / "sub" / "blob.bin").write_bytes(b"x")
+        out = self.base / "cache2"
+        bootstrap._move_tree(folder, out)
+        self.assertEqual((out / "sub" / "blob.bin").read_bytes(), b"x")
+        self.assertFalse(folder.exists())
+
     def test_python_cmd_keeps_cwd_off_sys_path(self):
         from duborchestra import python_cmd
         cmd = python_cmd("run", "-i", "a.mp4")
@@ -1285,7 +1301,8 @@ class TestLlamaWheelAndCliEnv(unittest.TestCase):
         logs: list[str] = []
         cfg = Config({"workdir": str(self.base), "deps": {"auto_install": True, "auto_gpu_torch": False}})
         with mock.patch.object(deps, "missing", lambda specs: [("llama_cpp", "llama-cpp-python>=0.3")]), \
-                mock.patch.object(deps, "_probe_import", lambda module, **kw: next(probes)):
+                mock.patch.object(deps, "_probe_import", lambda module, **kw: next(probes)), \
+                mock.patch.object(deps, "_probe_error", lambda module, **kw: "libcudart.so.12: cannot open shared object file"):
             out = deps.ensure(cfg, ["translate"], log=logs.append, runner=runner, info=info)
         self.assertEqual(out["installed"], ["llama-cpp-python>=0.3"])
         self.assertEqual(len(calls), 3)
@@ -1293,6 +1310,7 @@ class TestLlamaWheelAndCliEnv(unittest.TestCase):
         self.assertEqual(calls[1][1:6], ["-m", "pip", "uninstall", "-y", "llama-cpp-python"])
         self.assertIn("/whl/cpu", " ".join(calls[2]))      # 2) replaced by the self-contained CPU wheel
         self.assertTrue(any("reinstalling the CPU wheel" in ln for ln in logs))
+        self.assertTrue(any("libcudart.so.12" in ln for ln in logs))   # the real import error is logged
 
     def test_ensure_small_gpu_skips_the_cuda_wheel(self):
         # 2 GB card cannot hold the minimum translator layers -> do not download the 700 MB CUDA wheel
@@ -1323,7 +1341,8 @@ class TestLlamaWheelAndCliEnv(unittest.TestCase):
         probes = iter([False, True])
         cfg = Config({"workdir": str(self.base), "deps": {"auto_install": True, "auto_gpu_torch": False}})
         with mock.patch.object(deps, "missing", lambda specs: [("llama_cpp", "llama-cpp-python>=0.3")]), \
-                mock.patch.object(deps, "_probe_import", lambda module, **kw: next(probes)):
+                mock.patch.object(deps, "_probe_import", lambda module, **kw: next(probes)), \
+                mock.patch.object(deps, "_probe_error", lambda module, **kw: "ImportError: broken"):
             out = deps.ensure(cfg, ["translate"], log=lambda *_: None, runner=runner, info=info)
         self.assertEqual(out["installed"], ["llama-cpp-python>=0.3"])
         self.assertEqual(len(calls), 3)
