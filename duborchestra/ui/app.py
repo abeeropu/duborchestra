@@ -362,6 +362,9 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
 
     # "Remove background sound": ON -> dubbed voices only (no bed); OFF -> keep the config bed (vocal-separated by default).
     c.set("render.bed", "none" if opts.get("remove_bg") else cfg.get("render.bed", "separated"))
+    # "Lip-sync": ON -> re-render the speaker's mouth to the dub (auto engine by VRAM: MuseTalk 1.5 / LatentSync)
+    if opts.get("lipsync") is not None:
+        c.set("lipsync.enabled", bool(opts["lipsync"]))
 
     # Subtitles: none (default) | english | source (original language) | target (dub language)
     sub_lang = str(opts.get("subs_lang") or cfg.get("subtitles.language", "none") or "none").lower()
@@ -424,6 +427,7 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
         f'$ duborchestra run --input "{Path(path).name}" --source {c.get("source_lang")} '
         f'--target {c.get("target_lang")}'
         + (" --remove-bg" if opts.get("remove_bg") else "")
+        + (" --lipsync" if c.get("lipsync.enabled") else "")
         + f' --subtitles {c.get("subtitles.language")}'
         + (" --srt-file" if opts.get("srt_file") else ""),
         "",
@@ -647,10 +651,11 @@ def launch(cfg) -> None:
         enabled = subtitle_options_enabled(value)
         return [gr.update(interactive=enabled) for _ in range(9)]
 
-    def run_job(video, src, tgt, remove_bg, subs, srt_file, sub_position, sub_font, sub_color, sub_ocolor,
-                sub_size, sub_outline, sub_shadow):
+    def run_job(video, src, tgt, remove_bg, lipsync_on, subs, srt_file, sub_position, sub_font, sub_color,
+                sub_ocolor, sub_size, sub_outline, sub_shadow):
         opts = {
             "remove_bg": bool(remove_bg),
+            "lipsync": bool(lipsync_on),
             "subs_lang": SUB_LANG_MAP.get(str(subs), "none"),
             "srt_file": bool(srt_file),
             "subs_position": SUB_POSITIONS.get(str(sub_position), "three_quarter"),
@@ -729,6 +734,13 @@ def launch(cfg) -> None:
                          "(speech is separated out first, so the original voices never play)",
                     elem_classes="switch",
                 )
+                lipsync_on = gr.Checkbox(
+                    value=bool(cfg.get("lipsync.enabled", False)),
+                    label="Lip-sync (re-render the mouth)",
+                    info="GPU only (>= 5 GB VRAM): MuseTalk 1.5 on 6-16 GB cards, LatentSync 1.6 on 24 GB — "
+                         "set lipsync.repo_dir to the cloned engine; without an engine the plain video is kept",
+                    elem_classes="switch",
+                )
                 with gr.Accordion("Speaker diarization — optional: pyannote community-1 (free Hugging Face token)", open=False):
                     hf_status = gr.Markdown(token_markdown(cfg), elem_id="hf-status")
                     with gr.Row():
@@ -801,7 +813,7 @@ def launch(cfg) -> None:
                           outputs=[sub_color, sub_ocolor, sub_size, sub_outline, sub_shadow])
         job_event = btn.click(
             run_job,
-            inputs=[video_in, src, tgt, remove_bg, subs, srt_file, sub_position, sub_font, sub_color,
+            inputs=[video_in, src, tgt, remove_bg, lipsync_on, subs, srt_file, sub_position, sub_font, sub_color,
                     sub_ocolor, sub_size, sub_outline, sub_shadow],
             outputs=[term, status, video_out, srt_out, report_out, result_row],
         )

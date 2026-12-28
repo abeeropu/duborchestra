@@ -61,6 +61,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="deliver subtitles as dub.srt only - do not burn them into the video")
     r.add_argument("--no-chunk", dest="no_chunk", action="store_true",
                    help="never split a long video into pieces (single pass, needs more memory/time in one run)")
+    r.add_argument("--lipsync", dest="lipsync", action="store_true",
+                   help="re-render the speaker's mouth to the dub (lipsync.enabled: true; auto engine by VRAM)")
 
     u = sub.add_parser("ui", help="launch the Gradio web UI (default when no command is given)")
     u.add_argument("--config", "-c", default=None)
@@ -137,6 +139,8 @@ def _apply_run_overrides(cfg, args) -> None:
         cfg.set("subtitles.burn", False)
     if getattr(args, "no_chunk", False):
         cfg.set("chunk.enabled", False)
+    if getattr(args, "lipsync", False):
+        cfg.set("lipsync.enabled", True)
 
 
 def _selected_stages(args) -> list[str]:
@@ -192,6 +196,17 @@ def doctor(cfg, install_gpu: bool = False, yes: bool = False) -> int:
                       ("gradio", "web ui"), ("huggingface_hub", "model downloads")):
         print(f"  [{'x' if deps.is_installed(mod) else ' '}] {mod:<16} {role}")
     print(f"profile: {hardware.describe(prof)}")
+    try:
+        from .stages import lipsync as lip
+        eng, why = lip.choose_engine(cfg, info=info)
+        if eng in ("musetalk", "latentsync"):
+            print(f"lipsync: {eng} ({lip.find_repo(cfg, eng)})  enabled={cfg.get('lipsync.enabled')}")
+        elif eng == "command":
+            print(f"lipsync: custom lipsync.command  enabled={cfg.get('lipsync.enabled')}")
+        else:
+            print(f"lipsync: none - {why}  enabled={cfg.get('lipsync.enabled')}")
+    except Exception as exc:  # noqa: BLE001 - doctor never dies on one check
+        print(f"lipsync: check failed ({exc})")
     plan = hardware.wheel_plan(info, cfg)
     if plan:
         print(f"gpu fix: {plan['reason']}  ->  duborchestra doctor --install-gpu")

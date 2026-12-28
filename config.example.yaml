@@ -142,11 +142,22 @@ render:
 
 lipsync:
   enabled: false            # re-render the speaker's mouth to the dub audio (off by default; needs a real GPU)
-  command: []               # argv template of your local tool; placeholders {video} {audio} {out} {workdir} {plan}
-                            # {plan} = lipsync_plan.json (shots + dub lines with speaker and new timings)
-                            # e.g. ["python", "MuseTalk/scripts/inference.py", "--video", "{video}", "--audio", "{audio}", "--out", "{out}"]
-                            # the tool must write the lip-synced mp4 to {out}; failures never fail the job
-  timeout: 3600             # seconds before the lip-sync tool is abandoned (the plain video is kept)
+  backend: auto             # auto | musetalk | latentsync | off
+                            # auto: MuseTalk 1.5 on 6-16 GB GPUs (4-7 GB VRAM, MIT), LatentSync 1.6 on 24 GB
+  repo_dir: ""              # MuseTalk / LatentSync checkout (or the folder holding it); "" = search cwd, project folder, home
+  python: ""                # python of the engine's own venv ("" = the interpreter running DubOrchestra)
+  model: auto               # auto | v15 / v1 (MuseTalk 1.5 / 1.0) | 1.5 / 1.6 (LatentSync 256 / 512 px)
+  batch_size: 0             # MuseTalk frames per batch: 0 = auto (4 below 8 GB VRAM, 8 above)
+  float16: true             # MuseTalk --use_float16
+  parsing_mode: jaw         # MuseTalk 1.5 face blending: jaw | face
+  extra_margin: 10          # MuseTalk 1.5 extra chin margin in px
+  steps: 20                 # LatentSync diffusion steps (20-50)
+  guidance_scale: 1.5       # LatentSync guidance (1.0-3.0)
+  deepcache: true           # LatentSync --enable_deepcache (needed to fit 1.5 into 8 GB)
+  command: []               # custom argv template (wins over backend when non-empty):
+                            # {video} {audio} {out} {workdir} {plan}; {plan} = lipsync_plan.json
+                            # (shots + dub lines with speaker and new timings); the tool writes the mp4 to {out}
+  timeout: 7200             # seconds before the lip-sync tool is abandoned (the plain video is kept)
 
 chunk:
   enabled: true             # long videos: split into pieces, dub each, stitch back into one file

@@ -71,9 +71,29 @@ class TestTiers(unittest.TestCase):
         self.assertIn("voxcpm", hardware.stage_plan(12.0, "nvidia")["tts"])
         self.assertIn("30B", hardware.stage_plan(24.0, "nvidia")["translate"])
         self.assertIn("edge", hardware.stage_plan(0.0, "none")["tts"])
-        self.assertEqual(hardware.stage_plan(6.0, "nvidia")["lipsync"], "")   # 6 GB: no lip-sync model
+        self.assertIn("musetalk", hardware.stage_plan(6.0, "nvidia")["lipsync"])   # 6 GB: MuseTalk 1.5 fp16, batch <= 4
         self.assertIn("musetalk", hardware.stage_plan(8.0, "nvidia")["lipsync"])
         self.assertIn("latentsync-1.6", hardware.stage_plan(24.0, "nvidia")["lipsync"])
+        self.assertEqual(hardware.stage_plan(0.0, "none")["lipsync"], "")            # CPU: no lip-sync engine
+
+    def test_lipsync_engine_by_vram(self):
+        self.assertEqual(hardware.lipsync_engine(6.0, "nvidia"), "musetalk")
+        self.assertEqual(hardware.lipsync_engine(8.0, "nvidia"), "musetalk")
+        self.assertEqual(hardware.lipsync_engine(12.0, "nvidia"), "musetalk")
+        self.assertEqual(hardware.lipsync_engine(16.0, "nvidia"), "musetalk")
+        self.assertEqual(hardware.lipsync_engine(24.0, "nvidia"), "latentsync")
+        self.assertEqual(hardware.lipsync_engine(2.0, "nvidia"), "")         # 2 GB laptop card: no lip-sync engine
+        self.assertEqual(hardware.lipsync_engine(0.0, "none"), "")
+        self.assertEqual(hardware.lipsync_engine(16.0, "apple"), "")         # both engines are CUDA-only
+        p = hardware.resolve(Config(), _info("nvidia", 12.0, tdev="cuda", build="cuda"))
+        self.assertEqual(p["lipsync_engine"], "musetalk")
+        self.assertIn("lipsync=musetalk", hardware.describe(p))
+        p = hardware.resolve(Config(), _info("nvidia", 24.0, tdev="cuda", build="cuda"))
+        self.assertEqual(p["lipsync_engine"], "latentsync")
+        self.assertIn("lipsync=latentsync", hardware.describe(p))
+        p = hardware.resolve(Config(), _info())
+        self.assertEqual(p["lipsync_engine"], "")
+        self.assertIn("lipsync=off", hardware.describe(p))
 
     def test_resolve_reports_tier_and_plan(self):
         for vram, tier, tts in ((6.0, "6g", "chatterbox"), (8.0, "8g", "voxcpm"), (12.0, "12g", "voxcpm"),

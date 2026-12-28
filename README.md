@@ -148,9 +148,9 @@ Run the same line again any time: it updates the code, skips what is already ins
 
 **Blueprint (v1) — how the orchestrator is put together now:** `docs/BLUEPRINT.md` is the full design (HeyGen dubbing teardown, model registry, hardware tiers, timing policy, audio chain, lip-sync, QA, roadmap). In short:
 - **Timing policy v2 — speech pacing first, the picture bends only a little:** the translation is squeezed into the char budget with one extra "say it shorter" pass, TTS audio may be sped up by up to **+10%** (`timing.max_audio_stretch`), and a shot is retimed only inside the natural band **0.94–1.08×** (`timing.min_video_speed` / `max_video_speed`). Anything that would need a slower shot is flagged in QA (`slow_shots`, `needs_rewrite`, "slow-motion look") instead of silently slowing the whole reel down (the old 0.90× band + 5% stretch produced a 0.85× whole-reel slow-mo on the Turkish→Hindi reel — that is what lip-sync fixes, not the default). With `lipsync.enabled` the mouth is re-rendered, so the band widens to **0.88–1.12×** (`timing.lipsync_min_video_speed` / `lipsync_max_video_speed`).
-- **Hardware tiers — one plan per card:** `hardware.stage_plan()` buckets the machine into `cpu | 6g | 8g | 12g | 16g | 24g` by VRAM (Apple unified memory counts) and `duborchestra doctor` / the log line now print `tier=…`. ASR is faster-whisper large-v3-turbo (int8 on CPU, fp16 from 4 GB); the translator is Hy-MT3-1.8B/7B Q4/Q8 (30B-A3B on 24 GB) with partial llama.cpp offload; TTS is VoxCPM2 on ≥ 7.5 GB, **Chatterbox Multilingual** (MIT, 0.5B, ~2–4 GB) on 5–7.5 GB cards, VoxCPM2 in system RAM on small GPUs with ≥ 12 GB RAM, Edge draft last; the music bed is Demucs on CPU; lip-sync is opt-in (MuseTalk 1.5 on 8–16 GB, LatentSync 1.6 on 24 GB). One model in VRAM at a time — stages free GPU memory in between.
+- **Hardware tiers — one plan per card:** `hardware.stage_plan()` buckets the machine into `cpu | 6g | 8g | 12g | 16g | 24g` by VRAM (Apple unified memory counts) and `duborchestra doctor` / the log line now print `tier=…`. ASR is faster-whisper large-v3-turbo (int8 on CPU, fp16 from 4 GB); the translator is Hy-MT3-1.8B/7B Q4/Q8 (30B-A3B on 24 GB) with partial llama.cpp offload; TTS is VoxCPM2 on ≥ 7.5 GB, **Chatterbox Multilingual** (MIT, 0.5B, ~2–4 GB) on 5–7.5 GB cards, VoxCPM2 in system RAM on small GPUs with ≥ 12 GB RAM, Edge draft last; the music bed is Demucs on CPU; lip-sync is opt-in and auto-wired (MuseTalk 1.5 on 6–16 GB, LatentSync 1.5 on 8–16 GB, LatentSync 1.6 on 24 GB). One model in VRAM at a time — stages free GPU memory in between.
 - **Chatterbox low-VRAM clone:** `tts.backend: chatterbox` (auto-selected on 6 GB cards), 23 languages incl. Hindi, zero-shot from the same reference clip, `tts.exaggeration` / `tts.cfg_weight` style knobs, auto-installed via `chatterbox-tts`.
-- **Optional lip-sync adapter:** `lipsync.enabled: true` + `lipsync.command` (an argv template with `{video} {audio} {out} {workdir}`, e.g. a MuseTalk or LatentSync script). The orchestrator runs it on the muxed video before subtitles are burned in; a missing tool, non-zero exit or missing output keeps the plain video and is reported in QA — it never fails the job. Off by default because lip-sync models are 4–18 GB downloads that need a real GPU.
+- **Lip-sync engines are wired (`lipsync.enabled: true`, `lipsync.backend: auto`):** DubOrchestra builds the exact MuseTalk 1.5 / LatentSync 1.5–1.6 command line for the checkout you cloned, writes its inference config, picks the engine from the GPU's VRAM, and re-muxes the raw engine video with the dub audio mix — see "Lip-sync — face/mouth sync on real GPU cards" below. `lipsync.command` (argv template with `{video} {audio} {out} {workdir} {plan}`) still works for any other tool and wins when set. The orchestrator runs it on the muxed video before subtitles are burned in; a missing tool, missing weights, non-zero exit or missing output keeps the plain video and is reported in QA — it never fails the job. Off by default because lip-sync models are 4–18 GB downloads that need a real GPU.
 
 ## Plug and play
 
@@ -408,6 +408,62 @@ job falls back to Edge draft (`tts.fallback_to_edge`). Assamese, Odia and Punjab
 without Maya (or MMS in student mode) the TTS stage fails with a clear message instead of speaking
 the wrong language.
 
+## Lip-sync — face/mouth sync on real GPU cards (6 / 8 / 12 / 16 / 24 GB)
+
+`lipsync.enabled: true` (UI switch **Lip-sync (re-render the mouth)**, CLI `--lipsync`, or config) turns on
+mouth re-rendering. With `lipsync.backend: auto` (default) DubOrchestra picks the engine from the GPU's
+VRAM and the checkout it finds — you never hand-write an engine command line:
+
+| GPU / VRAM tier | Engine picked by `auto` | Notes |
+|---|---|---|
+| **6 GB** (RTX 2060, RTX 3060 Laptop, RTX 4050…) | **MuseTalk 1.5** fp16, batch 4 | official min 4 GB, measured peak ~6.8–7.5 GB fp16 → close other GPU apps; the only engine that fits 6 GB |
+| **8 GB** (RTX 3060 Ti / 4060, RTX 3070 Laptop…) | **MuseTalk 1.5** fp16, batch 8 | or force `lipsync.backend: latentsync` (1.5 + `--enable_deepcache`, 8 GB min, ~6.5 GB measured) |
+| **12 GB** (RTX 3060, RTX 4070, RTX A4000…) | **MuseTalk 1.5** (preferred) | LatentSync 1.5 fits too (`backend: latentsync`) — sharper 256 px, slower |
+| **16 GB** (Tesla T4, V100 16 GB, RTX 4060 Ti 16 GB…) | **MuseTalk 1.5** | LatentSync 1.6 needs ~18 GB → use 1.5, or stay on MuseTalk |
+| **24 GB** (L4, A10, RTX 3090 / 4090, A5000…) | **LatentSync 1.6** (512 px) | falls back to MuseTalk when only MuseTalk is installed |
+| CPU / Apple Silicon / 2–4 GB cards | none — `auto` logs/QA-records exactly why | both engines are CUDA-only; `lipsync.command` can still force any tool |
+
+Install once per machine (each engine keeps its own venv; point `lipsync.python` at that venv's python):
+
+```bash
+# MuseTalk 1.5 (MIT, 6–16 GB cards; Python 3.10, torch 2.0.1+cu118, ~5 GB weights)
+git clone https://github.com/TMElyralab/MuseTalk && cd MuseTalk
+pip install -r requirements.txt && sh download_weights.sh
+
+# LatentSync (Apache-2.0 code; 1.5 = 8 GB with DeepCache, 1.6 = 18 GB)
+git clone https://github.com/bytedance/LatentSync && cd LatentSync
+source setup_env.sh          # Python 3.10.13 venv + checkpoints/latentsync_unet.pt + whisper/tiny.pt
+```
+
+```yaml
+lipsync:
+  enabled: true
+  backend: auto              # auto | musetalk | latentsync | off
+  repo_dir: /path/to/MuseTalk   # the checkout (or a folder holding MuseTalk/ and LatentSync/)
+  python: /path/to/MuseTalk/venv/bin/python   # "" = the interpreter running DubOrchestra
+  # model: auto              # MuseTalk: v15 / v1 · LatentSync: 1.5 / 1.6 (auto: 1.6 only at >= 18 GB)
+  # batch_size: 0            # MuseTalk: 0 = auto (4 below 8 GB, 8 above)
+  # deepcache: true          # LatentSync --enable_deepcache (needed for 8 GB)
+  # steps: 20, guidance_scale: 1.5   # LatentSync quality knobs
+```
+
+What happens in a job: `render` runs lip-sync on the muxed video **before** subtitles are burned in;
+for the built-in engines DubOrchestra writes `lipsync_plan.json` + the engine's inference YAML, runs
+`python -m scripts.inference ...` with the checkout as working directory, then re-muxes the engine's raw
+video with the **dub audio mix** (so the delivered mp4 always carries the exact dub track, even if the
+engine's own muxing dropped or trimmed audio). Any failure — repo not found, weights missing, engine exit
+code, no output file (MuseTalk catches per-task errors and exits 0), remux error — keeps the plain video
+and records the reason in QA (`lipsync.reason` + warning). `duborchestra doctor` prints the chosen engine
+and why; `lipsync.model`, `batch_size`, `parsing_mode` (jaw|face), `extra_margin`, `steps`,
+`guidance_scale`, `deepcache` are the engine knobs.
+
+Honest notes: MuseTalk weights are MIT and the project's Commercial Use FAQ allows commercial use;
+LatentSync code is Apache-2.0 but the authors do not state commercial terms for the weights — for paid
+client work prefer MuseTalk (or check with the authors). MuseTalk outputs a 256 px face crop at the
+source fps and is real-time on a T4/L4-class card; LatentSync 1.6 is sharper (512 px) but slow (20
+diffusion steps per chunk) — on a 24 GB cloud card expect several minutes per reel. Both engines handle
+one visible face per shot well; multi-face scenes still need the `{plan}` hand-off / a custom tool.
+
 ## Student mode (`models.license: any`)
 
 By default DubOrchestra only uses **permissive** weights (MIT / Apache-2.0 / OpenMDW-1.1). Students and
@@ -491,7 +547,10 @@ What student mode turns on (each one still falls back cleanly if the package is 
 | `timing.lipsync_min_video_speed` / `lipsync_max_video_speed` | 0.88 / 1.12 — the wider band used when `lipsync.enabled` is true (the mouth is re-rendered) |
 | `render.duck_db` | sidechain ducking of the bed under each dub line, dB (6.0; 0 = off) |
 | `render.loudnorm` / `loudness_lufs` / `true_peak_db` | two-pass EBU R128 loudness normalisation of the final mix (on, −14 LUFS, −1.5 dBTP; −16 podcast, −23 broadcast) |
-| `lipsync.enabled` / `command` / `timeout` | optional lip-sync step (off by default): argv template of a local MuseTalk / LatentSync / InfiniteTalk tool with `{video} {audio} {out} {workdir} {plan}` placeholders; `{plan}` = `lipsync_plan.json` (shots + dub lines with speaker and new timings); the tool writes the lip-synced mp4 to `{out}`; a failure keeps the plain video and is reported in QA (timeout 3600 s) |
+| `lipsync.enabled` / `backend` / `repo_dir` / `python` | optional lip-sync step (off by default). `backend`: `auto` (default — by VRAM: MuseTalk 1.5 on 6–16 GB, LatentSync 1.6 on 24 GB) \| `musetalk` \| `latentsync` \| `off`; `repo_dir`: the MuseTalk / LatentSync checkout (or a folder holding them; `""` = search cwd, project folder, home); `python`: the engine venv's python (`""` = current interpreter). A non-empty `command` always wins |
+| `lipsync.model` / `batch_size` / `float16` / `parsing_mode` / `extra_margin` | MuseTalk knobs: `model`: `auto` \| `v15` (1.5) \| `v1` (1.0); `batch_size`: `0` = auto (4 below 8 GB VRAM, 8 above); `float16: true` (`--use_float16`); `parsing_mode: jaw` (or `face`); `extra_margin: 10` (chin margin px) |
+| `lipsync.steps` / `guidance_scale` / `deepcache` | LatentSync knobs: `steps: 20` (20–50), `guidance_scale: 1.5` (1.0–3.0), `deepcache: true` (`--enable_deepcache`, fits 1.5 into 8 GB); `model` `auto` \| `1.5` \| `1.6` |
+| `lipsync.command` / `timeout` | custom argv template (wins over `backend` when non-empty) with `{video} {audio} {out} {workdir} {plan}` placeholders; `{plan}` = `lipsync_plan.json` (shots + dub lines with speaker and new timings); the tool writes the lip-synced mp4 to `{out}`; a failure keeps the plain video and is reported in QA (timeout 7200 s) |
 | `render.bed` | `separated` (default: Demucs vocal separation — music/SFX only, original speech removed, per-shot retimed), `original` (original track as bed), `demucs` (alias of separated), `none` (voices only — the UI's "Remove background sound") |
 | `tts.clean_refs` | default `true` — voice-reference clips for the VoxCPM clone are cut from the Demucs-isolated speech (`vocals_demucs.wav`) instead of the raw mix; any separation problem falls back to the raw audio. The reference transcript only uses the lines of that turn's speaker (no other host's words in the prompt) |
 | `render.bed_model` / `bed_device` | `auto` → `htdemucs_ft` on a CUDA GPU, `htdemucs` on CPU; or a Demucs model name; device `auto` \| `cpu` \| `cuda` |
@@ -575,7 +634,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 555 tests, no GPU
+python -m unittest discover -s tests -v     # 576 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 
@@ -586,10 +645,10 @@ The same two commands run in GitHub Actions on every push (`.github/workflows/te
 - **v0.2** glossary editor + per-speaker voice map persisted in `speakers.json` (reuse across episodes).
 - **v0.3** SRT burn-in presets, batch mode (one config, many episodes), Nemotron fp16/int8 ONNX variants.
 - **v0.3** Hugging Face Space (Colab runner and UI auto-exposure on Kaggle/Colab/headless are done).
-- **v0.4** automatic speaker-gender detection; lip-sync runner recipe (MuseTalk 1.5) consuming `{plan}`; optional F5-TTS Hindi finetune (CC-BY-4.0) backend.
+- **v0.4** automatic speaker-gender detection; multi-face lip-sync (active-speaker face crop from `{plan}`); optional F5-TTS Hindi finetune (CC-BY-4.0) backend.
 
 ## Ethics & licenses
 
 - Voice cloning needs **written consent** from the speaker; label AI-dubbed content where the platform requires it.
-- Code: **MIT**. Models are downloaded separately by the user and keep their own licenses (faster-whisper MIT, NVIDIA Nemotron 3 Diarization OpenMDW-1.1, pyannote MIT, sherpa-onnx Apache-2.0, Hy-MT3-7B Apache-2.0, VoxCPM2 Apache-2.0, Chatterbox MIT, Maya 2 Native Apache-2.0 (codec Mimi CC-BY-4.0), Demucs MIT, DeepFilterNet3 MIT, Mel-Band RoFormer MIT). No weights are redistributed in this repo.
+- Code: **MIT**. Models are downloaded separately by the user and keep their own licenses (faster-whisper MIT, NVIDIA Nemotron 3 Diarization OpenMDW-1.1, pyannote MIT, sherpa-onnx Apache-2.0, Hy-MT3-7B Apache-2.0, VoxCPM2 Apache-2.0, Chatterbox MIT, Maya 2 Native Apache-2.0 (codec Mimi CC-BY-4.0), Demucs MIT, DeepFilterNet3 MIT, Mel-Band RoFormer MIT, MuseTalk 1.5 MIT (weights commercial use allowed per the project FAQ), LatentSync code Apache-2.0 — weight commercial terms not stated). No weights are redistributed in this repo.
 - **Student mode (`models.license: any`)** adds non-commercial open weights: XTTS-v2 (Coqui Public Model License — non-commercial, model and outputs) and MMS-TTS (CC-BY-NC 4.0). The default `permissive` policy never selects them. Use student mode for learning, research and personal projects; for paid client work keep `license: permissive` or deliver with the permissive chain. `duborchestra models` shows each model's license class.

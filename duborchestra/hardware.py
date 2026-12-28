@@ -313,20 +313,34 @@ def tier_for(vram_gb: float, vendor: str = "none") -> str:
     return "cpu"
 
 
+def lipsync_engine(vram_gb: float, vendor: str = "none") -> str:
+    """Preferred lip-sync engine for a card: 'musetalk' on 6-16 GB GPUs (MuseTalk 1.5, MIT, ~4-7 GB),
+    'latentsync' on 20 GB+ (LatentSync 1.6, 512 px, ~18 GB), '' on CPU / Apple Silicon (both are CUDA-only)."""
+    if vendor in ("none", "apple", ""):
+        return ""
+    tier = tier_for(vram_gb, vendor)
+    return {"6g": "musetalk", "8g": "musetalk", "12g": "musetalk", "16g": "musetalk", "24g": "latentsync"}.get(tier, "")
+
+
 # What each VRAM tier runs (one model at a time; stages free VRAM in between). See docs/BLUEPRINT.md.
 TIER_PLANS: dict[str, dict] = {
     "cpu": {"asr": "large-v3-turbo/int8", "translate": "Hy-MT3-1.8B Q4_K_M (or 7B partial offload)",
             "tts": "voxcpm on CPU when RAM >= 12 GB, else edge draft", "lipsync": "", "bed": "htdemucs (CPU)"},
     "6g": {"asr": "large-v3-turbo/int8", "translate": "Hy-MT3-1.8B Q4_K_M (or 7B partial offload)",
-           "tts": "chatterbox (0.5B, ~2-4 GB) or voxcpm on CPU RAM", "lipsync": "", "bed": "htdemucs"},
+           "tts": "chatterbox (0.5B, ~2-4 GB) or voxcpm on CPU RAM",
+           "lipsync": "musetalk-1.5 (fp16, batch <= 4)", "bed": "htdemucs"},
     "8g": {"asr": "large-v3-turbo/fp16", "translate": "Hy-MT3-7B Q4_K_M (~7 GB @ 8K)",
-           "tts": "voxcpm (borderline) or chatterbox", "lipsync": "musetalk-1.5 (fp16)", "bed": "htdemucs_ft"},
+           "tts": "voxcpm (borderline) or chatterbox", "lipsync": "musetalk-1.5 (fp16) or latentsync-1.5 (deepcache)",
+           "bed": "htdemucs_ft"},
     "12g": {"asr": "large-v3-turbo/fp16", "translate": "Hy-MT3-7B Q8_0 (~10.6 GB @ 8K)",
-            "tts": "voxcpm (or maya2-native for hi/bn/indic)", "lipsync": "musetalk-1.5 / latentsync-1.5", "bed": "htdemucs_ft"},
+            "tts": "voxcpm (or maya2-native for hi/bn/indic)", "lipsync": "musetalk-1.5 (fp16) or latentsync-1.5 (deepcache)",
+            "bed": "htdemucs_ft"},
     "16g": {"asr": "large-v3-turbo/fp16", "translate": "Hy-MT3-7B Q8_0",
-            "tts": "voxcpm (or maya2-native for hi/bn/indic)", "lipsync": "musetalk-1.5 (latentsync-1.6 needs 18 GB)", "bed": "htdemucs_ft"},
+            "tts": "voxcpm (or maya2-native for hi/bn/indic)",
+            "lipsync": "musetalk-1.5 (fp16) - latentsync-1.6 needs 18 GB", "bed": "htdemucs_ft"},
     "24g": {"asr": "large-v3-turbo/fp16", "translate": "Hy-MT3-30B-A3B Q4_K_M (~21 GB)",
-            "tts": "voxcpm (or maya2-native for hi/bn/indic)", "lipsync": "latentsync-1.6", "bed": "htdemucs_ft"},
+            "tts": "voxcpm (or maya2-native for hi/bn/indic)", "lipsync": "latentsync-1.6 (512 px) or musetalk-1.5",
+            "bed": "htdemucs_ft"},
 }
 
 
@@ -460,7 +474,8 @@ def resolve(cfg, info: dict | None = None) -> dict:
         "torch": ti, "llama": llama, "needs_gpu_install": needs_gpu_install,
         "ram_gb": float(info.get("ram_gb") or 0.0), "cpu_count": int(info.get("cpu_count") or 1),
         "fallback": fallback, "info": info, "license": "any" if nc else "permissive",
-        "tier": tier, "plan": stage_plan(vram if vendor != "none" else 0.0, vendor, noncommercial=nc),
+        "tier": tier, "lipsync_engine": lipsync_engine(vram if vendor != "none" else 0.0, vendor),
+        "plan": stage_plan(vram if vendor != "none" else 0.0, vendor, noncommercial=nc),
     }
 
 
@@ -479,7 +494,7 @@ def describe(p: dict) -> str:
     s = (f"device={p['device']} [{gpu}] | tier={p.get('tier', tier_for(p.get('vram_gb', 0.0), vendor))} | "
          f"asr={p['asr_device']}/{p['asr_compute_type']} | "
          f"diarize={p['diarize_device']} | translate={p.get('llm_backend', 'cpu')} layers={p['llm_gpu_layers']} | "
-         f"tts={tts_txt}")
+         f"tts={tts_txt} | lipsync={p.get('lipsync_engine') or 'off'}")
     if p.get("fallback"):
         s += " | requested device unavailable -> cpu"
     if p.get("cuda_error"):

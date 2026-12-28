@@ -1252,6 +1252,13 @@ class TestUiSubtitleOptions(unittest.TestCase):
         _frames, job_cfg = self._job({"subs_position": "bogus"})
         self.assertEqual(job_cfg["subtitles"]["position"], "three_quarter")
 
+    def test_job_stream_maps_lipsync_toggle(self):
+        _frames, job_cfg = self._job({})
+        self.assertIs(job_cfg["lipsync"]["enabled"], False)     # off by default
+        frames, job_cfg = self._job({"lipsync": True})
+        self.assertIs(job_cfg["lipsync"]["enabled"], True)
+        self.assertIn("--lipsync", frames[0][0]["value"])
+
     def test_job_stream_sets_dub_language_from_label(self):
         # Bengali and Urdu are valid dub targets (draft voices) and must reach the job config.
         for code in ("bn", "ur"):

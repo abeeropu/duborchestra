@@ -236,13 +236,17 @@ class TestLipsyncAdapter(unittest.TestCase):
         self.assertEqual(r, {"applied": False, "video": self.video, "backend": "", "reason": "disabled"})
         self.assertEqual(logs, [])
 
-    def test_enabled_without_command_keeps_the_video_and_says_why(self):
+    def test_enabled_without_an_engine_keeps_the_video_and_says_why(self):
         logs: list[str] = []
         cfg = Config({"lipsync": {"enabled": True, "command": []}})
-        r = lipsync.run_lipsync(self.video, self.audio, self.out, self.work, cfg, log=logs.append)
+        r = lipsync.run_lipsync(self.video, self.audio, self.out, self.work, cfg, log=logs.append,
+                                info={"gpu": {"vendor": "none", "vram_gb": 0.0}})
         self.assertFalse(r["applied"])
-        self.assertEqual(r["reason"], "no command configured")
-        self.assertTrue(any("lipsync.command is empty" in ln for ln in logs))
+        self.assertIn("needs a CUDA GPU", r["reason"])
+        self.assertTrue(any("keeping the video without lip-sync" in ln for ln in logs))
+        off = Config({"lipsync": {"enabled": True, "command": [], "backend": "off"}})
+        r = lipsync.run_lipsync(self.video, self.audio, self.out, self.work, off, log=logs.append)
+        self.assertEqual(r["reason"], "lipsync.backend is off")
 
     def test_failing_tool_never_fails_the_job(self):
         logs: list[str] = []
@@ -325,12 +329,12 @@ class TestRenderQaBlueprint(unittest.TestCase):
         self.assertEqual(rep["lipsync"], qa["lipsync"])
         self.assertAlmostEqual(float(rep["final_duration"]), float(self.timeline["total_new"]), delta=0.3)
 
-    def test_requested_lipsync_without_a_tool_is_warned(self):
-        rep = self._run(self._cfg(enabled=True), "no_tool")
+    def test_requested_lipsync_without_an_engine_is_warned(self):
+        rep = self._run(self._cfg(enabled=True, backend="off"), "no_tool")
         qa = rep["qa"]
         self.assertTrue(qa["lipsync"]["enabled"])
         self.assertFalse(qa["lipsync"]["applied"])
-        self.assertEqual(qa["lipsync"]["reason"], "no command configured")
+        self.assertEqual(qa["lipsync"]["reason"], "lipsync.backend is off")
         self.assertTrue(any("lip-sync was requested but not applied" in w for w in qa["warnings"]))
 
     def test_lipsync_tool_replaces_the_final_video(self):

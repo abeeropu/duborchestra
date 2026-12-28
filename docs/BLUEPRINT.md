@@ -101,7 +101,8 @@ on non-talking shots. So the timing order must be:
    ├─ 8 align    speech-rate first, bounded video retime         [upgraded]
    ├─ 9 render   per-shot retime, bed per-shot atempo, ducking,
    │              two-pass EBU R128 loudnorm + true peak         [upgraded]
-   ├─ 10 lipsync optional external adapter (MuseTalk/LatentSync) [wired, opt-in]
+   ├─ 10 lipsync built-in MuseTalk 1.5 / LatentSync 1.5-1.6
+   │              (auto by VRAM) + custom command adapter       [wired, opt-in]
    └─ 11 QA      counts, duration drift, loudness, lip-sync,
                  round-trip WER (roadmap)                        [partly]
 ```
@@ -117,7 +118,7 @@ on non-talking shots. So the timing order must be:
 | TTS (low VRAM) | `Chatterbox Multilingual V3` (0.5B) | MIT | ~2–4 GB | 23 languages incl. Hindi; emotion `exaggeration`; archived + PerTh watermark; no numeric rate knob. |
 | TTS (draft) | `edge-tts` | — (free service) | CPU | Draft preview / fallback only. |
 | Source separation | `htdemucs_ft` (GPU) / `htdemucs` (CPU) | MIT | 2.6–6 GB | 4 stems; bed = drums+bass+other; vocals stem = clean clone reference. Optional Mel-Band RoFormer (MIT, 228M, ~1.5–4 GB, vocal SDR ~11 vs ~8.4). |
-| Lip-sync (opt-in) | MuseTalk 1.5 (≥8 GB) / LatentSync 1.5 (8 GB) / 1.6 (18 GB) | MIT / Apache-2.0 | 4–18 GB | MuseTalk = real-time, 256 px crop, soft detail; LatentSync = sharper 512 px, slow. Wav2Lip/Sonic excluded (non-commercial). |
+| Lip-sync (opt-in) | MuseTalk 1.5 (6–16 GB) / LatentSync 1.5 (8–16 GB) / 1.6 (18 GB+) | MIT / Apache-2.0 | 4–18 GB | **Wired** (auto by VRAM). MuseTalk = real-time, 256 px crop, soft detail, ~6.8–7.5 GB measured fp16, weights commercial-OK per project FAQ. LatentSync = sharper 512 px (1.6), slow, 1.5 fits 8 GB with DeepCache; weights commercial terms not stated. Wav2Lip/Sonic excluded (non-commercial). |
 | Loudness / mix | ffmpeg `loudnorm` two-pass (EBU R128) + ducking | — | CPU | Targets: −14 LUFS social, −16 podcast, −23 broadcast; true peak −1.5 dBTP. |
 | Ref denoise | DeepFilterNet3 (optional) | MIT/Apache | CPU real-time | Cleaner clone reference; not needed when Demucs vocals is clean. |
 
@@ -134,14 +135,14 @@ diarizer run on CPU; ONNX diarizer never needs VRAM.
 | Tier | ASR | Translate | TTS (auto) | Lip-sync | Separation | Notes |
 |---|---|---|---|---|---|---|
 | **CPU only** | turbo int8 | Hy-MT3-1.8B Q4 or 7B partial | VoxCPM2 CPU if RAM ≥ 12 GB else Edge | off | htdemucs CPU | slow but complete; 16 GB RAM recommended |
-| **6 GB** | turbo int8 | Hy-MT3-1.8B Q4 (or 7B partial offload) | Chatterbox V3 (fits) or VoxCPM2 on CPU RAM | off (MuseTalk fp16 borderline) | htdemucs | the "6 GB laptop" tier |
-| **8 GB** | turbo fp16 | Hy-MT3-7B Q4_K_M (~7 GB @ 8K) | VoxCPM2 (~8 GB, close: close other apps) or Chatterbox | MuseTalk 1.5 fp16 | htdemucs_ft | sweet spot for the client job |
-| **12 GB** | turbo fp16 | Hy-MT3-7B Q8_0 (~10.6 GB @ 8K) | VoxCPM2 comfortable | MuseTalk / LatentSync 1.5 | htdemucs_ft or Mel-Band RoFormer | |
-| **16 GB** | turbo fp16 | Hy-MT3-7B Q8_0 | VoxCPM2 + headroom | MuseTalk (LatentSync 1.6 needs 18 GB → use 1.5) | htdemucs_ft / RoFormer | Kaggle T4 / P100 class |
-| **24 GB** | turbo fp16 | Hy-MT3-30B-A3B Q4_K_M (~21 GB) | VoxCPM2 | LatentSync 1.6 | RoFormer | best quality |
+| **6 GB** | turbo int8 | Hy-MT3-1.8B Q4 (or 7B partial offload) | Chatterbox V3 (fits) or VoxCPM2 on CPU RAM | MuseTalk 1.5 fp16, batch ≤ 4 | htdemucs | the "6 GB laptop" tier; close other GPU apps |
+| **8 GB** | turbo fp16 | Hy-MT3-7B Q4_K_M (~7 GB @ 8K) | VoxCPM2 (~8 GB, close: close other apps) or Chatterbox | MuseTalk 1.5 fp16 (or LatentSync 1.5 + deepcache) | htdemucs_ft | sweet spot for the client job |
+| **12 GB** | turbo fp16 | Hy-MT3-7B Q8_0 (~10.6 GB @ 8K) | VoxCPM2 comfortable | MuseTalk 1.5 (or LatentSync 1.5 + deepcache) | htdemucs_ft or Mel-Band RoFormer | |
+| **16 GB** | turbo fp16 | Hy-MT3-7B Q8_0 | VoxCPM2 + headroom | MuseTalk 1.5 (LatentSync 1.6 needs 18 GB → use 1.5) | htdemucs_ft / RoFormer | Kaggle T4 / V100 16 GB class |
+| **24 GB** | turbo fp16 | Hy-MT3-30B-A3B Q4_K_M (~21 GB) | VoxCPM2 | LatentSync 1.6 (512 px) or MuseTalk 1.5 | RoFormer | L4 / A10 / RTX 3090-4090 |
 
-The profile already reports `device / asr / diarize / translate layers / tts`; this pass adds an explicit
-`tier` + `plan` (per-stage recommendation) to `hardware.resolve()` and logs it as `tier=12g`.
+The profile reports `device / asr / diarize / translate layers / tts / lipsync`; `hardware.resolve()`
+adds `tier`, `lipsync_engine` and the per-stage `plan`, logged as `tier=12g | ... | lipsync=musetalk`.
 
 ## 7. Timing policy v2 ("dynamic duration" without slow motion)
 
@@ -179,18 +180,45 @@ picture stays at natural speed.
 - Optional (roadmap): DeepFilterNet3 on clone references, Mel-Band RoFormer stems, per-line loudness
   match before the bus.
 
-## 9. Lip-sync (the HeyGen differentiator, opt-in)
+## 9. Lip-sync (the HeyGen differentiator, opt-in, built-in engines)
 
-- `lipsync.enabled: false` by default (needs a GPU ≥ 8 GB and a model download).
-- `lipsync.command`: argv template with `{video}`, `{audio}`, `{out}`, `{workdir}` placeholders — works
-  with any local tool (MuseTalk inference script, LatentSync `inference.sh`, a custom wrapper).
-- Runs inside `run_render` after mux and before subtitle burn; a missing/failing tool never fails the
-  job (keeps the non-lip-synced final, QA records `lipsync.applied=false` + warning).
-- Recommended defaults: MuseTalk 1.5 (MIT, ~4–7 GB, real-time) for 8–16 GB; LatentSync 1.6 (18 GB) for
-  24 GB; only on shots with a visible face and only for the speaking person's turns (roadmap: face
-  boxes per shot to mask non-speaking mouths).
+- `lipsync.enabled: false` by default (needs a GPU ≥ 5 GB and a cloned engine + weights download).
+- `lipsync.backend: auto` (default) picks the engine from the detected VRAM
+  (`hardware.lipsync_engine`: 6g/8g/12g/16g → `musetalk`, 24g → `latentsync`, CPU/Apple/2–4 GB → none)
+  and the first checkout it finds (`lipsync.repo_dir` — the repo or its parent —, cwd, project folder,
+  home; `musetalk/` vs `latentsync/` package folder tells the repos apart). Explicit `musetalk` /
+  `latentsync` forces one; `off` disables; a non-empty `lipsync.command` always wins.
+- **MuseTalk 1.5** (MIT, 256 px crop): argv built for the checkout —
+  `python -m scripts.inference --inference_config <workdir>/lipsync/musetalk_inference.yaml
+  --result_dir <workdir>/lipsync/musetalk_out --unet_model_path models/musetalkV15/unet.pth
+  --unet_config models/musetalkV15/musetalk.json --batch_size {4 below 8 GB, else 8} --use_float16
+  --ffmpeg_path <dir> [--version v15 --parsing_mode jaw --extra_margin 10]` with cwd = repo. The YAML is
+  written per run (`task_0: video_path, audio_path, result_name: lipsync_raw.mp4`); the output is picked
+  from `result_dir/<version>/` (MuseTalk exits 0 even when a task fails, so a missing file = not applied).
+  v1.0 checkouts (no `--version`/`--parsing_mode` in `scripts/inference.py`) get the v1 argv instead;
+  `lipsync.model: auto` prefers v15 weights, falls back to v1 when only `models/musetalk/` exists.
+- **LatentSync 1.5 / 1.6** (Apache-2.0 code): argv
+  `python -m scripts.inference --unet_config_path configs/unet/stage2.yaml|stage2_512.yaml
+  --inference_ckpt_path checkpoints/latentsync_unet.pt --inference_steps 20 --guidance_scale 1.5
+  --video_path {video} --audio_path {audio} --video_out_path <workdir>/lipsync/latentsync_raw.mp4
+  --temp_dir <workdir>/lipsync/latentsync_temp [--enable_deepcache]` with cwd = repo. `auto` picks 1.6
+  only at ≥ 18 GB VRAM and when `configs/unet/stage2_512.yaml` exists, else 1.5 (DeepCache on by default
+  so 1.5 fits 8 GB). Missing config / checkpoint / whisper files are reported with the setup hint.
+- **Dub audio is re-muxed:** the built-in engines write a raw video; DubOrchestra re-muxes it with the
+  dub audio mix (`-c:v copy -c:a aac -q:a 2`, no `-shortest`) into `final_lipsync.mp4`, so the delivered
+  video always carries the exact dub track even if the engine's own audio muxing dropped or trimmed it.
+- Runs inside `run_render` after mux and before subtitle burn; any failure (repo not found, weights
+  missing, non-zero exit, missing output, remux error) never fails the job — it keeps the non-lip-synced
+  final and QA records `lipsync.applied=false`, `backend`, `reason` + a warning.
+- `lipsync.command` (argv template with `{video} {audio} {out} {workdir} {plan}`) remains for other
+  tools (InfiniteTalk, a custom wrapper); `{plan}` = `lipsync_plan.json` with shots (orig/new start/end,
+  speed) + dub lines (id, speaker, new_start, new_end) for turn-aware cropping.
 - Because lips are re-rendered, the solver unlocks a larger video stretch band (0.88–1.12) when
   lip-sync is on.
+- License note: MuseTalk weights are MIT and the project's Commercial Use FAQ allows commercial use;
+  LatentSync weights have no stated commercial terms → prefer MuseTalk for paid client work.
+- Remaining gap: multi-face scenes (only the active speaker should be re-rendered) and per-shot face
+  detection are roadmap — both engines today process the dominant face of the whole frame.
 
 ## 10. QA gates & "better than HeyGen" proof
 
@@ -246,13 +274,17 @@ Checked before wiring:
   `timing.max_video_speed: 1.08`, `timing.lipsync_min_video_speed: 0.88`,
   `timing.lipsync_max_video_speed: 1.12`, `render.duck_db: 6.0`, `render.loudnorm: true`,
   `render.loudness_lufs: -14.0`, `render.true_peak_db: -1.5`, `lipsync.enabled: false`,
-  `lipsync.command: []`, `lipsync.timeout: 3600`, `tts.chatterbox_model`, `tts.exaggeration`,
-  `tts.cfg_weight`.
+  `lipsync.backend: auto`, `lipsync.repo_dir: ""`, `lipsync.python: ""`, `lipsync.model: auto`,
+  `lipsync.batch_size: 0`, `lipsync.float16: true`, `lipsync.parsing_mode: jaw`, `lipsync.extra_margin: 10`,
+  `lipsync.steps: 20`, `lipsync.guidance_scale: 1.5`, `lipsync.deepcache: true`, `lipsync.command: []`,
+  `lipsync.timeout: 7200`, `tts.chatterbox_model`, `tts.exaggeration`, `tts.cfg_weight`.
 - `duborchestra/stages/align.py`: lip-sync-aware speed band, summary `slow_shots`/`fast_shots`.
 - `duborchestra/stages/translate.py`: shrink pass for over-budget dub lines, tighter `over_budget`.
 - `duborchestra/stages/render.py`: bed ducking, two-pass R128 loudnorm, QA warnings (slow shots,
   needs_rewrite, loudness, lip-sync), lip-sync hook.
-- `duborchestra/stages/lipsync.py`: external command adapter.
+- `duborchestra/stages/lipsync.py`: built-in MuseTalk 1.5 / LatentSync 1.5-1.6 engine adapter (engine
+  choice by VRAM, argv + inference yaml, raw-video re-mux with the dub audio) + custom `lipsync.command`
+  template + `{plan}` hand-off.
 - `duborchestra/stages/tts.py`: `ChatterboxBackend` (low-VRAM tier) + `make_backend` dispatch.
 - `duborchestra/hardware.py`: `tier_for()` + `TIER_PLANS` + `stage_plan()`, `tier` + per-stage `plan`
   in the `resolve()` profile, `describe` shows `tier=`, 6 GB cards auto-select Chatterbox on the GPU
@@ -599,9 +631,55 @@ place (ffmpeg `atrim`, threshold `tts.silence_trim_db: -40` dB relative to the c
   `test_render_bed` updated to look at the slowed segment instead of `shots[0]`.
 - Full suite **555 tests OK** (2 skipped), `compileall` clean, `smoke_render` OK,
   `config.example.yaml` == `DEFAULTS`.
-- Not fixed by this pass: face/mouth re-rendering. `lipsync.enabled` only runs a user-supplied
-  `lipsync.command` (MuseTalk / LatentSync); until an engine is wired, slowed picture segments
-  still move the lips slower than the speech. On the user's laptop (MX250 2 GB, CPU torch, 12.7 GB
-  RAM) auto TTS resolves to `edge` draft voices; a cloned voice locally needs
-  `tts.device: cpu` (VoxCPM2 in RAM) or student-mode XTTS.
+- Not fixed by this pass: face/mouth re-rendering itself — see §18 (MuseTalk 1.5 / LatentSync 1.5-1.6
+  are now wired as built-in engines; until an engine is cloned, slowed picture segments still move the
+  lips slower than the speech). On the user's laptop (MX250 2 GB, CPU torch, 12.7 GB RAM) auto TTS
+  resolves to `edge` draft voices; a cloned voice locally needs `tts.device: cpu` (VoxCPM2 in RAM) or
+  student-mode XTTS.
+
+## 18. Lip-sync engines for real GPU tiers (6 / 8 / 12 / 16 / 24 GB)
+
+User direction: stop optimising for the 2 GB laptop card; target real GPUs (cloud T4 / L4 / A10 and
+6–16 GB desktop cards). Both open-source engines that fit permissive licensing are now wired as
+built-in backends instead of a hand-written `lipsync.command`:
+
+- **`hardware.lipsync_engine(vram, vendor)`**: `musetalk` on the 6g / 8g / 12g / 16g tiers,
+  `latentsync` on 24g (LatentSync 1.6, 512 px, needs ~18 GB), `""` on CPU / Apple Silicon / ≤ 4 GB
+  cards. Added to `hardware.resolve()` as `lipsync_engine` and to `describe()` (`lipsync=…`), and
+  `TIER_PLANS[...]["lipsync"]` now lists MuseTalk for 6g too (fp16, batch ≤ 4; official min 4 GB).
+- **`lipsync.choose_engine(cfg, info)`**: `command` (non-empty template) → `off` → explicit
+  `musetalk`/`latentsync` (must have a repo) → `auto` (VRAM preference order, then the first checkout
+  found). Every "nothing can run" case returns an actionable reason (needs a CUDA GPU ≥ 4.5 GB;
+  engine repo not found → clone URL + download script; installed engine does not fit the VRAM).
+- **`lipsync.engine_invocation(...)`**: builds the exact argv + env + cwd for the checkout and writes
+  the per-run inference YAML (MuseTalk) / output path (LatentSync). MuseTalk version from
+  `models/musetalkV15/unet.pth` vs `models/musetalk/pytorch_model.bin` (v15 preferred), old 1.0
+  checkouts detected from the CLI flags in `scripts/inference.py`; LatentSync 1.5 vs 1.6 from
+  `configs/unet/stage2*.yaml` + VRAM (`--enable_deepcache` default on). Missing weights/config/whisper
+  files are reported before running.
+- **Raw video → dub audio remux**: both engines write their own video (`--video_out_path` for
+  LatentSync, `result_dir/<version>/lipsync_raw.mp4` for MuseTalk); `run_lipsync` re-muxes it with the
+  dub audio mix (`ffmpeg -c:v copy -c:a aac -q:a 2`, no `-shortest`) into `final_lipsync.mp4`.
+  MuseTalk exits 0 even when a task throws (it prints `Error occurred during processing`), so the
+  output file check + error-line extraction is what decides `applied`.
+- **UI / CLI / doctor**: UI checkbox **Lip-sync (re-render the mouth)** → `job_config.yaml`
+  `lipsync.enabled`; `duborchestra run --lipsync`; `duborchestra doctor` prints the chosen engine +
+  repo path or the reason none is available.
+- **License notes recorded in the registry**: MuseTalk 1.5 weights MIT, commercial use allowed per the
+  project's Commercial Use FAQ; LatentSync code Apache-2.0 but weight commercial terms are not stated.
+- **Validation**: new `tests/test_lipsync_engines.py` (19 tests) — engine choice per VRAM tier
+  (6/8/12/16 → musetalk, 24 → latentsync, 2 GB/CPU/Apple → none), fallback when only one repo is
+  installed, explicit backend/command precedence, MuseTalk 1.5 argv + YAML + 6 GB batch 4 + float16
+  off + batch override + v1.0 checkout + missing weights; LatentSync 1.5/1.6 argv + deepcache + steps
+  + guidance + missing config/weights/whisper; end-to-end runs with fake `scripts/inference.py`
+  checkouts writing real mp4s (raw silent video + dub wav → output has audio, duration matches, cwd =
+  repo, engine argv recorded), engine exit 0 without output, non-zero exit, custom command wins.
+  Updated: `test_blueprint_tiers.py` (6 GB lip-sync plan + `lipsync_engine`/`describe`), the two
+  `test_blueprint_audio.py` no-engine tests, `test_languages_subtitles.py` (UI `--lipsync` toggle).
+- **Not covered here**: no real GPU run of MuseTalk/LatentSync in this pass (the engines and weights
+  are not installed on the dev laptop); the argv matches the upstream `scripts/inference.py` argument
+  parsers checked on GitHub (MuseTalk main: `--version v15|v1`, `--parsing_mode`, `--extra_margin`,
+  `result_name`; LatentSync main: `stage2_512.yaml`, `--enable_deepcache`, `--video_out_path`).
+  First real run on a 6–24 GB card may still surface a checkout-specific quirk (e.g. a 1.0-era MuseTalk
+  without `scripts/__init__.py`) — it fails soft and the QA reason carries the engine's last error line.
 

@@ -88,13 +88,16 @@ MODELS: list[dict] = [
          notes="online Microsoft service (not open, needs internet); kept as the last-resort draft voice"),
     # ------------------------------------------------------------------ lip-sync
     dict(stage="lipsync", id="MuseTalk 1.5", license="MIT", license_class="permissive",
-         languages="face crop 256 px", vram_gb=5.0, role="8-16 GB via lipsync.command",
-         notes="real-time, single face; best cost/quality for a talking-head reel"),
+         languages="face crop 256 px", vram_gb=5.0, role="auto on 6-16 GB GPUs (lipsync.backend: auto|musetalk)",
+         notes="real-time, single face; official min 4 GB, measured peak ~6.8-7.5 GB fp16 (6 GB cards: batch <= 4); "
+               "weights OK for commercial use per the Commercial Use FAQ; cloned repo + sh download_weights.sh"),
     dict(stage="lipsync", id="LatentSync 1.5 / 1.6", license="Apache-2.0", license_class="permissive",
-         languages="face crop", vram_gb=8.0, role="8 GB / 24 GB via lipsync.command",
-         notes="diffusion lip-sync; 1.6 is 512 px and needs ~18 GB"),
+         languages="face crop 256 / 512 px", vram_gb=8.0,
+         role="auto on 24 GB (1.6) / optional on 8-16 GB (1.5, deepcache)",
+         notes="diffusion lip-sync; 1.5 min 8 GB with --enable_deepcache (10.7 GB raw), 1.6 is 512 px and needs ~18 GB; "
+               "weights license: commercial terms not stated by the authors"),
     dict(stage="lipsync", id="InfiniteTalk (MeiGen)", license="Apache-2.0", license_class="permissive",
-         languages="talking video", vram_gb=24.0, role="quality frontier via lipsync.command",
+         languages="talking video", vram_gb=24.0, role="quality frontier via lipsync.command (not wired)",
          notes="sparse-frame video dubbing: lips + head motion + body + expressions, long videos; Wan-based, heavy"),
     dict(stage="lipsync", id="Wav2Lip / Sonic", license="research / non-commercial", license_class="noncommercial",
          languages="face crop", vram_gb=4.0, role="not wired",

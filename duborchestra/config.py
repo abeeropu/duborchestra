@@ -151,12 +151,22 @@ DEFAULTS: dict = {
         "burn_subtitles": False,
     },
     "lipsync": {
-        "enabled": False,          # opt-in: re-render the speaker's mouth to the dubbed audio (GPU >= 8 GB + a local tool)
-        # argv template; placeholders {video} {audio} {out} {workdir} {plan}. Example (MuseTalk 1.5):
-        # ["python", "-m", "musetalk.inference", "--video", "{video}", "--audio", "{audio}", "--out", "{out}"]
-        # {plan} = lipsync_plan.json (shots + lines with new_start/new_end/speaker), written next to the video
+        "enabled": False,          # opt-in: re-render the speaker's mouth to the dubbed audio (GPU >= 5 GB)
+        "backend": "auto",         # auto | musetalk | latentsync | off  (auto = by VRAM: MuseTalk 6-16 GB, LatentSync 24 GB)
+        "repo_dir": "",            # MuseTalk / LatentSync checkout (or its parent folder); "" = search cwd, project folder, home
+        "python": "",              # interpreter for the engine venv ("" = the current python)
+        "model": "auto",           # auto | v15 / v1 (MuseTalk) | 1.5 / 1.6 (LatentSync)
+        "batch_size": 0,           # MuseTalk frames per batch: 0 = auto (4 below 8 GB VRAM, 8 above)
+        "float16": True,           # MuseTalk --use_float16
+        "parsing_mode": "jaw",     # MuseTalk 1.5 face blending: jaw | face
+        "extra_margin": 10,        # MuseTalk 1.5 extra chin margin (px of the face crop)
+        "steps": 20,               # LatentSync diffusion steps (20-50)
+        "guidance_scale": 1.5,     # LatentSync guidance (1.0-3.0)
+        "deepcache": True,         # LatentSync --enable_deepcache (fits 1.5 into 8 GB)
+        # custom argv template; wins over `backend` when non-empty. Placeholders {video} {audio} {out}
+        # {workdir} {plan}; {plan} = lipsync_plan.json (shots + lines with new_start/new_end/speaker)
         "command": [],
-        "timeout": 3600,
+        "timeout": 7200,
     },
     "chunk": {
         "enabled": True,               # long videos are split into pieces, dubbed, then stitched back
