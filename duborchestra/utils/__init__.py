@@ -7,6 +7,7 @@ from .ffmpeg import (
     decode_audio,
     dump_probe,
     extract_wav,
+    input_stamp,
     mux,
     probe,
     run,
@@ -19,6 +20,6 @@ from .srt import fmt_ts, write_srt
 
 __all__ = [
     "audio_duration", "bin_path", "burn_subtitles", "concat_videos", "cut_audio", "decode_audio", "dump_probe",
-    "extract_wav", "mux", "probe", "run", "stitch_videos", "write_wav", "load_json", "save_json", "fmt_ts", "write_srt",
+    "extract_wav", "input_stamp", "mux", "probe", "run", "stitch_videos", "write_wav", "load_json", "save_json", "fmt_ts", "write_srt",
     "ass_color", "fmt_ass_ts", "subtitle_lines", "write_ass",
 ]

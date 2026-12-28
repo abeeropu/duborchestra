@@ -95,6 +95,23 @@ def _workdir_path(cfg) -> Path:
     return wd.resolve()
 
 
+def _new_job_dir(base: Path) -> Path:
+    """Create a fresh job folder `job_YYYYmmdd_HHMMSS` under `base` (never reuses an existing one).
+
+    Two submissions inside the same second would otherwise share the folder (mkdir exist_ok=True),
+    overwrite each other's job_config.yaml and read each other's cached stage artifacts.
+    """
+    stem = f"job_{time.strftime('%Y%m%d_%H%M%S')}"
+    n = 1
+    while True:
+        d = Path(base) / (stem if n == 1 else f"{stem}_{n}")
+        try:
+            d.mkdir(parents=True, exist_ok=False)
+            return d
+        except FileExistsError:
+            n += 1
+
+
 def allowed_paths(cfg) -> list[str]:
     """Folders Gradio may serve files from (launch(allowed_paths=...)).
 
@@ -330,8 +347,7 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
     c.set("source_lang", "auto" if str(src).startswith("Auto") else str(src).split(" ")[0])
     c.set("target_lang", str(tgt).split(" ")[0])
     c.set("diarize.num_speakers", None)          # speakers are always auto-detected
-    job_dir = _workdir_path(c) / f"job_{time.strftime('%Y%m%d_%H%M%S')}"
-    job_dir.mkdir(parents=True, exist_ok=True)
+    job_dir = _new_job_dir(_workdir_path(c))
     c.set("workdir", str(job_dir))
 
     # "Remove background sound": ON -> dubbed voices only (no bed); OFF -> keep the config bed (vocal-separated by default).

@@ -15,7 +15,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from ..languages import EDGE_VOICES, clone_supported
-from ..utils import audio_duration, cut_audio, load_json, save_json
+from ..utils import audio_duration, cut_audio, input_stamp, load_json, save_json
 
 
 # --------------------------------------------------------------------------- refs
@@ -52,11 +52,18 @@ def build_refs(turns: list[dict], lines: list[dict], cfg, workdir: Path, audio_s
     refs_dir = workdir / "refs"
     refs_dir.mkdir(parents=True, exist_ok=True)
     refs = pick_refs(turns, lines, cfg)
+    # reference clips belong to ONE source audio: when the input changed (new file / --force on a
+    # different video in the same workdir) the old clips must not be handed to the clone model
+    stamp = input_stamp(audio_src)
+    stamp_path = refs_dir / "_source.json"
+    cached = bool(stamp) and load_json(stamp_path, {}) == stamp
     for spk, ref in refs.items():
         wav = refs_dir / f"{spk}.wav"
-        if not wav.exists():
+        if not cached or not wav.exists() or wav.stat().st_size <= 44:
             cut_audio(audio_src, wav, ref["start"], ref["end"] - ref["start"], sr=16000)
         ref["audio"] = str(wav)
+    if stamp:
+        save_json(stamp_path, stamp)
     save_json(refs_dir / "refs.json", refs)
     return refs
 
@@ -226,6 +233,94 @@ def make_backend(cfg):
     raise ValueError(f"unknown tts backend: {backend}")
 
 
+def _remove(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _cached_duration(wav: Path, sidecar: Path, text: str) -> float | None:
+    """Duration of a reusable cached wav, or None when the cache is missing, stale or corrupt.
+
+    `sidecar` (line_XXXX.txt) holds the exact text the wav was synthesized from: when the dub text
+    changed (re-translate / --force with a new translation) the old audio must not be reused.
+    A legacy cache without a sidecar is trusted once and then tracked.
+    """
+    if not wav.exists() or wav.stat().st_size == 0:
+        return None
+    if sidecar.exists():
+        try:
+            if sidecar.read_text(encoding="utf-8") != text:
+                return None
+        except OSError:
+            return None
+    try:
+        dur = audio_duration(wav)
+    except Exception as exc:  # noqa: BLE001 - corrupt leftover (partial / zero-byte file)
+        print(f"[tts] cached wav {wav.name} is unreadable ({exc}) - synthesizing it again")
+        dur = 0.0
+    if dur <= 0.0:
+        _remove(wav)
+        return None
+    if not sidecar.exists():
+        try:
+            sidecar.write_text(text, encoding="utf-8")
+        except OSError:
+            pass
+    return dur
+
+
+def _synthesize(ln: dict, text: str, wav: Path, sidecar: Path, backend, refs: dict,
+                spk_index: dict[str, int]) -> float:
+    """Run the backend for one line; returns the audio duration (0.0 on failure, partial wav removed)."""
+    try:
+        if isinstance(backend, EdgeBackend):
+            backend.synth(text, wav, None, spk_index.get(ln["speaker"], 0))
+        else:
+            backend.synth(text, wav, refs.get(ln["speaker"]))
+    except Exception as exc:  # noqa: BLE001 - one bad line must not kill the run
+        print(f"[tts] line {ln['id']} failed: {exc}")
+        _remove(wav)                               # a partial file must never look like a cache hit
+        return 0.0
+    try:
+        dur = audio_duration(wav) if wav.exists() and wav.stat().st_size > 0 else 0.0
+    except Exception as exc:  # noqa: BLE001
+        print(f"[tts] line {ln['id']} produced an unreadable wav ({exc})")
+        dur = 0.0
+    if dur <= 0.0:
+        _remove(wav)
+        return 0.0
+    try:
+        sidecar.write_text(text, encoding="utf-8")
+    except OSError:
+        pass
+    return dur
+
+
+def _voice_line(ln: dict, backend, refs: dict, spk_index: dict[str, int], wav_dir: Path) -> None:
+    """Synthesize (or reuse) one line's dub audio in place: sets audio_path/audio_dur or a flag.
+
+    Fail closed: only the dub-language `translation` is ever spoken - never `text` (the source
+    language). That fallback is how an undubbed video once shipped with a cloned voice reading
+    the original text.
+    """
+    text = str(ln.get("translation") or "").strip()
+    if not text:
+        ln["flags"].append("empty_text" if "translation" in ln else "missing_translation")
+        return
+    wav = wav_dir / f"line_{int(ln['id']):04d}.wav"
+    sidecar = wav.with_suffix(".txt")
+    dur = _cached_duration(wav, sidecar, text)
+    if dur is None:
+        dur = _synthesize(ln, text, wav, sidecar, backend, refs, spk_index)
+    if dur > 0.0:
+        ln["audio_path"] = str(wav)
+        ln["audio_dur"] = round(dur, 3)
+    else:
+        ln["flags"].append("tts_failed")
+
+
 def run_tts(lines: list[dict], refs: dict, cfg, workdir: Path, out_path: str | Path) -> list[dict]:
     workdir = Path(workdir)
     wav_dir = workdir / "tts"
@@ -263,23 +358,8 @@ def run_tts(lines: list[dict], refs: dict, cfg, workdir: Path, out_path: str | P
     out_lines = []
     for ln in lines:
         ln = dict(ln)
-        ln.setdefault("flags", [])
-        text = (ln.get("translation") or ln.get("text") or "").strip()
-        wav = wav_dir / f"line_{int(ln['id']):04d}.wav"
-        if not text:
-            ln["flags"].append("empty_text")
-        elif not wav.exists() or wav.stat().st_size == 0:
-            try:
-                if isinstance(backend, EdgeBackend):
-                    backend.synth(text, wav, None, spk_index.get(ln["speaker"], 0))
-                else:
-                    backend.synth(text, wav, refs.get(ln["speaker"]))
-            except Exception as exc:  # noqa: BLE001 - one bad line must not kill the run
-                print(f"[tts] line {ln['id']} failed: {exc}")
-                ln["flags"].append("tts_failed")
-        if wav.exists() and wav.stat().st_size > 0:
-            ln["audio_path"] = str(wav)
-            ln["audio_dur"] = round(audio_duration(wav), 3)
+        ln["flags"] = list(ln.get("flags") or [])      # own copy: never mutate the caller's flag list
+        _voice_line(ln, backend, refs, spk_index, wav_dir)
         out_lines.append(ln)
 
     save_json(out_path, out_lines)

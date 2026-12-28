@@ -853,6 +853,21 @@ class TestBootstrapMain(unittest.TestCase):
             ui_app._keep_alive("", watch=watch)
         self.assertEqual(len(calls), 1)
 
+    def test_new_job_dir_never_reuses_an_existing_folder(self):
+        # Two jobs submitted in the same second used to share job_YYYYmmdd_HHMMSS (mkdir exist_ok) and
+        # overwrite each other's job_config.yaml / cached stages.
+        from duborchestra.ui import app as ui_app
+        base = Path(self.base) / "jobs"
+        base.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(ui_app.time, "strftime", lambda fmt: "20261229_010203"):
+            a = ui_app._new_job_dir(base)
+            b = ui_app._new_job_dir(base)
+            c = ui_app._new_job_dir(base)
+        self.assertEqual(a.name, "job_20261229_010203")
+        self.assertEqual(b.name, "job_20261229_010203_2")
+        self.assertEqual(c.name, "job_20261229_010203_3")
+        self.assertTrue(a.is_dir() and b.is_dir() and c.is_dir())
+
     def test_downloads_root_per_host_and_env_override(self):
         from duborchestra.ui import app as ui_app
         with mock.patch.dict(os.environ, {}, clear=False):

@@ -215,6 +215,12 @@ class UniversalDubber:
         subs_total = 0
         summary = {"lines": 0, "pushed": 0, "stretched": 0, "needs_review": 0, "shots_retimed": 0}
         pieces: list[dict] = []
+        qa_acc = {"lines": 0, "dubbed_lines": 0, "silent_lines": 0, "translate_failed": 0,
+                  "same_as_source": 0, "tts_failed": 0, "no_audio": 0, "dubbed_seconds": 0.0}
+        qa_warnings: list[str] = []
+        qa_beds: list[str] = []
+        qa_req: list[str] = []
+        qa_pieces = 0
         for r in recs:
             cdir = Path(r["chunk_dir"])
             tl = load_json(cdir / "08_timeline.json", {}) or {}
@@ -227,12 +233,21 @@ class UniversalDubber:
             else:                                   # default SRT = dub language, every line
                 rows += [{"new_start": offset + float(ln.get("new_start", ln["start"])),
                           "new_end": offset + float(ln.get("new_end", ln["end"])),
-                          "text": str(ln.get("translation") or ln.get("text") or "")} for ln in lines]
+                          "text": str(ln.get("translation") or "")} for ln in lines]
             for k in summary:
                 summary[k] += int((tl.get("summary") or {}).get(k, 0) or 0)
             total_new += out_d
             total_orig += float(tl.get("total_orig") or 0.0)
             rep = load_json(cdir / FINAL_DIR / "timing_report.json", {}) or {}
+            q = rep.get("qa") or {}
+            if q:                                   # aggregate the per-piece QA so a long video reports like a short one
+                qa_pieces += 1
+                for k in qa_acc:
+                    qa_acc[k] += float(q.get(k) or 0.0) if k == "dubbed_seconds" else int(q.get(k) or 0)
+                qa_beds.append(str(q.get("bed", "none")))
+                qa_req.append(str(q.get("bed_requested", "")))
+                for w in q.get("warnings") or []:
+                    qa_warnings.append(f"piece {int(r['index']) + 1}: {w}")
             pieces.append({"index": r["index"], "start": r["start"], "end": r["end"],
                            "out_start": round(offset, 3), "out_duration": round(out_d, 3),
                            "subtitles": (rep.get("subtitles") or {}).get("mode", "off")})
@@ -257,6 +272,15 @@ class UniversalDubber:
             "pieces": pieces,
             "subtitles": sub_info,
         }
+        if qa_pieces:
+            qa_acc["dubbed_seconds"] = round(qa_acc["dubbed_seconds"], 2)
+            report["qa"] = {
+                "ok": not qa_warnings,
+                **qa_acc,
+                "bed": qa_beds[0] if len(set(qa_beds)) == 1 else "mixed",
+                "bed_requested": qa_req[0] if len(set(qa_req)) == 1 else "mixed",
+                "warnings": qa_warnings,
+            }
         save_json(self.out_dir / "timing_report.json", report)
         self.log(f"[stitch] done in {time.time() - t0:.1f}s: {fin.get('duration')}s {fin.get('width')}x{fin.get('height')} "
                  f"| {n} piece(s), {len(rows)} subtitle line(s)")

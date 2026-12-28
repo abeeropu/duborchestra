@@ -98,9 +98,25 @@ class Pipeline:
             return
         self.log(f"{tag} run  {name}")
         t0 = time.time()
-        getattr(self, f"_stage_{name}")()
+        try:
+            getattr(self, f"_stage_{name}")()
+        except Exception:
+            # A stage that failed must not leave its artifact behind: several stages save their JSON
+            # before their fail-closed gate raises (run_tts saves 07_tts.json, then the 0/N gate aborts),
+            # and a cached artifact of a failed stage makes the next run log "skip <stage> (cached)" and
+            # die later in a different stage. Drop it so the next run retries this stage.
+            self._drop_artifact(name)
+            raise
         release_gpu_memory()               # one model at a time: give this stage's VRAM back before the next
         self.log(f"{tag} done {name} ({time.time() - t0:.1f}s)")
+
+    def _drop_artifact(self, name: str) -> None:
+        p = self.art(name)
+        try:
+            if p.is_file():
+                p.unlink()
+        except OSError as exc:
+            self.log(f"[warn] could not remove the failed {name} artifact {p.name}: {exc}")
 
     # ------------------------------------------------------------------- stages
     def _stage_extract(self) -> None:

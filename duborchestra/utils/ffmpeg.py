@@ -121,6 +121,16 @@ def audio_duration(path: str | Path) -> float:
     return float(probe(path).get("duration") or 0.0)
 
 
+def input_stamp(path: str | Path) -> dict:
+    """Identity of a source file (path, size, mtime) used to validate cached artifacts cut from it."""
+    p = Path(path)
+    try:
+        st = p.stat()
+    except OSError:
+        return {}
+    return {"input": str(p), "size": int(st.st_size), "mtime": round(float(st.st_mtime), 3)}
+
+
 def concat_videos(parts: list[str | Path], dst: str | Path, workdir: str | Path) -> None:
     """Concat same-codec video parts with the concat demuxer (stream copy)."""
     if not parts:

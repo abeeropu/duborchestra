@@ -136,6 +136,17 @@ class TestSeparateBed(unittest.TestCase):
             self.assertEqual(out2, out)
             self.assertEqual(self.ctor_calls, 1)
 
+    def test_bed_cache_is_rebuilt_when_the_input_changes(self):
+        # --force with a different video in the same workdir reused the old video's music bed.
+        with mock.patch.dict(sys.modules, self._fake_modules()):
+            render._separate_bed(self.wav, self.work, Config(), log=lambda *_: None)
+            render._separate_bed(self.wav, self.work, Config(), log=lambda *_: None)   # same input -> cached
+            self.assertEqual(self.ctor_calls, 1)
+            _stereo_wav(self.wav, seconds=1.0)                                         # input replaced
+            out = render._separate_bed(self.wav, self.work, Config(), log=lambda *_: None)
+        self.assertEqual(self.ctor_calls, 2)
+        self.assertEqual(out, self.work / "bed_demucs.wav")
+
     def test_gpu_picks_best_model_and_cpu_override_is_respected(self):
         with mock.patch.dict(sys.modules, self._fake_modules(cuda=True)):
             render._separate_bed(self.wav, self.work, Config(), log=lambda *_: None)

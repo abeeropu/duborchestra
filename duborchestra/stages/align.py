@@ -18,6 +18,9 @@ from __future__ import annotations
 
 import bisect
 
+# flags owned by this stage (recomputed on every solve; never inherited from an input line)
+TIMING_FLAGS = frozenset({"pushed", "pushed_after_stretch", "stretched", "needs_rewrite", "no_audio"})
+
 
 def _shot_index(shot_starts: list[float], t: float) -> int:
     k = bisect.bisect_right(shot_starts, t) - 1
@@ -71,7 +74,10 @@ def solve_timeline(lines: list[dict], shots: list[dict], timing: dict) -> dict:
             continue
 
         ln = lines[idx]
-        flags: list[str] = []
+        # keep the flags from translate/tts (over_budget, same_as_source, translate_failed, tts_failed,
+        # empty_text...) - the render QA block counts them. Timing flags are always recomputed here,
+        # so a timing flag inherited from an earlier timeline is dropped first.
+        flags: list[str] = [str(f) for f in (ln.get("flags") or []) if str(f) not in TIMING_FLAGS]
         new_start = t + delta
 
         # ripple: keep at least min_gap after the previous line
@@ -109,7 +115,7 @@ def solve_timeline(lines: list[dict], shots: list[dict], timing: dict) -> dict:
             "new_start": round(new_start, 3),
             "new_end": round(new_end, 3),
             "audio_speed": round(speed, 4),
-            "flags": flags,
+            "flags": list(dict.fromkeys(flags)),
         })
         out_lines.append(item)
 

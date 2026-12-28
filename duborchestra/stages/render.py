@@ -12,6 +12,8 @@ from ..utils import (
     concat_videos,
     decode_audio,
     fmt_ts,
+    input_stamp,
+    load_json,
     mux,
     probe,
     run,
@@ -70,11 +72,14 @@ def _separate_bed(input_path: str | Path, workdir: Path, cfg, log=print) -> Path
     """Vocal separation: keep only the music / sound effects (Demucs `no_vocals`) as the background bed.
 
     Loads the audio with ffmpeg and runs the separator on tensors directly (no torchaudio I/O), averages
-    the stereo result to mono, and caches it as <workdir>/bed_demucs.wav (reused on resume). Returns
-    None on any failure so the caller can fall back to the original track.
+    the stereo result to mono, and caches it as <workdir>/bed_demucs.wav (reused on resume while the
+    input is unchanged). Returns None on any failure; the caller then renders the dubbed voices only
+    (it never falls back to the original voices).
     """
     out = Path(workdir) / "bed_demucs.wav"
-    if out.exists() and out.stat().st_size > 1000:
+    stamp_path = Path(workdir) / "bed_demucs.json"
+    stamp = input_stamp(input_path)             # the bed belongs to ONE input video
+    if out.exists() and out.stat().st_size > 1000 and stamp and load_json(stamp_path, {}) == stamp:
         return out
     try:
         import torch
@@ -94,6 +99,8 @@ def _separate_bed(input_path: str | Path, workdir: Path, cfg, log=print) -> Path
         no_vocals = separated["no_vocals"]
         mono = no_vocals.mean(dim=0).detach().cpu().numpy().astype(np.float32)
         write_wav(mono, 44100, out)
+        if stamp:
+            save_json(stamp_path, stamp)        # cached bed is only reused for this exact input
         log(f"[render] vocal separation done -> {out.name} ({len(mono) / 44100:.1f}s)")
         return out
     except Exception as exc:  # noqa: BLE001 - never fail the render over the bed

@@ -143,7 +143,7 @@ class TestTtsEdgeVoices(unittest.TestCase):
              mock.patch.object(tts_mod, "make_backend", fake_make), \
              contextlib.redirect_stdout(buf):
             out = tts_mod.run_tts(
-                [{"id": 0, "speaker": "S0", "text": "হ্যালো", "flags": []}], {},
+                [{"id": 0, "speaker": "S0", "text": "হ্যালো", "translation": "হ্যালো", "flags": []}], {},
                 Config({"target_lang": target, "tts": {"backend": backend}}), Path(d), Path(d) / "06_tts.json",
             )
         return seen, out, buf.getvalue()
@@ -185,7 +185,7 @@ class TestTtsEdgeVoices(unittest.TestCase):
              mock.patch.object(tts_mod, "make_backend", fake_make), \
              contextlib.redirect_stdout(buf):
             out = tts_mod.run_tts(
-                [{"id": 0, "speaker": "S0", "text": "नमस्ते", "flags": []}], {},
+                [{"id": 0, "speaker": "S0", "text": "नमस्ते", "translation": "नमस्ते", "flags": []}], {},
                 Config({"target_lang": "hi", "device": "cuda", "tts": dict(tts_cfg)}),
                 Path(d), Path(d) / "06_tts.json",
             )
@@ -223,7 +223,7 @@ class TestTtsEdgeVoices(unittest.TestCase):
              mock.patch.object(tts_mod, "make_backend", fake_make), \
              contextlib.redirect_stdout(buf):
             out = tts_mod.run_tts(
-                [{"id": 0, "speaker": "S0", "text": "नमस्ते", "flags": []}], {},
+                [{"id": 0, "speaker": "S0", "text": "नमस्ते", "translation": "नमस्ते", "flags": []}], {},
                 Config({"target_lang": "hi", "device": "cuda", "tts": {"backend": "voxcpm", "device": "cuda"}}),
                 Path(d), Path(d) / "06_tts.json",
             )
@@ -257,12 +257,118 @@ class TestTtsEdgeVoices(unittest.TestCase):
              mock.patch.object(tts_mod, "make_backend", fake_make), \
              contextlib.redirect_stdout(buf):
             tts_mod.run_tts(
-                [{"id": 0, "speaker": "S0", "text": "नमस्ते", "flags": []}], {},
+                [{"id": 0, "speaker": "S0", "text": "नमस्ते", "translation": "नमस्ते", "flags": []}], {},
                 Config({"target_lang": "hi", "device": "cuda",
                         "tts": {"backend": "voxcpm", "device": "cuda", "cpu_clone": False}}),
                 Path(d), Path(d) / "06_tts.json",
             )
         self.assertEqual(calls, [("voxcpm", "cuda"), ("edge", "cuda")])
+
+    def _fake_backend(self, calls):
+        import wave
+
+        class FakeBackend:
+            def synth(self, text, out_path, ref=None, speaker_index=0):
+                calls.append(text)
+                with wave.open(str(out_path), "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(16000)
+                    w.writeframes(b"\x00\x00" * 2400)
+
+        return FakeBackend()
+
+    def test_line_without_translation_is_never_synthesized_in_the_source_language(self):
+        # Fail-closed: a line with no dub text must not be voiced with the source text (the original
+        # "same video, no change" failure class).
+        calls = []
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(tts_mod, "make_backend", lambda cfg: self._fake_backend(calls)), \
+             contextlib.redirect_stdout(buf):
+            out = tts_mod.run_tts(
+                [{"id": 0, "speaker": "S0", "text": "Merhaba", "flags": []},
+                 {"id": 1, "speaker": "S0", "text": "Nasilsin", "translation": "", "flags": []},
+                 {"id": 2, "speaker": "S0", "text": "Gule gule", "translation": "अलविदा", "flags": []}],
+                {}, Config({"target_lang": "hi", "tts": {"backend": "voxcpm"}}),
+                Path(d), Path(d) / "06_tts.json",
+            )
+        self.assertEqual(calls, ["अलविदा"])                       # only the translated line is voiced
+        self.assertNotIn("audio_path", out[0])
+        self.assertIn("missing_translation", out[0]["flags"])
+        self.assertNotIn("audio_path", out[1])
+        self.assertIn("empty_text", out[1]["flags"])
+        self.assertGreater(out[2]["audio_dur"], 0)
+
+    def test_cached_wav_is_reused_until_the_dub_text_changes(self):
+        # --force / re-translate re-runs TTS, but the wav cache was keyed only by line id -> old audio
+        # (old text / old language) was reused for the new translation.
+        calls = []
+        lines = [{"id": 0, "speaker": "S0", "text": "Merhaba", "translation": "नमस्ते", "flags": []}]
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(tts_mod, "make_backend", lambda cfg: self._fake_backend(calls)):
+            cfg = Config({"target_lang": "hi", "tts": {"backend": "voxcpm"}})
+            tts_mod.run_tts(lines, {}, cfg, Path(d), Path(d) / "06_tts.json")
+            tts_mod.run_tts(lines, {}, cfg, Path(d), Path(d) / "06_tts.json")        # resume: cached
+            self.assertEqual(len(calls), 1)
+            changed = [dict(lines[0], translation="नमस्ते जी")]
+            out = tts_mod.run_tts(changed, {}, cfg, Path(d), Path(d) / "06_tts.json")
+            self.assertEqual(calls, ["नमस्ते", "नमस्ते जी"])
+            self.assertGreater(out[0]["audio_dur"], 0)
+
+    def test_unreadable_cached_wav_is_rebuilt_instead_of_crashing_the_stage(self):
+        calls = []
+        lines = [{"id": 0, "speaker": "S0", "text": "Merhaba", "translation": "नमस्ते", "flags": []}]
+        with tempfile.TemporaryDirectory() as d:
+            tts_dir = Path(d) / "tts"
+            tts_dir.mkdir()
+            (tts_dir / "line_0000.wav").write_bytes(b"RIFF not really a wav")     # corrupt leftover
+            with mock.patch.object(tts_mod, "make_backend", lambda cfg: self._fake_backend(calls)):
+                out = tts_mod.run_tts(lines, {}, Config({"target_lang": "hi", "tts": {"backend": "voxcpm"}}),
+                                      Path(d), Path(d) / "06_tts.json")
+        self.assertEqual(len(calls), 1)
+        self.assertGreater(out[0]["audio_dur"], 0)
+        self.assertNotIn("tts_failed", out[0]["flags"])
+
+    def test_failed_synth_leaves_no_partial_wav_behind(self):
+        class BadBackend:
+            def synth(self, text, out_path, ref=None, speaker_index=0):
+                Path(out_path).write_bytes(b"partial")          # half-written file, then the backend dies
+                raise RuntimeError("CUDA out of memory")
+
+        lines = [{"id": 0, "speaker": "S0", "text": "Merhaba", "translation": "नमस्ते", "flags": []}]
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(tts_mod, "make_backend", lambda cfg: BadBackend()):
+            out = tts_mod.run_tts(lines, {}, Config({"target_lang": "hi", "tts": {"backend": "voxcpm"}}),
+                                  Path(d), Path(d) / "06_tts.json")
+            left = list((Path(d) / "tts").glob("line_0000*"))
+        self.assertIn("tts_failed", out[0]["flags"])
+        self.assertNotIn("audio_path", out[0])
+        self.assertEqual(left, [])
+
+    def test_reference_clips_are_recut_when_the_input_changes(self):
+        # --force with a new video in the same workdir reused refs/S0.wav cut from the OLD video.
+        cuts = []
+
+        def fake_cut(src, dst, start, dur, sr=16000):
+            cuts.append((str(src), round(float(start), 2)))
+            Path(dst).write_bytes(b"RIFF" + b"\x00" * 200)
+
+        turns = [{"speaker": "S0", "start": 1.0, "end": 9.0}]
+        lines = [{"id": 0, "speaker": "S0", "start": 1.0, "end": 4.0, "text": "a"},
+                 {"id": 1, "speaker": "S0", "start": 4.0, "end": 8.0, "text": "b"}]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            src = d / "in.mp4"
+            src.write_bytes(b"a" * 100)
+            with mock.patch.object(tts_mod, "cut_audio", fake_cut):
+                refs = tts_mod.build_refs(turns, lines, Config({"tts": {}}), d / "work", src)
+                tts_mod.build_refs(turns, lines, Config({"tts": {}}), d / "work", src)     # same input -> cached
+                self.assertEqual(len(cuts), 1)
+                src.write_bytes(b"b" * 250)                                               # input replaced
+                tts_mod.build_refs(turns, lines, Config({"tts": {}}), d / "work", src)
+        self.assertEqual(len(cuts), 2)
+        self.assertEqual(refs["S0"]["text"], "a b")
 
 
 class TestVoxCpmBackendKwargs(unittest.TestCase):
@@ -635,6 +741,35 @@ class TestPipelineGates(unittest.TestCase):
         self.assertFalse(qa["ok"])
         self.assertTrue(any("silent gaps" in w for w in qa["warnings"]))
         self.assertEqual(out["report"]["qa"], qa)
+
+    def test_render_qa_counts_same_as_source_and_translate_failed(self):
+        tl = _timeline()
+        tl["lines"][0]["flags"] = ["over_budget", "same_as_source"]
+        tl["lines"][1]["flags"] = ["translate_failed"]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+
+            def fake_audio(*a, **k):
+                info = k.get("info")
+                if info is not None:
+                    info.update({"bed": "separated", "bed_requested": "separated", "bed_fallback": False,
+                                 "dubbed_lines": 2})
+                return d / "a.wav"
+
+            with mock.patch.object(render_mod, "retime_video", lambda *a, **k: d / "v.mp4"), \
+                 mock.patch.object(render_mod, "build_audio", fake_audio), \
+                 mock.patch.object(render_mod, "mux", lambda v, a, f: Path(f).write_bytes(b"m")), \
+                 mock.patch.object(render_mod, "probe", lambda p: {"duration": 4.0}):
+                out = render_mod.run_render("in.mp4", {"width": 1920, "height": 1080}, tl,
+                                            Config({"subtitles": {"language": "none"}, "render": {"bed": "separated"}}),
+                                            d / "out", d)
+            qa = json.loads((d / "out" / "timing_report.json").read_text(encoding="utf-8"))["qa"]
+        self.assertEqual(qa["same_as_source"], 1)
+        self.assertEqual(qa["translate_failed"], 1)
+        self.assertFalse(qa["ok"])
+        self.assertTrue(any("identical to the source" in w for w in qa["warnings"]))
+        self.assertTrue(any("source-language text" in w for w in qa["warnings"]))
+        self.assertEqual(out["report"]["qa"]["same_as_source"], 1)
 
 
 # --------------------------------------------------------------------------- subtitles + render modes

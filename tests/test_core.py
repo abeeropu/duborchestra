@@ -65,6 +65,27 @@ class TestTimingSolver(unittest.TestCase):
         self.assertLess(shot["speed"], 1.0)
         self.assertIn("retimed", shot["flags"])
 
+    def test_translate_and_tts_flags_survive_the_solver(self):
+        # Regression: the solver used to replace line["flags"] with timing flags only, so the render QA
+        # block always reported translate_failed=0 / same_as_source=0 / tts_failed=0.
+        a = line(0, "S0", 0.0, 2.0, 1.0)
+        a["flags"] = ["over_budget", "same_as_source"]
+        b = line(1, "S0", 2.0, 4.0, 0.0)
+        b["flags"] = ["tts_failed"]
+        tl = solve_timeline([a, b], [{"start": 0.0, "end": 4.0}], TIMING)
+        self.assertEqual(tl["lines"][0]["flags"], ["over_budget", "same_as_source"])
+        self.assertIn("tts_failed", tl["lines"][1]["flags"])
+        self.assertIn("no_audio", tl["lines"][1]["flags"])
+        self.assertEqual(tl["summary"]["lines"], 2)
+
+    def test_timing_flags_from_an_earlier_timeline_are_recomputed(self):
+        a = line(0, "S0", 0.0, 2.0, 1.0)
+        a["flags"] = ["pushed", "stretched", "same_as_source"]
+        tl = solve_timeline([a], [{"start": 0.0, "end": 2.0}], TIMING)
+        self.assertEqual(tl["lines"][0]["flags"], ["same_as_source"])
+        self.assertEqual(tl["summary"]["pushed"], 0)
+        self.assertEqual(tl["summary"]["stretched"], 0)
+
     def test_shot_flagged_when_video_cannot_bend_enough(self):
         lines = [line(0, "S0", 0.5, 2.0, 4.0)]
         shots = [{"start": 0, "end": 3}, {"start": 3, "end": 10}]
@@ -203,6 +224,31 @@ class TestGpuMemoryRelease(unittest.TestCase):
                 p.run_stage("extract")                         # cached -> nothing loaded, nothing to release
                 self.assertEqual(rel.call_count, 1)
             self.assertEqual(ran, ["extract"])
+
+    def test_failed_stage_never_leaves_a_cached_artifact(self):
+        # Regression: run_tts saves 07_tts.json BEFORE the 0/N gate raises, so the next run logged
+        # "skip tts (cached)" and died at render with "none of the N line(s) has synthesized speech".
+        from duborchestra import pipeline
+        with tempfile.TemporaryDirectory() as d:
+            p = object.__new__(pipeline.Pipeline)
+            p.workdir = Path(d)
+            p.force = False
+            p.log = lambda *_: None
+            calls = []
+
+            def boom():
+                calls.append(1)
+                (Path(d) / "07_tts.json").write_text('[{"id": 0}]', encoding="utf-8")
+                raise RuntimeError("no speech was synthesized")
+
+            p._stage_tts = boom
+            with mock.patch.object(pipeline, "release_gpu_memory"):
+                with self.assertRaises(RuntimeError):
+                    p.run_stage("tts")
+                self.assertFalse((Path(d) / "07_tts.json").exists())
+                with self.assertRaises(RuntimeError):
+                    p.run_stage("tts")                     # retried, not skipped as cached
+            self.assertEqual(len(calls), 2)
 
 
 class TestSrtAndRouting(unittest.TestCase):

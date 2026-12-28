@@ -483,6 +483,38 @@ class TestUniversalDubber(unittest.TestCase):
             self.assertTrue(any("[plan]" in m and "3 piece(s)" in m for m in logs))
             self.assertTrue(any(m.startswith("[stitch]") for m in logs))
 
+    def test_stitched_report_aggregates_the_piece_qa(self):
+        # Long (chunked) videos: the stitched timing_report.json had no qa block -> the UI showed no
+        # "Dubbed speech" line and no QA warnings for any video longer than chunk.max_seconds.
+        class QaStub(StubPipeline):
+            def run(self, only=None, from_stage=None, to_stage=None):
+                out = super().run(only, from_stage, to_stage)
+                wd = Path(self.cfg.get("workdir"))
+                rep = load_json(wd / "09_render" / "timing_report.json")
+                bad = int(self.cfg.get("_chunk_index", 0)) == 2
+                rep["qa"] = {
+                    "ok": not bad, "lines": 1, "dubbed_lines": 0 if bad else 1, "silent_lines": 1 if bad else 0,
+                    "translate_failed": 0, "same_as_source": 0, "tts_failed": 1 if bad else 0, "no_audio": 0,
+                    "dubbed_seconds": 0.0 if bad else 1.0, "bed": "separated", "bed_requested": "separated",
+                    "warnings": ["1 line(s) failed in TTS"] if bad else [],
+                }
+                save_json(wd / "09_render" / "timing_report.json", rep)
+                return out
+
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            src = _video(td / "long.mp4", 3.4)
+            self._run(td, src, pipe_cls=QaStub)
+            rep = load_json(td / "work" / "09_render" / "timing_report.json")
+        qa = rep["qa"]
+        self.assertEqual(qa["lines"], 3)
+        self.assertEqual(qa["dubbed_lines"], 2)
+        self.assertEqual(qa["silent_lines"], 1)
+        self.assertEqual(qa["tts_failed"], 1)
+        self.assertEqual(qa["bed"], "separated")
+        self.assertFalse(qa["ok"])
+        self.assertTrue(any(w.startswith("piece 3: ") and "TTS" in w for w in qa["warnings"]))
+
     def test_resume_skips_finished_pieces_and_force_redoes_them(self):
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
