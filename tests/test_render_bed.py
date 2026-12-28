@@ -29,6 +29,12 @@ class _FakeTensor:
     def mean(self, dim=0):
         return _FakeTensor(self.a.mean(axis=dim))
 
+    def __add__(self, other):                      # torch tensors add/subtract stem-wise
+        return _FakeTensor(self.a + (other.a if isinstance(other, _FakeTensor) else other))
+
+    def __sub__(self, other):
+        return _FakeTensor(self.a - (other.a if isinstance(other, _FakeTensor) else other))
+
     def detach(self):
         return self
 
@@ -45,7 +51,7 @@ class TestBedConfigAndDeps(unittest.TestCase):
         self.assertEqual(c.get("render.bed"), "separated")
         self.assertEqual(c.get("render.bed_model"), "auto")
         self.assertEqual(c.get("render.bed_device"), "auto")
-        self.assertEqual(c.get("render.bed_volume"), 0.30)
+        self.assertEqual(c.get("render.bed_volume"), 0.45)
 
     def test_deps_install_demucs_only_for_separated_bed(self):
         self.assertEqual(deps.required(["render"], Config()), [("demucs", "demucs>=4.0")])
@@ -94,7 +100,7 @@ class TestSeparateBed(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _fake_modules(self, cuda: bool = False, fail: bool = False):
+    def _fake_modules(self, cuda: bool = False, fail: bool = False, stems: str = "htdemucs"):
         outer = self
 
         class Separator:
@@ -108,7 +114,14 @@ class TestSeparateBed(unittest.TestCase):
                 assert wav.a.shape[0] == 2, "separator expects stereo"
                 if fail:
                     raise RuntimeError("CUDA out of memory")
-                return wav, {"no_vocals": _FakeTensor(wav.a * 0.5), "vocals": _FakeTensor(wav.a * 0.5)}
+                if stems == "no_vocals":              # a build that does expose no_vocals
+                    return wav, {"no_vocals": _FakeTensor(wav.a * 0.5), "vocals": _FakeTensor(wav.a * 0.5)}
+                if stems == "vocals_only":            # only a vocal stem -> bed = mix - vocals
+                    return wav, {"vocals": _FakeTensor(wav.a * 0.5)}
+                # what demucs.api really returns for htdemucs / htdemucs_ft: the model's own stems
+                # (drums + bass + other = music/SFX bed; there is NO 'no_vocals' key)
+                return wav, {"drums": _FakeTensor(wav.a * 0.1), "bass": _FakeTensor(wav.a * 0.15),
+                             "other": _FakeTensor(wav.a * 0.25), "vocals": _FakeTensor(wav.a * 0.5)}
 
         api = types.ModuleType("demucs.api")
         api.Separator = Separator
@@ -129,7 +142,7 @@ class TestSeparateBed(unittest.TestCase):
             self.assertAlmostEqual(len(mono) / 44100, 2.0, delta=0.05)
             n = min(len(mono), 44100 * 2)
             t = np.arange(n) / 44100.0
-            expected = 0.5 * 0.4 * np.sin(2 * np.pi * 440.0 * t)       # no_vocals = 0.5 x (amp 0.4 tone)
+            expected = 0.5 * 0.4 * np.sin(2 * np.pi * 440.0 * t)       # drums+bass+other = 0.5 x (amp 0.4 tone)
             self.assertLess(float(np.max(np.abs(mono[:n] - expected))), 0.01)
             # second call reuses the cached wav: no new Separator
             out2 = render._separate_bed(self.wav, self.work, Config(), log=lambda *_: None)
@@ -146,6 +159,51 @@ class TestSeparateBed(unittest.TestCase):
             out = render._separate_bed(self.wav, self.work, Config(), log=lambda *_: None)
         self.assertEqual(self.ctor_calls, 2)
         self.assertEqual(out, self.work / "bed_demucs.wav")
+
+    def test_bed_is_the_sum_of_non_vocal_stems_when_there_is_no_no_vocals_key(self):
+        # Regression (Kaggle log): "vocal separation failed (KeyError: 'no_vocals')" -> every real
+        # run drops the music bed. demucs.api returns the model's stems (drums/bass/other/vocals).
+        with mock.patch.dict(sys.modules, self._fake_modules()):
+            out = render._separate_bed(self.wav, self.work, Config(), log=lambda *_: None)
+        self.assertEqual(out, self.work / "bed_demucs.wav")
+        mono = decode_audio(out, sr=44100)
+        n = min(len(mono), 44100 * 2)
+        t = np.arange(n) / 44100.0
+        expected = 0.5 * 0.4 * np.sin(2 * np.pi * 440.0 * t)
+        self.assertLess(float(np.max(np.abs(mono[:n] - expected))), 0.01)
+
+    def test_vocals_only_output_falls_back_to_mix_minus_vocals(self):
+        with mock.patch.dict(sys.modules, self._fake_modules(stems="vocals_only")):
+            out = render._separate_bed(self.wav, self.work, Config(), log=lambda *_: None)
+        mono = decode_audio(out, sr=44100)
+        n = min(len(mono), 44100 * 2)
+        t = np.arange(n) / 44100.0
+        expected = 0.5 * 0.4 * np.sin(2 * np.pi * 440.0 * t)
+        self.assertLess(float(np.max(np.abs(mono[:n] - expected))), 0.01)
+
+    def test_no_vocals_key_is_used_directly_when_a_build_provides_it(self):
+        with mock.patch.dict(sys.modules, self._fake_modules(stems="no_vocals")):
+            out = render._separate_bed(self.wav, self.work, Config(), log=lambda *_: None)
+        self.assertTrue(out.exists())
+
+    def test_stems_from_output_rejects_an_empty_result(self):
+        with self.assertRaises(RuntimeError):
+            render._stems_from_output({}, None)
+
+    def test_separate_stems_also_writes_the_vocals_for_clean_references(self):
+        with mock.patch.dict(sys.modules, self._fake_modules()):
+            stems = render.separate_stems(self.wav, self.work, Config(), log=lambda *_: None)
+            again = render.separate_stems(self.wav, self.work, Config(), log=lambda *_: None)   # cached
+        self.assertEqual(stems["bed"], self.work / "bed_demucs.wav")
+        self.assertEqual(stems["vocals"], self.work / "vocals_demucs.wav")
+        self.assertTrue(stems["vocals"].exists())
+        self.assertEqual(again["vocals"], stems["vocals"])
+        self.assertEqual(self.ctor_calls, 1)
+        voc = decode_audio(stems["vocals"], sr=44100)
+        n = min(len(voc), 44100 * 2)
+        t = np.arange(n) / 44100.0
+        expected = 0.5 * 0.4 * np.sin(2 * np.pi * 440.0 * t)       # vocals stem = 0.5 x (amp 0.4 tone)
+        self.assertLess(float(np.max(np.abs(voc[:n] - expected))), 0.01)
 
     def test_gpu_picks_best_model_and_cpu_override_is_respected(self):
         with mock.patch.dict(sys.modules, self._fake_modules(cuda=True)):
@@ -188,6 +246,26 @@ class TestSeparateBed(unittest.TestCase):
         self.assertLess(float(np.sqrt(np.mean(y[: 48000] ** 2))), 1e-4)   # silence: original tone NOT mixed in
         self.assertEqual(info["bed"], "none")
         self.assertTrue(info["bed_fallback"])
+
+
+class TestRetimeVideo(unittest.TestCase):
+    def test_slowed_shot_is_stretched_and_sped_up_shot_is_shortened(self):
+        # Regression (Kaggle log): the retimed video stayed 36.47 s while the dub timeline was 42.95 s.
+        # -t as an output option capped a slowed shot at its original length -> A/V drift, and mux
+        # -shortest cut the tail of the dub audio.
+        import subprocess
+        from duborchestra.utils import bin_path, probe
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            src = d / "in.mp4"
+            subprocess.run([bin_path("ffmpeg"), "-y", "-v", "error", "-f", "lavfi",
+                            "-i", "testsrc=size=160x120:rate=25:duration=2", "-c:v", "libx264",
+                            "-pix_fmt", "yuv420p", str(src)], check=True, capture_output=True)
+            self.assertAlmostEqual(probe(src)["duration"], 2.0, delta=0.15)
+            for speed, want in ((0.8, 2.5), (1.1, 2.0 / 1.1)):
+                shots = [{"orig_start": 0.0, "orig_end": 2.0, "new_start": 0.0, "new_end": 2.0 / speed, "speed": speed}]
+                out = render.retime_video(src, shots, {"fps": 25}, Config({}), d / f"out_{speed}", d)
+                self.assertAlmostEqual(probe(out)["duration"], want, delta=0.15)
 
 
 def _tone_input(path: Path, sr: int = 48000) -> None:

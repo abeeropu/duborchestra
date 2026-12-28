@@ -40,9 +40,14 @@ def retime_video(input_path: str | Path, shots: list[dict], meta: dict, cfg, out
         rate = float(s["speed"]) or 1.0
         out = out_dir / f"shot_{k:03d}.mp4"
         vf = f"setpts=(PTS-STARTPTS)/{rate:.6f},fps={fps}"
+        # -t is an INPUT option here (before -i): it trims the source segment, then setpts slows or
+        # speeds it. As an output option it also capped the OUTPUT length, so a slowed shot
+        # (speed < 1, when dub lines push the timeline) came out at its original length instead of
+        # being stretched -> the video stayed short while the dub audio followed the stretched
+        # timeline: progressive A/V drift and the tail of the dub cut off by mux -shortest.
         cmd = [
-            bin_path("ffmpeg"), "-y", "-ss", f"{float(s['orig_start']):.3f}", "-i", str(input_path),
-            "-t", f"{orig_dur:.3f}", "-vf", vf, "-an",
+            bin_path("ffmpeg"), "-y", "-ss", f"{float(s['orig_start']):.3f}", "-t", f"{orig_dur:.3f}",
+            "-i", str(input_path), "-vf", vf, "-an",
             "-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p", str(out),
         ]
         run(cmd)
@@ -68,25 +73,59 @@ def _bed_model_name(cfg, device: str) -> str:
     return want
 
 
-def _separate_bed(input_path: str | Path, workdir: Path, cfg, log=print) -> Path | None:
-    """Vocal separation: keep only the music / sound effects (Demucs `no_vocals`) as the background bed.
+def _stems_from_output(separated: dict, mix):
+    """(bed_tensor, vocals_tensor | None) from the separator's output dict.
 
-    Loads the audio with ffmpeg and runs the separator on tensors directly (no torchaudio I/O), averages
-    the stereo result to mono, and caches it as <workdir>/bed_demucs.wav (reused on resume while the
-    input is unchanged). Returns None on any failure; the caller then renders the dubbed voices only
-    (it never falls back to the original voices).
+    demucs.api's `Separator.separate_tensor` returns {source_name: tensor} keyed by the model's own
+    stems - htdemucs / htdemucs_ft give 'drums', 'bass', 'other', 'vocals'. There is NO 'no_vocals'
+    key (assuming one raised KeyError on every real run -> the bed was silently dropped). The music /
+    SFX bed is every non-vocal stem summed; a build that does provide 'no_vocals' is used directly;
+    with only vocal stems the bed is the mix minus the vocals.
     """
-    out = Path(workdir) / "bed_demucs.wav"
-    stamp_path = Path(workdir) / "bed_demucs.json"
-    stamp = input_stamp(input_path)             # the bed belongs to ONE input video
-    if out.exists() and out.stat().st_size > 1000 and stamp and load_json(stamp_path, {}) == stamp:
-        return out
+    separated = dict(separated or {})
+    if not separated:
+        raise RuntimeError("separator returned no stems")
+    vocals = [v for k, v in separated.items() if "vocal" in str(k).lower()]
+    if "no_vocals" in separated:
+        return separated["no_vocals"], (vocals[0] if vocals else None)
+    others = [v for k, v in separated.items() if "vocal" not in str(k).lower()]
+    if others:
+        bed = others[0]
+        for t in others[1:]:
+            bed = bed + t
+        return bed, (vocals[0] if vocals else None)
+    if vocals and mix is not None:
+        voc = vocals[0]
+        for t in vocals[1:]:
+            voc = voc + t
+        return mix - voc, voc
+    raise RuntimeError(f"separator returned no non-vocal stem (keys: {sorted(separated)})")
+
+
+def separate_stems(input_path: str | Path, workdir: Path, cfg, log=print) -> dict:
+    """Run Demucs once for this input: {"bed": wav | None, "vocals": wav | None}.
+
+    bed    = music / SFX only (every non-vocal stem), cached as <workdir>/bed_demucs.wav
+    vocals = the isolated speech, cached as <workdir>/vocals_demucs.wav (used as the clean voice
+             reference for cloning when available)
+    Both caches are keyed to the input file (bed_demucs.json stamp) and reused on resume and by the
+    TTS stage, so the separator runs once per piece. Never raises: returns None values on failure and
+    the caller renders the dubbed voices only (it never falls back to the original voices).
+    """
+    workdir = Path(workdir)
+    out_bed = workdir / "bed_demucs.wav"
+    out_voc = workdir / "vocals_demucs.wav"
+    stamp_path = workdir / "bed_demucs.json"
+    stamp = input_stamp(input_path)             # the stems belong to ONE input video
+    if out_bed.exists() and out_bed.stat().st_size > 1000 and stamp and load_json(stamp_path, {}) == stamp:
+        voc_ok = out_voc.exists() and out_voc.stat().st_size > 1000
+        return {"bed": out_bed, "vocals": out_voc if voc_ok else None}
     try:
         import torch
         from demucs.api import Separator
     except Exception as exc:  # noqa: BLE001 - optional dependency (auto-installed by deps)
-        log(f"[render] vocal separation unavailable ({type(exc).__name__}: {exc}); rendering with dubbed voices only (no music bed)")
-        return None
+        log(f"[render] vocal separation unavailable ({type(exc).__name__}: {exc})")
+        return {"bed": None, "vocals": None}
     try:
         want_dev = str(cfg.get("render.bed_device", "auto") or "auto").strip().lower()
         cuda = bool(torch.cuda.is_available())
@@ -96,16 +135,25 @@ def _separate_bed(input_path: str | Path, workdir: Path, cfg, log=print) -> Path
         sep = Separator(model=model, device=device)
         wav = torch.from_numpy(_decode_stereo(input_path, 44100))
         _origin, separated = sep.separate_tensor(wav, sr=44100)
-        no_vocals = separated["no_vocals"]
-        mono = no_vocals.mean(dim=0).detach().cpu().numpy().astype(np.float32)
-        write_wav(mono, 44100, out)
+        bed_t, voc_t = _stems_from_output(separated, wav)
+        mono = bed_t.mean(dim=0).detach().cpu().numpy().astype(np.float32)
+        write_wav(mono, 44100, out_bed)
+        if voc_t is not None:
+            vmono = voc_t.mean(dim=0).detach().cpu().numpy().astype(np.float32)
+            write_wav(vmono, 44100, out_voc)
         if stamp:
-            save_json(stamp_path, stamp)        # cached bed is only reused for this exact input
-        log(f"[render] vocal separation done -> {out.name} ({len(mono) / 44100:.1f}s)")
-        return out
+            save_json(stamp_path, stamp)        # cached stems are only reused for this exact input
+        log(f"[render] vocal separation done -> {out_bed.name} ({len(mono) / 44100:.1f}s)"
+            + (f" + {out_voc.name}" if voc_t is not None else ""))
+        return {"bed": out_bed, "vocals": out_voc if voc_t is not None else None}
     except Exception as exc:  # noqa: BLE001 - never fail the render over the bed
         log(f"[render] vocal separation failed ({type(exc).__name__}: {exc}); rendering with dubbed voices only (no music bed)")
-        return None
+        return {"bed": None, "vocals": None}
+
+
+def _separate_bed(input_path: str | Path, workdir: Path, cfg, log=print) -> Path | None:
+    """Music / sound-effects bed (Demucs non-vocal stems) as a cached mono wav, or None on failure."""
+    return separate_stems(input_path, workdir, cfg, log=log)["bed"]
 
 
 def _atempo_chain(speed: float) -> str:
@@ -222,7 +270,7 @@ def build_audio(
         else:
             bed_used = "original"
         if bed_src is not None:
-            gain = float(cfg.get("render.bed_volume", 0.30))
+            gain = float(cfg.get("render.bed_volume", 0.45))
             bed = decode_audio(bed_src, sr=sr)
             placed = False
             if shots:
@@ -343,6 +391,14 @@ def run_render(
         qa_warnings.append(f"{silent} of {len(lines)} line(s) have no dubbed audio (silent gaps)")
     if mix_info.get("bed_fallback"):
         qa_warnings.append("vocal separation failed: the music bed was dropped (dubbed voices only)")
+    final_duration = probe(final).get("duration")
+    total_new = float(timeline.get("total_new") or 0.0)
+    if final_duration and total_new > 0 and abs(float(final_duration) - total_new) > 0.5:
+        # the retimed video must be as long as the dub timeline (dub lines are placed on that timeline)
+        qa_warnings.append(
+            f"rendered video is {float(final_duration):.2f}s but the dub timeline is {total_new:.2f}s - "
+            "audio and video may drift out of sync"
+        )
     qa = {
         "ok": not qa_warnings,
         "lines": len(lines),
@@ -361,7 +417,7 @@ def run_render(
         "summary": timeline.get("summary", {}),
         "total_orig": timeline.get("total_orig"),
         "total_new": timeline.get("total_new"),
-        "final_duration": probe(final).get("duration"),
+        "final_duration": final_duration,
         "background": str(cfg.get("render.bed", "separated")),
         "qa": qa,
         "subtitles": sub_info,

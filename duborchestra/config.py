@@ -99,6 +99,7 @@ DEFAULTS: dict = {
         "seed": 42,
         "ref_min_seconds": 8,
         "ref_max_seconds": 20,
+        "clean_refs": True,      # cut the voice-reference clips from Demucs-isolated speech (cleaner clone) when available
         "edge_voices": ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"],   # fallback when the target has no locale map
         "edge_voices_by_lang": {},   # optional per-language override, e.g. {"bn": ["bn-IN-TanishaaNeural", "bn-IN-BashkarNeural"]}
     },
@@ -116,7 +117,7 @@ DEFAULTS: dict = {
         "bed": "separated",        # separated = Demucs keeps only the music/SFX under the dub (auto-installed) | original = raw original track | none = dubbed voices only
         "bed_model": "auto",       # auto -> htdemucs_ft on a GPU (best quality), htdemucs on CPU (4x faster) | htdemucs | htdemucs_ft
         "bed_device": "auto",      # auto -> CUDA when torch sees a GPU, else CPU
-        "bed_volume": 0.30,
+        "bed_volume": 0.45,
         "audio_sr": 48000,
         "burn_subtitles": False,
     },

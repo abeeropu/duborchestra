@@ -39,12 +39,41 @@ def pick_refs(turns: list[dict], lines: list[dict], cfg) -> dict:
             e = min(float(best["end"]), s + hi)
             if e - s < 1.0:
                 continue
+        # the transcript must be THIS speaker's lines only: a prompt_text that does not match the
+        # reference audio pulls the cloned voice away from the person
         text = " ".join(
             ln["text"] for ln in lines
-            if s <= (float(ln["start"]) + float(ln["end"])) / 2.0 <= e
+            if str(ln.get("speaker", spk)) == str(spk)
+            and s <= (float(ln["start"]) + float(ln["end"])) / 2.0 <= e
         ).strip()
         refs[spk] = {"start": round(s, 3), "end": round(e, 3), "text": text}
     return refs
+
+
+def _clean_voice_source(audio_src: str | Path, workdir: Path, cfg) -> str | Path:
+    """Audio for the voice-reference clips: Demucs-isolated speech when available, else the raw mix.
+
+    A reference cut from the raw mix carries the music / room noise, and the clone picks that up.
+    The isolated vocal stem (the same Demucs run the render stage reuses from this workdir) gives
+    the cloner a clean voice. Purely an improvement: any failure falls back to the original mix.
+    """
+    if not bool(cfg.get("tts.clean_refs", True)):
+        return audio_src
+    backend = str(cfg.get("tts.backend", "auto") or "auto").strip().lower()
+    target = str(cfg.get("target_lang", "hi") or "hi").strip().lower()
+    if backend not in ("voxcpm", "auto") or not clone_supported(target):
+        return audio_src                     # draft voices do not use reference clips
+    try:
+        from . import render as render_mod
+        stems = render_mod.separate_stems(audio_src, workdir, cfg)
+    except Exception as exc:  # noqa: BLE001 - clean refs are an improvement, never a requirement
+        print(f"[tts] clean voice reference unavailable ({type(exc).__name__}: {exc}); using the original mix")
+        return audio_src
+    voc = (stems or {}).get("vocals")
+    if voc:
+        print("[tts] voice-reference clips cut from the Demucs-isolated speech (cleaner clone reference)", flush=True)
+        return voc
+    return audio_src
 
 
 def build_refs(turns: list[dict], lines: list[dict], cfg, workdir: Path, audio_src: str | Path) -> dict:
@@ -52,15 +81,17 @@ def build_refs(turns: list[dict], lines: list[dict], cfg, workdir: Path, audio_s
     refs_dir = workdir / "refs"
     refs_dir.mkdir(parents=True, exist_ok=True)
     refs = pick_refs(turns, lines, cfg)
-    # reference clips belong to ONE source audio: when the input changed (new file / --force on a
-    # different video in the same workdir) the old clips must not be handed to the clone model
-    stamp = input_stamp(audio_src)
+    # reference clips belong to ONE source audio (+ one reference source: isolated speech or raw mix):
+    # when the input changed (new file / --force on a different video in the same workdir) the old
+    # clips must not be handed to the clone model
+    ref_src = _clean_voice_source(audio_src, workdir, cfg)
+    stamp = dict(input_stamp(audio_src), source=str(ref_src))
     stamp_path = refs_dir / "_source.json"
     cached = bool(stamp) and load_json(stamp_path, {}) == stamp
     for spk, ref in refs.items():
         wav = refs_dir / f"{spk}.wav"
         if not cached or not wav.exists() or wav.stat().st_size <= 44:
-            cut_audio(audio_src, wav, ref["start"], ref["end"] - ref["start"], sr=16000)
+            cut_audio(ref_src, wav, ref["start"], ref["end"] - ref["start"], sr=16000)
         ref["audio"] = str(wav)
     if stamp:
         save_json(stamp_path, stamp)

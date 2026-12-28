@@ -348,6 +348,7 @@ class TestTtsEdgeVoices(unittest.TestCase):
 
     def test_reference_clips_are_recut_when_the_input_changes(self):
         # --force with a new video in the same workdir reused refs/S0.wav cut from the OLD video.
+        from duborchestra.stages import render as render_mod
         cuts = []
 
         def fake_cut(src, dst, start, dur, sr=16000):
@@ -361,7 +362,8 @@ class TestTtsEdgeVoices(unittest.TestCase):
             d = Path(d)
             src = d / "in.mp4"
             src.write_bytes(b"a" * 100)
-            with mock.patch.object(tts_mod, "cut_audio", fake_cut):
+            with mock.patch.object(render_mod, "separate_stems", lambda *a, **k: {"bed": None, "vocals": None}), \
+                 mock.patch.object(tts_mod, "cut_audio", fake_cut):
                 refs = tts_mod.build_refs(turns, lines, Config({"tts": {}}), d / "work", src)
                 tts_mod.build_refs(turns, lines, Config({"tts": {}}), d / "work", src)     # same input -> cached
                 self.assertEqual(len(cuts), 1)
@@ -369,6 +371,48 @@ class TestTtsEdgeVoices(unittest.TestCase):
                 tts_mod.build_refs(turns, lines, Config({"tts": {}}), d / "work", src)
         self.assertEqual(len(cuts), 2)
         self.assertEqual(refs["S0"]["text"], "a b")
+
+    def test_reference_transcript_only_uses_the_turn_speakers_lines(self):
+        # prompt_text must match the reference audio: another speaker's line inside the window pulls
+        # the cloned voice away from the person.
+        turns = [{"speaker": "S0", "start": 0.0, "end": 10.0}]
+        lines = [{"id": 0, "speaker": "S0", "start": 0.0, "end": 4.0, "text": "Merhaba"},
+                 {"id": 1, "speaker": "S1", "start": 4.0, "end": 8.0, "text": "Nasilsin"},
+                 {"id": 2, "speaker": "S0", "start": 8.0, "end": 10.0, "text": "Gule gule"}]
+        refs = tts_mod.pick_refs(turns, lines, Config({"tts": {}}))
+        self.assertEqual(refs["S0"]["text"], "Merhaba Gule gule")
+
+    def _build_refs_with_stems(self, stems):
+        from duborchestra.stages import render as render_mod
+        cuts = []
+
+        def fake_cut(src, dst, start, dur, sr=16000):
+            cuts.append(str(src))
+            Path(dst).write_bytes(b"RIFF" + b"\x00" * 200)
+
+        turns = [{"speaker": "S0", "start": 1.0, "end": 9.0}]
+        lines = [{"id": 0, "speaker": "S0", "start": 1.0, "end": 4.0, "text": "a"},
+                 {"id": 1, "speaker": "S0", "start": 4.0, "end": 8.0, "text": "b"}]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            src = d / "in.mp4"
+            src.write_bytes(b"a" * 100)
+            clean = d / "work" / "vocals_demucs.wav"
+            clean.parent.mkdir(parents=True, exist_ok=True)
+            clean.write_bytes(b"RIFF" + b"\x00" * 200)
+            result = {"bed": None, "vocals": str(clean) if stems else None}
+            with mock.patch.object(render_mod, "separate_stems", lambda *a, **k: result), \
+                 mock.patch.object(tts_mod, "cut_audio", fake_cut):
+                tts_mod.build_refs(turns, lines, Config({"tts": {}}), d / "work", src)
+            return cuts, str(src), str(clean)
+
+    def test_reference_clips_use_the_isolated_speech_when_demucs_gives_one(self):
+        cuts, _raw, clean = self._build_refs_with_stems(stems=True)
+        self.assertEqual(cuts, [clean])
+
+    def test_reference_clips_fall_back_to_the_original_mix_without_isolated_speech(self):
+        cuts, raw, _clean = self._build_refs_with_stems(stems=False)
+        self.assertEqual(cuts, [raw])
 
 
 class TestVoxCpmBackendKwargs(unittest.TestCase):
@@ -770,6 +814,31 @@ class TestPipelineGates(unittest.TestCase):
         self.assertTrue(any("identical to the source" in w for w in qa["warnings"]))
         self.assertTrue(any("source-language text" in w for w in qa["warnings"]))
         self.assertEqual(out["report"]["qa"]["same_as_source"], 1)
+
+    def test_render_qa_warns_when_the_video_is_not_as_long_as_the_dub_timeline(self):
+        # Kaggle log: retimed video 36.47 s vs dub timeline 42.95 s (slowed shot was truncated) ->
+        # A/V drift and the dub tail cut off by mux -shortest. The QA block must say so.
+        tl = _timeline()
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+
+            def fake_audio(*a, **k):
+                info = k.get("info")
+                if info is not None:
+                    info.update({"bed": "none", "bed_requested": "none", "bed_fallback": False, "dubbed_lines": 2})
+                return d / "a.wav"
+
+            with mock.patch.object(render_mod, "retime_video", lambda *a, **k: d / "v.mp4"), \
+                 mock.patch.object(render_mod, "build_audio", fake_audio), \
+                 mock.patch.object(render_mod, "mux", lambda v, a, f: Path(f).write_bytes(b"m")), \
+                 mock.patch.object(render_mod, "probe", lambda p: {"duration": 2.0}):
+                out = render_mod.run_render("in.mp4", {"width": 1920, "height": 1080}, tl,
+                                            Config({"subtitles": {"language": "none"}, "render": {"bed": "none"}}),
+                                            d / "out", d)
+        qa = out["report"]["qa"]
+        self.assertFalse(qa["ok"])
+        self.assertTrue(any("out of sync" in w and "4.00s" in w for w in qa["warnings"]))
+        self.assertEqual(out["report"]["final_duration"], 2.0)
 
 
 # --------------------------------------------------------------------------- subtitles + render modes

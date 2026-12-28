@@ -107,7 +107,7 @@ render:
   bed: separated            # separated (Demucs vocal separation: music/SFX only) | original | demucs | none
   bed_model: auto           # auto -> htdemucs_ft on a CUDA GPU, htdemucs on CPU; or a Demucs model name
   bed_device: auto          # auto | cpu | cuda (Demucs)
-  bed_volume: 0.30          # music bed gain under the dub
+  bed_volume: 0.45          # music bed gain under the dub
   audio_sr: 48000
   burn_subtitles: false
 

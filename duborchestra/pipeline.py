@@ -227,7 +227,7 @@ class Pipeline:
         out = render.run_render(ex["input"], ex["meta"], timeline, self.cfg, self.workdir / "09_render", self.workdir)
         self.log(f"[out ] {out['final']}")
         bed = str(self.cfg.get("render.bed", "separated"))
-        vol = float(self.cfg.get("render.bed_volume", 0.3))
+        vol = float(self.cfg.get("render.bed_volume", 0.45))
         if bed == "none":
             self.log("[render] background sound: removed (dubbed voices only)")
         elif bed in ("separated", "demucs"):
