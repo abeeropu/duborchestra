@@ -60,10 +60,34 @@ class TestTimingSolver(unittest.TestCase):
         self.assertAlmostEqual(l0["new_end"] - l0["new_start"], new_dur, places=2)
         overflow = new_dur - (4.5 - 0.12 - 1.0)
         self.assertAlmostEqual(l1["new_start"], 4.5 + overflow, places=2)   # ripple pushed it
-        shot = tl["shots"][0]
+        shot = tl["shots"][-1]
         self.assertAlmostEqual(shot["new_end"], 10.0 + overflow, places=2)
-        self.assertLess(shot["speed"], 1.0)
-        self.assertIn("retimed", shot["flags"])
+        # the picture is retimed piecewise: only the segment under the overflowing line slows down,
+        # so line 1's audio still starts exactly when its mouth appears in the retimed video
+        slowed = [s for s in tl["shots"] if s["speed"] < 1.0]
+        self.assertEqual(len(slowed), 1)
+        self.assertIn("retimed", slowed[0]["flags"])
+        self.assertAlmostEqual(slowed[0]["orig_start"], 1.0, places=3)
+        self.assertAlmostEqual(slowed[0]["orig_end"], 4.5, places=3)
+        self.assertAlmostEqual(slowed[0]["new_end"], 4.5 + overflow, places=2)
+
+    def test_every_line_starts_when_its_mouth_appears_in_the_retimed_video(self):
+        # Regression: a uniform per-shot retime placed lines after an overflow by the full ripple
+        # (t + delta) while the picture only stretched proportionally -> mid-shot lines started late
+        # (e.g. 0.65 s late in this 2-line 4 s shot). The map is now pinned at every line start.
+        lines = [line(0, "S0", 0.0, 2.0, 3.5), line(1, "S1", 2.0, 4.0, 1.9)]
+        tl = solve_timeline(lines, [{"start": 0.0, "end": 4.0}], TIMING)
+
+        def mapped(t):
+            for s in tl["shots"]:
+                if s["orig_start"] - 1e-6 <= t <= s["orig_end"] + 1e-6:
+                    return s["new_start"] + (t - s["orig_start"]) / s["speed"]
+            return None
+
+        for ln in tl["lines"]:
+            self.assertAlmostEqual(mapped(ln["start"]), ln["new_start"], places=2)
+        self.assertEqual([round(s["speed"], 2) for s in tl["shots"]], [0.58, 1.0])
+        self.assertAlmostEqual(tl["total_new"], tl["shots"][-1]["new_end"], places=3)
 
     def test_translate_and_tts_flags_survive_the_solver(self):
         # Regression: the solver used to replace line["flags"] with timing flags only, so the render QA
@@ -90,9 +114,11 @@ class TestTimingSolver(unittest.TestCase):
         lines = [line(0, "S0", 0.5, 2.0, 4.0)]
         shots = [{"start": 0, "end": 3}, {"start": 3, "end": 10}]
         tl = solve_timeline(lines, shots, TIMING)
-        s0 = tl["shots"][0]
-        self.assertLess(s0["speed"], 0.90)
-        self.assertIn("video_too_slow", s0["flags"])
+        slow = [s for s in tl["shots"] if "video_too_slow" in s["flags"]]
+        self.assertEqual(len(slow), 1)
+        self.assertLess(slow[0]["speed"], 0.90)
+        self.assertEqual(slow[0]["orig_start"], 0.5)       # only the part under the long line slows
+        self.assertEqual(slow[0]["orig_end"], 3.0)
         # 1 line flagged needs_rewrite + 1 shot flagged video_too_slow
         self.assertEqual(tl["summary"]["needs_review"], 2)
 
@@ -103,24 +129,27 @@ class TestTimingSolver(unittest.TestCase):
         lines = [line(0, "S0", 0.5, 10.0, 11.5)]
         shots = [{"start": 0.0, "end": 10.0}]
         plain = solve_timeline(lines, shots, timing)
-        s = plain["shots"][0]
+        s = [x for x in plain["shots"] if "retimed" in x["flags"]][0]
         self.assertAlmostEqual(plain["lines"][0]["audio_speed"], 1.10, places=3)
-        self.assertAlmostEqual(s["speed"], 0.903, places=2)          # 10 s -> ~11.07 s
+        self.assertAlmostEqual(s["speed"], 0.898, places=2)          # 9.5 s of picture under the line -> ~10.57 s
         self.assertIn("video_too_slow", s["flags"])                  # below the [0.94, 1.08] band
         self.assertEqual(plain["summary"]["slow_shots"], 1)
         self.assertEqual(plain["summary"]["fast_shots"], 0)
         self.assertEqual(plain["summary"]["needs_review"], 2)        # needs_rewrite line + slow shot
-        # with lip-sync the mouth is re-rendered, so the same shot may stretch to 0.88 .. 1.12
+        # with lip-sync the mouth is re-rendered, so the same segment may stretch to 0.88 .. 1.12
         lip = solve_timeline(lines, shots, timing, lipsync=True)
-        self.assertNotIn("video_too_slow", lip["shots"][0]["flags"])
+        self.assertFalse(any("video_too_slow" in x["flags"] for x in lip["shots"]))
         self.assertEqual(lip["summary"]["slow_shots"], 0)
         self.assertEqual(lip["summary"]["needs_review"], 1)          # only the needs_rewrite line
-        self.assertAlmostEqual(lip["shots"][0]["speed"], s["speed"], places=3)
+        sl = [x for x in lip["shots"] if "retimed" in x["flags"]][0]
+        self.assertAlmostEqual(sl["speed"], s["speed"], places=3)
 
     def test_lipsync_band_and_stretch_are_configurable(self):
         timing = {"min_gap": 0.12, "max_audio_stretch": 0.10, "lipsync_min_video_speed": 0.92}
         tl = solve_timeline([line(0, "S0", 0.5, 10.0, 11.5)], [{"start": 0.0, "end": 10.0}], timing, lipsync=True)
-        self.assertIn("video_too_slow", tl["shots"][0]["flags"])     # 0.903 < 0.92
+        slow = [x for x in tl["shots"] if "retimed" in x["flags"]]
+        self.assertTrue(slow)
+        self.assertIn("video_too_slow", slow[0]["flags"])            # 0.898 < 0.92
         tight = {"min_gap": 0.12, "max_audio_stretch": 0.05}
         tl2 = solve_timeline([line(0, "S0", 0.0, 4.0, 4.2)], [{"start": 0.0, "end": 4.0}], tight)
         self.assertAlmostEqual(tl2["lines"][0]["audio_speed"], 1.05, places=3)
@@ -130,22 +159,94 @@ class TestTimingSolver(unittest.TestCase):
         self.assertAlmostEqual(tl["lines"][0]["new_end"], 2.0, places=3)
         self.assertAlmostEqual(tl["total_new"], 10.0, places=3)
 
+    def test_no_sliver_segments_are_created(self):
+        # a line starting 20 ms after a shot cut must not produce a 20 ms video segment (0 frames)
+        tl = solve_timeline([line(0, "S0", 0.02, 1.0, 0.3)], [{"start": 0.0, "end": 4.0}], TIMING)
+        self.assertEqual(len(tl["shots"]), 1)
+        self.assertEqual(tl["shots"][0]["speed"], 1.0)
+        self.assertAlmostEqual(tl["shots"][0]["orig_start"], 0.0)
+        self.assertAlmostEqual(tl["shots"][0]["orig_end"], 4.0)
+
     def test_ripple_crosses_shot_boundary(self):
         lines = [line(0, "S0", 0.5, 1.0, 4.5), line(1, "S1", 4.2, 6.0, 1.5)]
         shots = [{"start": 0, "end": 4}, {"start": 4, "end": 8}]
         tl = solve_timeline(lines, shots, TIMING)
         l0, l1 = tl["lines"]
-        s0, s1 = tl["shots"]
+        segs = tl["shots"]
         overflow = 4.5 / 1.05 - (4.0 - 0.12 - 0.5)          # what the +5% stretch could not absorb
         self.assertAlmostEqual(overflow, 0.9057, places=3)
-        # the shot boundary moves with the ripple, and the two shots stay glued together
-        self.assertAlmostEqual(s0["new_end"], s1["new_start"], places=3)
-        self.assertAlmostEqual(s0["new_end"], 4.0 + overflow, places=2)
-        self.assertIn("video_too_slow", s0["flags"])           # 4 s shot stretched to ~4.9 s
-        self.assertAlmostEqual(s1["new_end"], 8.0 + overflow, places=2)
-        self.assertEqual(s1["speed"], 1.0)                     # second shot was long enough
+        # the shot boundary moves with the ripple, and the segments stay glued together
+        for a, b in zip(segs, segs[1:]):
+            self.assertAlmostEqual(a["new_end"], b["new_start"], places=3)
+        shot0_end = [x for x in segs if abs(x["orig_end"] - 4.0) < 1e-6][0]
+        self.assertAlmostEqual(shot0_end["new_end"], 4.0 + overflow, places=2)
+        self.assertIn("video_too_slow", shot0_end["flags"])    # 3.5 s of shot 0 stretched to ~4.4 s
+        self.assertAlmostEqual(segs[-1]["new_end"], 8.0 + overflow, places=2)
+        shot1 = [x for x in segs if x["orig_start"] >= 4.0 - 1e-6]
+        self.assertTrue(shot1 and all(x["speed"] == 1.0 for x in shot1))   # second shot was long enough
         self.assertAlmostEqual(l1["new_start"], 4.2 + overflow, places=2)
         self.assertGreaterEqual(l1["new_start"] - l0["new_end"], 0.12 - 1e-6)   # min gap kept
+
+
+class TestTtsSilenceTrim(unittest.TestCase):
+    """Late-onset fix: TTS clips with leading silence used to start speaking after the line start."""
+
+    @staticmethod
+    def _wav(d, lead=0.4, body=0.5, tail=0.5, sr=24000):
+        import numpy as np
+        from duborchestra.utils import write_wav
+        t = np.arange(int(sr * body)) / sr
+        tone = (0.4 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+        x = np.concatenate([np.zeros(int(sr * lead), dtype=np.float32), tone,
+                            np.zeros(int(sr * tail), dtype=np.float32)])
+        p = Path(d) / "line.wav"
+        write_wav(x, sr, p)
+        return p
+
+    def test_trims_leading_and_trailing_silence(self):
+        from duborchestra.stages.tts import trim_silence
+        from duborchestra.utils import audio_duration
+        with tempfile.TemporaryDirectory() as d:
+            p = self._wav(d)
+            before = audio_duration(p)
+            new = trim_silence(p, Config({"tts": {}}))
+            after = audio_duration(p)
+        self.assertIsNotNone(new)
+        self.assertAlmostEqual(before, 1.4, delta=0.05)
+        self.assertAlmostEqual(after, 0.5 + 0.04 + 0.08, delta=0.08)   # body + pad_head + pad_tail
+        self.assertAlmostEqual(new, after, delta=0.01)
+
+    def test_already_tight_is_untouched(self):
+        from duborchestra.stages.tts import trim_silence
+        with tempfile.TemporaryDirectory() as d:
+            p = self._wav(d, lead=0.0, body=0.5, tail=0.0)
+            self.assertIsNone(trim_silence(p, Config({"tts": {}})))
+
+    def test_can_be_disabled(self):
+        from duborchestra.stages.tts import trim_silence
+        with tempfile.TemporaryDirectory() as d:
+            p = self._wav(d)
+            self.assertIsNone(trim_silence(p, Config({"tts": {"trim_silence": False}})))
+
+    def test_voice_line_uses_the_trimmed_duration(self):
+        import numpy as np
+        from duborchestra.stages import tts as tts_mod
+        from duborchestra.utils import write_wav
+
+        class FakeBackend:
+            def synth(self, text, out_path, ref=None):
+                sr = 24000
+                t = np.arange(int(sr * 0.5)) / sr
+                tone = (0.4 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+                x = np.concatenate([np.zeros(int(sr * 0.35), dtype=np.float32), tone,
+                                    np.zeros(int(sr * 0.4), dtype=np.float32)])
+                write_wav(x, sr, out_path)
+
+        ln = {"id": 0, "speaker": "S0", "translation": "नमस्ते", "flags": []}
+        with tempfile.TemporaryDirectory() as d:
+            tts_mod._voice_line(ln, FakeBackend(), {}, {"S0": 0}, Path(d), Config({"tts": {}}))
+            self.assertTrue(Path(ln["audio_path"]).exists())
+        self.assertAlmostEqual(ln["audio_dur"], 0.5 + 0.04 + 0.08, delta=0.1)
 
 
 class TestSegments(unittest.TestCase):

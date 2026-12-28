@@ -560,3 +560,48 @@ Reels / Shorts caption + button UI, so bottom-anchored text was hidden or looked
   `compileall` clean, `smoke_render` OK, `config.example.yaml` == `DEFAULTS`. Real libass burn on a
   1080x1920 frame measured with ffmpeg: `three_quarter` text rows 1393–1429 (≈73–74% of height) vs
   `bottom` 1825–1861, `middle` 941–977, `top` 57–93.
+
+## 17. Sync fix pass — "late talk" after a real reel dub
+
+User feedback on a real Turkish->Hindi reel: "no face and talk sync, late talk comes". Two code
+causes were found and fixed (lip-sync re-rendering itself is still the opt-in `lipsync.command`
+adapter - no engine is bundled):
+
+### 17.1 Late lines: uniform shot retime vs. ripple-shifted line starts (`align.py`)
+
+`solve_timeline` placed every line at `orig_start + delta` (delta = cumulative overflow push) but
+retimed each shot with ONE uniform speed `orig_dur / new_dur`. Inside a shot the two disagree:
+the picture maps orig time `t` to `shot_new_start + (t - orig_start) / speed`, so a line after an
+overflow started late by `push * (1 - frac_through_shot)`. Measured on a 2-line 4 s shot with a
+1.5 s overflow: line 1 audio started at 3.302 s while its mouth appeared at 2.651 s -> **0.65 s
+late**; worse with a long Hindi line in a short Turkish slot.
+
+Fix: the retime map is pinned at every line start (`anchors: orig_t -> new_t`) and each shot is
+emitted as consecutive segments (merged when the speed is equal, slivers < 80 ms suppressed).
+Example above -> segments `[0, 2] @ 0.606` and `[2, 4] @ 1.0`; line 1 now starts at 3.302 s and
+its mouth appears at 3.302 s (0.000 s error). `retime_video`, the per-shot bed retime and the
+lip-sync plan already consume a generic shot list, so they follow the segments unchanged.
+
+### 17.2 Late onset inside a line: TTS leading silence (`tts.py`)
+
+TTS clips often carry 0.1-0.5 s of leading silence; placed at `new_start` the speech arrived late
+even when the timing was exact. New `trim_silence(wav, cfg)` trims leading/trailing silence in
+place (ffmpeg `atrim`, threshold `tts.silence_trim_db: -40` dB relative to the clip peak, keeps
+`silence_pad_head: 0.04` / `silence_pad_tail: 0.08`), idempotent on cached wavs, and
+`_voice_line` records the trimmed duration so the solver budgets the real speech length.
+`tts.trim_silence: false` restores the raw clips.
+
+### 17.3 Validation
+
+- `tests/test_core.py`: 38 -> **44 tests** (piecewise ripple tests rewritten; new
+  `test_every_line_starts_when_its_mouth_appears_in_the_retimed_video`,
+  `test_no_sliver_segments_are_created`, `TestTtsSilenceTrim` x4). `test_blueprint_audio` and
+  `test_render_bed` updated to look at the slowed segment instead of `shots[0]`.
+- Full suite **555 tests OK** (2 skipped), `compileall` clean, `smoke_render` OK,
+  `config.example.yaml` == `DEFAULTS`.
+- Not fixed by this pass: face/mouth re-rendering. `lipsync.enabled` only runs a user-supplied
+  `lipsync.command` (MuseTalk / LatentSync); until an engine is wired, slowed picture segments
+  still move the lips slower than the speech. On the user's laptop (MX250 2 GB, CPU torch, 12.7 GB
+  RAM) auto TTS resolves to `edge` draft voices; a cloned voice locally needs
+  `tts.device: cpu` (VoxCPM2 in RAM) or student-mode XTTS.
+

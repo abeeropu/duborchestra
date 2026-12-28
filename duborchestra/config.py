@@ -117,6 +117,10 @@ DEFAULTS: dict = {
         "mms_model": None,       # tts.backend: mms (CC-BY-NC; student mode); None -> facebook/mms-tts-* for the target language (ur, bn, hi, tr + as, gu, kn, ml, mr, or, pa, ta, te)
         "maya_model": "maya-research/maya2-native",   # tts.backend: maya (Apache-2.0; 2.5B, 24 kHz, 12 languages incl. hi + bn; Linux + NVIDIA, ~8-10 GB)
         "maya_voice": None,      # maya: None = clone each speaker from the reference clip; or a built-in voice name (e.g. "Ahana", "Abhay", "Nivedita")
+        "trim_silence": True,    # trim leading/trailing silence from every TTS line (speech starts on the line start, not late)
+        "silence_trim_db": -40.0,   # silence threshold relative to the clip peak (dB): below this = silence
+        "silence_pad_head": 0.04,   # seconds of lead-in kept before the first syllable
+        "silence_pad_tail": 0.08,   # seconds of tail kept after the last syllable
         "edge_voices": ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"],   # fallback when the target has no locale map
         "edge_voices_by_lang": {},   # optional per-language override, e.g. {"ur": ["ur-PK-UzmaNeural", "ur-PK-AsadNeural"]}
     },

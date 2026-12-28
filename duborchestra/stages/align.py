@@ -62,7 +62,7 @@ def solve_timeline(lines: list[dict], shots: list[dict], timing: dict, lipsync: 
     events = []
     for k, s in enumerate(shots):
         events.append((float(s["start"]), 0, "shot_start", k))
-        events.append((float(s["end"]), 2, "shot_end", k))
+        events.append((float(s["end"]), 0, "shot_end", k))
     for i, ln in enumerate(lines):
         events.append((float(ln["start"]), 1, "line", i))
     events.sort(key=lambda e: (e[0], e[1], e[3]))
@@ -70,14 +70,22 @@ def solve_timeline(lines: list[dict], shots: list[dict], timing: dict, lipsync: 
     delta = 0.0            # cumulative ripple: new_time = orig_time + delta
     cursor = -1e18         # end of the previous line in the new timeline
     shot_pos = {k: [float(s["start"]), float(s["end"])] for k, s in enumerate(shots)}
+    anchors: dict[float, float] = {}     # orig time -> new time of the retime map (shared by shots + lines)
     out_lines: list[dict] = []
+
+    def _pin(ot: float, nt: float) -> None:
+        key = round(float(ot), 3)
+        if key not in anchors or nt > anchors[key]:
+            anchors[key] = float(nt)
 
     for t, _pri, kind, idx in events:
         if kind == "shot_start":
             shot_pos[idx][0] = t + delta
+            _pin(t, t + delta)
             continue
         if kind == "shot_end":
             shot_pos[idx][1] = t + delta
+            _pin(t, t + delta)
             continue
 
         ln = lines[idx]
@@ -93,6 +101,10 @@ def solve_timeline(lines: list[dict], shots: list[dict], timing: dict, lipsync: 
             new_start += push
             delta += push
             flags.append("pushed")
+
+        # pin the retime map at the line's start: the video shows this line's mouth starting exactly
+        # when its dub audio starts (see the piecewise shot retime below)
+        _pin(t, new_start)
 
         dur = float(ln.get("audio_dur") or 0.0)
         speed = 1.0
@@ -126,44 +138,75 @@ def solve_timeline(lines: list[dict], shots: list[dict], timing: dict, lipsync: 
         })
         out_lines.append(item)
 
+    # Retime the video PIECEWISE at every line start: the mapping orig -> new is pinned at each line's
+    # start (and at shot boundaries), so a line's audio starts when its mouth starts in the retimed
+    # picture. A single uniform speed per shot put mid-shot lines late by the full ripple (e.g. 0.65 s
+    # in a 4 s shot after a 1.3 s overflow) while the picture only stretched proportionally.
     out_shots: list[dict] = []
+    min_seg = 0.08          # never split the picture into a sub-80 ms sliver (ffmpeg needs >= 1 frame)
     for k, s in enumerate(shots):
-        ns, ne = shot_pos[k]
-        orig_dur = float(s["end"]) - float(s["start"])
-        new_dur = ne - ns
-        rate = orig_dur / new_dur if new_dur > eps else 1.0
+        os_, oe_ = round(float(s["start"]), 3), round(float(s["end"]), 3)
+        inner = sorted((ot, nt) for ot, nt in anchors.items() if os_ + eps < ot < oe_ - eps)
+        chain = [(os_, anchors.get(os_, shot_pos[k][0]))]
+        for ot, nt in inner:
+            if ot - chain[-1][0] < min_seg or oe_ - ot < min_seg:
+                continue                     # too close to the previous cut / the shot end: keep the map smooth
+            chain.append((ot, nt))
+        chain.append((oe_, anchors.get(oe_, shot_pos[k][1])))
+        for (a, na), (b, nb) in zip(chain, chain[1:]):
+            orig_dur = b - a
+            if orig_dur <= eps:
+                continue
+            new_dur = max(nb - na, eps)
+            speed = orig_dur / new_dur
+            # merge neighbouring segments of this shot that play at the same speed (no needless cuts)
+            if (out_shots and abs(out_shots[-1]["speed"] - speed) < 1e-4
+                    and abs(out_shots[-1]["new_end"] - na) < 1e-4
+                    and abs(out_shots[-1]["orig_end"] - a) < 1e-4
+                    and out_shots[-1].get("_shot") == k):
+                out_shots[-1]["orig_end"] = b
+                out_shots[-1]["new_end"] = nb
+                out_shots[-1]["speed"] = (out_shots[-1]["orig_end"] - out_shots[-1]["orig_start"]) / max(
+                    out_shots[-1]["new_end"] - out_shots[-1]["new_start"], eps)
+            else:
+                out_shots.append({"orig_start": a, "orig_end": b, "new_start": na, "new_end": nb,
+                                  "speed": speed, "_shot": k})
+
+    final_shots: list[dict] = []
+    for seg in out_shots:
+        speed = float(seg["speed"])
         sflags: list[str] = []
-        if rate > max_vspeed + eps:
+        if speed > max_vspeed + eps:
             sflags.append("video_too_fast")
-        if rate < min_vspeed - eps:
+        if speed < min_vspeed - eps:
             sflags.append("video_too_slow")
-        if abs(rate - 1.0) > 1e-4:
+        if abs(speed - 1.0) > 1e-4:
             sflags.append("retimed")
-        out_shots.append({
-            "orig_start": round(float(s["start"]), 3),
-            "orig_end": round(float(s["end"]), 3),
-            "new_start": round(ns, 3),
-            "new_end": round(ne, 3),
-            "speed": round(rate, 5),      # playback rate for ffmpeg setpts=PTS/speed
+        final_shots.append({
+            "orig_start": round(float(seg["orig_start"]), 3),
+            "orig_end": round(float(seg["orig_end"]), 3),
+            "new_start": round(float(seg["new_start"]), 3),
+            "new_end": round(float(seg["new_end"]), 3),
+            "speed": round(speed, 5),      # playback rate for ffmpeg setpts=PTS/speed
             "flags": sflags,
         })
 
     total_orig = float(shots[-1]["end"])
-    total_new = float(out_shots[-1]["new_end"])
-    slow_shots = sum(1 for s in out_shots if "video_too_slow" in s["flags"])
-    fast_shots = sum(1 for s in out_shots if "video_too_fast" in s["flags"])
+    total_new = float(final_shots[-1]["new_end"])
+    slow_shots = sum(1 for s in final_shots if "video_too_slow" in s["flags"])
+    fast_shots = sum(1 for s in final_shots if "video_too_fast" in s["flags"])
     summary = {
         "lines": len(out_lines),
         "pushed": sum(1 for x in out_lines if "pushed" in x["flags"]),
         "stretched": sum(1 for x in out_lines if "stretched" in x["flags"]),
         "needs_review": sum(1 for x in out_lines if "needs_rewrite" in x["flags"]) + slow_shots + fast_shots,
-        "shots_retimed": sum(1 for s in out_shots if "retimed" in s["flags"]),
+        "shots_retimed": sum(1 for s in final_shots if "retimed" in s["flags"]),
         "slow_shots": slow_shots,
         "fast_shots": fast_shots,
     }
     return {
         "lines": out_lines,
-        "shots": out_shots,
+        "shots": final_shots,
         "total_orig": round(total_orig, 3),
         "total_new": round(total_new, 3),
         "summary": summary,

@@ -296,7 +296,7 @@ class TestRenderQaBlueprint(unittest.TestCase):
                   "audio_path": str(self.wav), "audio_dur": 4.0, "flags": []}]
         timing = {"min_gap": 0.12, "max_audio_stretch": 0.10}
         self.timeline = solve_timeline(lines, [{"start": 0.0, "end": 3.0}], timing)
-        self.assertLess(self.timeline["shots"][0]["speed"], 0.94)
+        self.assertTrue(any(s["speed"] < 0.94 for s in self.timeline["shots"]))   # picture bends under the long line
 
     def tearDown(self):
         self.tmp.cleanup()

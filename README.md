@@ -483,10 +483,11 @@ What student mode turns on (each one still falls back cleanly if the package is 
 | `tts.chatterbox_model` / `exaggeration` / `cfg_weight` | low-VRAM clone (MIT, 0.5B, 23 languages incl. Hindi, ~2–4 GB): repo id (`ResembleAI/chatterbox`), expressiveness 0.5 (0 = flat, 1 = dramatic), pacing hint 0.5 (lower = slower) |
 | `tts.xtts_model` / `mms_model` | student-mode backends: XTTS-v2 model id (`tts_models/multilingual/multi-dataset/xtts_v2`, CPML) and optional MMS-TTS repo override (`null` → `facebook/mms-tts-*` for ur, bn, hi, tr + as, gu, kn, ml, mr, or, pa, ta, te, CC-BY-NC) |
 | `tts.denoise_refs` | `auto` (default: DeepFilterNet3-denoise the clean reference clips when `deepfilternet` is installed) \| `true` (auto-install it) \| `off` |
+| `tts.trim_silence` / `silence_trim_db` / `silence_pad_head` / `silence_pad_tail` | default `true`: trim leading/trailing silence from every TTS line (threshold −40 dB relative to the clip peak, keeping 0.04 s lead / 0.08 s tail) so the first syllable lands on the line start instead of arriving late |
 | `tts.device` / `cpu_clone` | `auto` (GPU for the clone) \| `cpu` (force the clone into system RAM, e.g. CPU-only PC with ≥ 12 GB RAM); `cpu_clone: true` = small-GPU RAM fallback on, `false` = Edge draft instead |
 | `tts.edge_voices_by_lang` | optional per-language draft-voice override, e.g. `{ur: ["ur-PK-UzmaNeural", "ur-PK-AsadNeural"]}`; built-in locale voices exist for all 32 dub languages (`tts.edge_voices` is only the fallback) |
 | `timing.max_audio_stretch` | default 0.10 (+10% speech speed-up before the picture bends) |
-| `timing.min_video_speed` / `max_video_speed` | default 0.94 / 1.08 — natural band without lip-sync; slower/faster shots are flagged in QA (`slow_shots`, `fast_shots`, `needs_rewrite`) instead of silently slowing the reel |
+| `timing.min_video_speed` / `max_video_speed` | default 0.94 / 1.08 — natural band without lip-sync; slower/faster shots are flagged in QA (`slow_shots`, `fast_shots`, `needs_rewrite`) instead of silently slowing the reel. The picture is retimed **piecewise at every line start** (a 4 s shot with an overflowing line is split into "normal" + "slowed under that line" segments), so each line's audio starts exactly when its speaker's mouth starts in the retimed video — a single uniform speed per shot used to put later lines late by the full ripple |
 | `timing.lipsync_min_video_speed` / `lipsync_max_video_speed` | 0.88 / 1.12 — the wider band used when `lipsync.enabled` is true (the mouth is re-rendered) |
 | `render.duck_db` | sidechain ducking of the bed under each dub line, dB (6.0; 0 = off) |
 | `render.loudnorm` / `loudness_lufs` / `true_peak_db` | two-pass EBU R128 loudness normalisation of the final mix (on, −14 LUFS, −1.5 dBTP; −16 podcast, −23 broadcast) |
@@ -574,7 +575,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 549 tests, no GPU
+python -m unittest discover -s tests -v     # 555 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 

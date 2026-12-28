@@ -293,7 +293,7 @@ class TestRetimeVideo(unittest.TestCase):
                               "text": "x", "translation": "x", "audio_path": str(wav), "audio_dur": dur})
             timeline = solve_timeline(lines, [{"start": 0.0, "end": meta["duration"]}], cfg.get("timing"))
             self.assertGreater(timeline["total_new"], timeline["total_orig"] * 1.1)   # >10% longer
-            self.assertLess(timeline["shots"][0]["speed"], 1.0)                     # reel slowed down
+            self.assertLess(min(s["speed"] for s in timeline["shots"]), 1.0)       # reel slowed down
             out = d / "render"
             video = render.retime_video(src, timeline["shots"], meta, cfg, out, d)
             audio = render.build_audio(src, meta, timeline["lines"], float(timeline["total_new"]),

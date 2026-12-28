@@ -11,12 +11,15 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import re
+import subprocess
 from collections import defaultdict
 from pathlib import Path
 
+import numpy as np
+
 from ..languages import (EDGE_VOICES, MAYA_LANGS, MMS_TTS_REPOS, XTTS_LANGS, clone_supported, maya_supported,
                          mms_supported, xtts_supported)
-from ..utils import audio_duration, cut_audio, input_stamp, load_json, save_json
+from ..utils import audio_duration, bin_path, cut_audio, decode_audio, input_stamp, load_json, save_json
 
 
 # --------------------------------------------------------------------------- refs
@@ -560,7 +563,67 @@ def _synthesize(ln: dict, text: str, wav: Path, sidecar: Path, backend, refs: di
     return dur
 
 
-def _voice_line(ln: dict, backend, refs: dict, spk_index: dict[str, int], wav_dir: Path) -> None:
+def trim_silence(wav: Path, cfg=None) -> float | None:
+    """Trim leading/trailing silence from a TTS line wav in place (keeps a short pad on both sides).
+
+    TTS models often return clips with 0.1-0.5 s of silence at the start; placed at the line's
+    `new_start` that silence makes the speech arrive late against the speaker's mouth. Cutting it
+    (keeping `tts.silence_pad_head` / `tts.silence_pad_tail`) puts the first syllable on the line
+    start. Returns the new duration when the wav was trimmed, else None (already tight / disabled).
+    """
+    if cfg is not None and not bool(cfg.get("tts.trim_silence", True)):
+        return None
+    thr_db = float(cfg.get("tts.silence_trim_db", -40.0)) if cfg is not None else -40.0
+    pad_head = float(cfg.get("tts.silence_pad_head", 0.04)) if cfg is not None else 0.04
+    pad_tail = float(cfg.get("tts.silence_pad_tail", 0.08)) if cfg is not None else 0.08
+    try:
+        sr = 16000
+        x = decode_audio(wav, sr=sr)
+    except Exception:  # noqa: BLE001 - never fail a line over a polish step
+        return None
+    if x.size == 0:
+        return None
+    peak = float(np.max(np.abs(x)))
+    if peak <= 1e-5:
+        return None
+    thr = peak * float(10.0 ** (thr_db / 20.0))
+    idx = np.flatnonzero(np.abs(x) >= thr)
+    if idx.size == 0:
+        return None
+    try:
+        total = float(audio_duration(wav))
+    except Exception:  # noqa: BLE001
+        return None
+    if total <= 0.0:
+        return None
+    first = float(idx[0]) / sr
+    last = float(idx[-1] + 1) / sr
+    start = max(0.0, first - pad_head)
+    end = min(total, last + pad_tail)
+    if start < 0.02 and (total - end) < 0.02:
+        return None                                  # already tight (or trimmed before)
+    if end - start < 0.15:
+        return None                                  # never eat a whole line
+    tmp = wav.with_name(wav.stem + "_trim.wav")
+    try:
+        af = f"atrim=start={start:.4f}:end={end:.4f},asetpts=PTS-STARTPTS"
+        r = subprocess.run([bin_path("ffmpeg"), "-y", "-v", "error", "-i", str(wav), "-af", af,
+                            "-c:a", "pcm_s16le", str(tmp)], capture_output=True, text=True)
+        if r.returncode != 0 or not tmp.exists() or tmp.stat().st_size <= 44:
+            return None
+        tmp.replace(wav)
+        return float(audio_duration(wav))
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def _voice_line(ln: dict, backend, refs: dict, spk_index: dict[str, int], wav_dir: Path, cfg=None) -> None:
     """Synthesize (or reuse) one line's dub audio in place: sets audio_path/audio_dur or a flag.
 
     Fail closed: only the dub-language `translation` is ever spoken - never `text` (the source
@@ -577,6 +640,13 @@ def _voice_line(ln: dict, backend, refs: dict, spk_index: dict[str, int], wav_di
     if dur is None:
         dur = _synthesize(ln, text, wav, sidecar, backend, refs, spk_index)
     if dur > 0.0:
+        # trim leading/trailing silence so the speech starts on the line start (no late onset)
+        try:
+            trimmed = trim_silence(wav, cfg)
+            if trimmed is not None and trimmed > 0.0:
+                dur = trimmed
+        except Exception:  # noqa: BLE001 - trimming is polish, never a failure
+            pass
         ln["audio_path"] = str(wav)
         ln["audio_dur"] = round(dur, 3)
     else:
@@ -639,7 +709,7 @@ def run_tts(lines: list[dict], refs: dict, cfg, workdir: Path, out_path: str | P
     for ln in lines:
         ln = dict(ln)
         ln["flags"] = list(ln.get("flags") or [])      # own copy: never mutate the caller's flag list
-        _voice_line(ln, backend, refs, spk_index, wav_dir)
+        _voice_line(ln, backend, refs, spk_index, wav_dir, cfg)
         out_lines.append(ln)
 
     save_json(out_path, out_lines)
