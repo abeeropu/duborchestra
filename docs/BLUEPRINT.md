@@ -439,3 +439,82 @@ of the Edge draft.
   is the real test.
 - No open clone model covers Urdu yet (F5-TTS has no Urdu finetune); Urdu stays draft voice (Edge, or
   local MMS in student mode).
+
+## 16. Blueprint v2.2 — the language fleet (43 dub languages, one auto router)
+
+**Why.** One model cannot cover everything well. Instead of a single TTS, the orchestrator now runs a
+**fleet**: a main vehicle for the broad set, plus specialist models that add the languages it lacks,
+and `tts.backend: auto` routes per target language and machine.
+
+| Model | License | Languages | Role in the fleet | Auto picks it when |
+|---|---|---|---|---|
+| **VoxCPM2** 2B | Apache-2.0 | 30 (tr, hi, zh, ar, …) | **main vehicle** | GPU ≥ 7.5 GB and target in its 30 |
+| **Maya 2 Native** 2.5B | Apache-2.0 | 12 Indian + English | **Indic specialist** — adds `as bn gu kn ml mr or pa ta te`; native `hi` | 12 GB+ NVIDIA (`cuda` + `nvidia` + ≥ 10 GB) and target is one of its 12 (after VoxCPM2/Chatterbox/CPU-RAM steps, so Hindi stays VoxCPM2) |
+| **Chatterbox** 0.5B | MIT | 23 incl. hi | low-VRAM clone | 5–7.5 GB GPU, target in VoxCPM2 set |
+| **XTTS-v2** | CPML (student mode) | 17 — adds `cs hu` | small-GPU / CPU clone | `models.license: any` and GPU ≥ 3 GB or CPU RAM ≥ 6 GB |
+| **MMS-TTS** | CC-BY-NC (student mode) | ur + all 10 Indic + hi, tr | local draft voice | `models.license: any`; Urdu, or `as/or/pa` when Maya does not fit |
+| **Edge-TTS** | proprietary cloud (draft) | 40 of 43 (no `as or pa`) | last-resort draft | everything else |
+
+**43 dub languages** = 30 VoxCPM2 + 10 Maya Indic + 2 XTTS (`cs`, `hu`) + Urdu. **42 have a clone path**
+on some machine; **Urdu is the only draft-only target** (no open clone model covers it yet).
+`as`, `or`, `pa` have **no Edge voices** (checked live against `edge_tts.list_voices()`): they need Maya
+(12 GB+ NVIDIA) or MMS (student mode). If neither is available the TTS stage **fails closed** with a
+message naming both options — it never voices them with the Hindi fallback voices.
+
+### 16.1 What changed
+
+- `duborchestra/languages.py`: `EXTRA_DUB_LANGS` (13: as bn cs gu hu kn ml mr or pa ta te ur),
+  `DUB_LANGS = VOXCPM2 ∪ EXTRA` (43), `DRAFT_ONLY_LANGS = {ur}`, `EDGE_VOICES` + 8 live-checked
+  locales (cs, gu, hu, kn, ml, mr, ta, te; `[female, male]`), `MMS_TTS_REPOS` extended to 13
+  (repos verified on HF: `mms-tts-asm/ory/pan/guj/kan/mal/mar/tam/tel`), `clone_capable(code)`
+  (VoxCPM2 ∪ Maya ∪ XTTS), `dub_coverage(code)` (which models voice a language, clone first),
+  `dub_label` uses `clone_capable` (only Urdu shows "(draft voice, no clone)"), `summary()` counts.
+- `duborchestra/hardware.py`: auto chain gains the Maya step (after the permissive VoxCPM2/Chatterbox/
+  CPU-RAM steps, before XTTS/MMS): `device == "cuda" and vendor == "nvidia" and mem >= 10.0 and
+  maya_supported(target)` → `maya` on the GPU. AMD ROCm / Apple MPS / Intel XPU never get Maya.
+- `duborchestra/stages/tts.py`: `edge_voice_available(cfg, target)`; `run_tts` raises a clear
+  `ValueError` when the resolved backend is Edge and the target has no Edge voice (nor a
+  `tts.edge_voices_by_lang` override). `MmsBackend` docstring updated (ur + Indic).
+- `duborchestra/cli.py`: `duborchestra langs` prints the fleet: every dub language with the models
+  that cover it (`hi - Hindi: voxcpm (clone), maya (clone), xtts (clone, student mode), mms (draft,
+  student mode), edge (draft)`).
+- `duborchestra/registry.py`: VoxCPM2 role "main vehicle", Maya role "fleet: auto clone for bn/as/gu/
+  kn/ml/mr/or/pa/ta/te on 12 GB+ NVIDIA; tts.backend: maya for hi", MMS role "student mode: local
+  draft voice (ur + Indic)".
+- `config.py` / `config.example.yaml`: `tts.backend` comment describes the fleet (keys unchanged).
+
+### 16.2 Routing examples (`tts.backend: auto`)
+
+| Target | 24 GB NVIDIA | 16 GB T4 | 8 GB NVIDIA | 6 GB NVIDIA | CPU PC (16 GB RAM) |
+|---|---|---|---|---|---|
+| `hi` | voxcpm | voxcpm | voxcpm | chatterbox | voxcpm (CPU-RAM) / edge |
+| `tr`, `zh` | voxcpm | voxcpm | voxcpm | chatterbox | voxcpm (CPU-RAM) / edge |
+| `bn` | **maya** | **maya** | edge (draft) | edge (draft) | edge (draft) |
+| `as`, `or`, `pa` | **maya** | **maya** | fail-closed message | fail-closed message | fail-closed message |
+| `gu`, `kn`, `ml`, `mr`, `ta`, `te` | **maya** | **maya** | edge (draft) | edge (draft) | edge (draft) |
+| `ur` | edge (draft) | edge (draft) | edge (draft) | edge (draft) | edge (draft) |
+
+Student mode (`models.license: any`) adds on top: `cs`/`hu` → XTTS clone (GPU ≥ 3 GB / CPU RAM ≥ 6 GB);
+`ur` and `as/or/pa` → local MMS draft where Maya does not fit; `hi`/`tr` etc. on small GPUs → XTTS before
+Edge. A language not in the 43 (e.g. `xx`) now fails closed instead of borrowing Hindi voices.
+
+### 16.3 Validation
+
+- `tests/test_languages_subtitles.py`: 61 → **70 tests** (43-language fleet, labels, coverage map,
+  Edge-voice coverage + the 3 missing, MMS repos, summary, hardware routing for bn/Indic/AMD/cs/hu/as,
+  fail-closed for `as` without a voice, Maya/MMS/XTTS guards).
+- `tests/test_student_mode.py`: 40 → **41 tests** (MMS guard now uses French for the Edge fallback;
+  unknown target fails closed).
+- Full suite: **536 tests OK** (2 skipped), `compileall` clean, `smoke_render` OK,
+  `config.example.yaml` == `DEFAULTS`.
+
+### 16.4 Known limits
+
+- Maya needs Linux + NVIDIA with ≥ ~10 GB VRAM; on 8 GB and smaller cards Bengali and the other
+  Maya-only languages still fall back to Edge (or MMS in student mode). Urdu has no clone model.
+- Chatterbox's own 23-language list is not used for routing: it is only chosen for VoxCPM2's 30
+  languages on 5–7.5 GB cards (Chatterbox's set is almost entirely inside VoxCPM2's).
+- `tts.edge_voices_by_lang` can add Edge voices for `as/or/pa` manually if Microsoft ships them later;
+  the fail-closed check honours that override.
+- Edge voice names were checked live (Dec 2026); Microsoft can retire voices — `duborchestra langs`
+  and the fail-closed error make a missing voice visible immediately.

@@ -345,9 +345,14 @@ class TestRunTtsStudentGuards(unittest.TestCase):
         self.assertIn("not an XTTS-v2 language", log)
 
     def test_mms_without_model_falls_back_to_edge(self):
-        seen, log = self._run(Config({"target_lang": "xx", "tts": {"backend": "mms"}}))
+        # French: no MMS repo, but Edge has fr-FR voices -> draft fallback works
+        seen, log = self._run(Config({"target_lang": "fr", "tts": {"backend": "mms"}}))
         self.assertEqual(seen["backend"], "edge")
         self.assertIn("no MMS-TTS model", log)
+
+    def test_unknown_target_without_any_voice_fails_closed(self):
+        with self.assertRaises(ValueError):
+            self._run(Config({"target_lang": "xx", "tts": {"backend": "mms"}}))
 
     def test_mms_urdu_stays_mms(self):
         seen, log = self._run(Config({"target_lang": "ur", "tts": {"backend": "mms"}}))

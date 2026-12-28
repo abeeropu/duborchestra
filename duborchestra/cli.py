@@ -29,7 +29,7 @@ from pathlib import Path
 
 from . import __version__, deps, hardware, python_cmd, update
 from .config import Config
-from .languages import DUB_LANGS, VOXCPM2_LANGS, WHISPER_LANGS, summary
+from .languages import DUB_LANGS, WHISPER_LANGS, dub_coverage, summary
 from .pipeline import STAGES
 from .universal import UniversalDubber
 
@@ -291,10 +291,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "langs":
         print(summary())
-        print("voice-cloned targets:", ", ".join(f"{k}={v}" for k, v in VOXCPM2_LANGS.items()))
-        extra = {k: v for k, v in DUB_LANGS.items() if k not in VOXCPM2_LANGS}
-        if extra:
-            print("draft-voice dub languages (no clone):", ", ".join(f"{k}={v}" for k, v in extra.items()))
+        print("dub languages and the voice models that cover them (clone first, then draft):")
+        for code in sorted(DUB_LANGS, key=lambda c: DUB_LANGS[c].lower()):
+            print(f"  {code} - {DUB_LANGS[code]}: {', '.join(dub_coverage(code))}")
         print(f"whisper source languages ({len(WHISPER_LANGS)}):", " ".join(WHISPER_LANGS))
         return 0
 

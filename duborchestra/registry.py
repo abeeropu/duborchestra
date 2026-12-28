@@ -54,14 +54,14 @@ MODELS: list[dict] = [
          notes="broad coverage, older and clearly below Hy-MT3 on quality - kept for reference only"),
     # ------------------------------------------------------------------ TTS / voice clone
     dict(stage="tts", id="VoxCPM2 (2B)", license="Apache-2.0", license_class="permissive",
-         languages="30 languages incl. Hindi, Turkish", vram_gb=8.0, role="default (>= 7.5 GB)",
-         notes="48 kHz zero-shot clone, style/pace control, no Urdu/Bengali"),
+         languages="30 languages incl. Hindi, Turkish, Chinese", vram_gb=8.0, role="main vehicle (auto on >= 7.5 GB)",
+         notes="48 kHz zero-shot clone, style/pace control; covers 30 of the 43 dub languages (no bn / Indic)"),
     dict(stage="tts", id="Chatterbox Multilingual (0.5B)", license="MIT", license_class="permissive",
          languages="23 languages incl. Hindi", vram_gb=4.0, role="5-7.5 GB GPUs",
          notes="zero-shot clone, exaggeration/cfg_weight knobs, PerTh watermark"),
     dict(stage="tts", id="Maya 2 Native (2.5B)", license="Apache-2.0", license_class="permissive",
          languages="as bn en gu hi kn ml mr or pa ta te (11 Indian + English)", vram_gb=10.0,
-         role="option: tts.backend: maya (12 GB+ NVIDIA)",
+         role="fleet: auto clone for bn/as/gu/kn/ml/mr/or/pa/ta/te on 12 GB+ NVIDIA; tts.backend: maya for hi",
          notes="Oct 2026 open weights + inference code; 24 kHz, 20 built-in voices + zero-shot clone (ref clip + transcript, "
                "cross-lingual), streaming, no audio watermark; Linux + NVIDIA only (~7.7 GB steady / 9.2 GB peak); "
                "covers Bengali with cloning; no Urdu/Turkish; package maya3 (MayaResearch/maya2-native)"),
@@ -69,8 +69,10 @@ MODELS: list[dict] = [
          languages="17 languages incl. Hindi, Turkish, Arabic", vram_gb=3.0, role="student mode: small-GPU / CPU clone",
          notes="zero-shot clone from ~6 s, 24 kHz, 1.9 GB; wired as tts.backend: xtts (auto in student mode on < 5 GB GPUs and CPU)"),
     dict(stage="tts", id="MMS-TTS (facebook/mms-tts-*)", license="CC-BY-NC 4.0", license_class="noncommercial",
-         languages="~1100 languages incl. Urdu, Bengali, Hindi, Turkish", vram_gb=0.0, role="student mode: open draft voice (ur, bn)",
-         notes="VITS, CPU, single voice, no cloning; replaces the proprietary Edge cloud voice so the job stays local; wired as tts.backend: mms"),
+         languages="~1100 languages; wired repos: ur, bn, hi, tr + as, gu, kn, ml, mr, or, pa, ta, te", vram_gb=0.0,
+         role="student mode: local draft voice (ur + Indic)",
+         notes="VITS, CPU, single voice, no cloning; replaces the proprietary Edge cloud voice so the job stays local; "
+               "wired as tts.backend: mms (auto in student mode for ur, and for as/or/pa where Edge has no voice)"),
     dict(stage="tts", id="OpenAudio S1-mini (0.5B)", license="CC-BY-NC-SA 4.0", license_class="noncommercial",
          languages="13 languages (en zh ja de fr es ko ar ru nl it pl pt) - NO Hindi, NO Turkish", vram_gb=4.0,
          role="not usable for tr->hi (kept for reference)",

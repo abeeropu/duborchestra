@@ -248,6 +248,13 @@ def edge_voices_for(cfg) -> list[str]:
     return list(cfg.get("tts.edge_voices") or ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"])
 
 
+def edge_voice_available(cfg, target: str) -> bool:
+    """True when Edge has a draft voice for `target` (built-in locale map or `tts.edge_voices_by_lang`)."""
+    t = str(target or "").strip().lower()
+    by_lang = cfg.get("tts.edge_voices_by_lang") or {}
+    return bool((isinstance(by_lang, dict) and by_lang.get(t)) or t in EDGE_VOICES)
+
+
 class EdgeBackend:
     """Edge-TTS draft voices: CPU, free, no cloning. Good for a first client preview."""
 
@@ -359,10 +366,12 @@ class XttsBackend:
 
 
 class MmsBackend:
-    """Meta MMS-TTS (CC-BY-NC 4.0): open draft voice for languages without a clone (Urdu, Bengali).
+    """Meta MMS-TTS (CC-BY-NC 4.0): open local draft voice (student mode) for the clone-less targets.
 
     One small VITS model per language (facebook/mms-tts-<code>), CPU-friendly, single voice, no
-    cloning. In student mode it replaces the proprietary Edge cloud voice, so the job stays local.
+    cloning. Covers Urdu plus every Indian language of the fleet (as, bn, gu, kn, ml, mr, or, pa, ta,
+    te, hi) and Turkish; in student mode it replaces the proprietary Edge cloud voice so the job stays
+    local, and it is the only voice for Assamese / Odia / Punjabi without a 12 GB+ NVIDIA GPU.
     """
 
     def __init__(self, cfg):
@@ -592,6 +601,13 @@ def run_tts(lines: list[dict], refs: dict, cfg, workdir: Path, out_path: str | P
     elif target and backend_name == "maya" and not maya_supported(target):
         print(f"[tts] '{target}' is not a Maya 2 Native language - using Edge draft voices for it")
         cfg = _cfg_with(cfg, "tts.backend", "edge")
+    if target and str(cfg.get("tts.backend", "auto")).strip().lower() == "edge" and not edge_voice_available(cfg, target):
+        # fail closed: never voice e.g. Assamese with the Hindi fallback voices
+        raise ValueError(
+            f"no voice for '{target}' on this machine: Edge has no {target} draft voice. "
+            f"Use a 12 GB+ NVIDIA GPU (tts.backend: maya, Apache-2.0 clone) or student mode "
+            f"(models.license: any) with tts.backend: mms (local MMS draft voice)"
+        )
     try:
         backend = make_backend(cfg)
     except Exception as exc:  # noqa: BLE001 - clone could not start on the chosen device

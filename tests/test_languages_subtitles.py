@@ -23,8 +23,8 @@ import yaml  # noqa: E402
 from duborchestra import cli, hardware  # noqa: E402
 from duborchestra.config import Config  # noqa: E402
 from duborchestra.languages import (  # noqa: E402
-    DUB_LANGS, EDGE_VOICES, VOXCPM2_LANGS, WHISPER_LANGS, clone_supported, dub_choices, dub_label,
-    source_choices, summary,
+    DUB_LANGS, EDGE_VOICES, MMS_TTS_REPOS, VOXCPM2_LANGS, WHISPER_LANGS, clone_capable, clone_supported,
+    dub_choices, dub_coverage, dub_label, source_choices, summary,
 )
 from duborchestra.stages import render as render_mod  # noqa: E402
 from duborchestra.stages import translate as tr_mod  # noqa: E402
@@ -41,7 +41,10 @@ class TestDubLanguages(unittest.TestCase):
         self.assertIn("bn", DUB_LANGS)
         self.assertIn("zh", DUB_LANGS)
         self.assertIn("ur", DUB_LANGS)                           # Urdu: draft voice (no clone model covers it)
-        self.assertEqual(len(DUB_LANGS), 32)                     # 30 VoxCPM2 clone targets + Bengali + Urdu
+        # voice fleet: 30 VoxCPM2 + 10 Maya Indian languages + 2 XTTS additions (cs, hu) + Urdu draft
+        self.assertEqual(len(DUB_LANGS), 43)
+        for code in ("as", "gu", "kn", "ml", "mr", "or", "pa", "ta", "te", "cs", "hu"):
+            self.assertIn(code, DUB_LANGS)
         self.assertTrue(set(VOXCPM2_LANGS) <= set(DUB_LANGS))
         src = source_choices()
         self.assertEqual(len(src), 99)
@@ -49,9 +52,11 @@ class TestDubLanguages(unittest.TestCase):
         self.assertIn("zh - Chinese", src)
         self.assertIn("ur - Urdu", src)
         dub = dub_choices()
-        self.assertIn("bn - Bengali (draft voice, no clone)", dub)
-        self.assertIn("ur - Urdu (draft voice, no clone)", dub)
+        self.assertIn("bn - Bengali", dub)                       # Maya clones Bengali now
+        self.assertIn("ur - Urdu (draft voice, no clone)", dub)  # only Urdu is draft-only
         self.assertIn("zh - Chinese", dub)
+        self.assertIn("ta - Tamil", dub)
+        self.assertIn("cs - Czech", dub)
 
     def test_both_lists_are_alphabetical(self):
         for choices in (dub_choices(), source_choices()):
@@ -59,23 +64,34 @@ class TestDubLanguages(unittest.TestCase):
             self.assertEqual(names, sorted(names, key=str.lower))
             self.assertEqual(len(names), len(set(names)))
         dub_names = [c.split(" - ", 1)[1] for c in dub_choices()]
-        self.assertLess(dub_names.index("Bengali (draft voice, no clone)"), dub_names.index("Chinese"))
+        self.assertLess(dub_names.index("Bengali"), dub_names.index("Chinese"))
         self.assertLess(dub_names.index("Turkish"), dub_names.index("Urdu (draft voice, no clone)"))
         self.assertEqual(dub_names[0], "Arabic")
         self.assertEqual(source_choices()[0].split(" - ", 1)[1], "Afrikaans")
 
     def test_clone_support_and_labels(self):
-        self.assertFalse(clone_supported("bn"))
+        self.assertFalse(clone_supported("bn"))                  # VoxCPM2 does not cover Bengali ...
+        self.assertTrue(clone_capable("bn"))                     # ... but Maya 2 Native clones it
         self.assertFalse(clone_supported("ur"))
+        self.assertFalse(clone_capable("ur"))                    # the only draft-only target
         self.assertTrue(clone_supported("zh"))
         self.assertTrue(clone_supported("HI"))
+        self.assertTrue(clone_capable("cs"))                     # XTTS-v2 (student mode) clones Czech
         self.assertEqual(dub_label("zh"), "zh - Chinese")
-        self.assertEqual(dub_label("bn"), "bn - Bengali (draft voice, no clone)")
+        self.assertEqual(dub_label("bn"), "bn - Bengali")
+        self.assertEqual(dub_label("as"), "as - Assamese")
         self.assertEqual(dub_label("ur"), "ur - Urdu (draft voice, no clone)")
         self.assertEqual(dub_label("hi"), "hi - Hindi")
 
-    def test_edge_voices_cover_every_dub_language(self):
-        self.assertEqual(set(EDGE_VOICES), set(DUB_LANGS))
+    def test_voice_fleet_covers_every_dub_language(self):
+        # every dub language has an Edge draft voice OR a clone model; Edge has no as/or/pa voices
+        self.assertEqual(set(DUB_LANGS) - set(EDGE_VOICES), {"as", "or", "pa"})
+        for code in set(DUB_LANGS) - set(EDGE_VOICES):
+            self.assertTrue(clone_capable(code), code)
+            self.assertTrue(any("maya" in m for m in dub_coverage(code)), code)
+            self.assertTrue(any("mms" in m for m in dub_coverage(code)), code)
+        for code in DUB_LANGS:
+            self.assertTrue(dub_coverage(code), code)
         for code, voices in EDGE_VOICES.items():
             self.assertEqual(len(voices), 2, code)
             self.assertEqual(len(set(voices)), 2, code)
@@ -83,11 +99,32 @@ class TestDubLanguages(unittest.TestCase):
         self.assertTrue(EDGE_VOICES["ur"][0].startswith("ur-PK-"))
         self.assertTrue(EDGE_VOICES["zh"][0].startswith("zh-CN-"))
         self.assertTrue(EDGE_VOICES["hi"][0].startswith("hi-IN-"))
+        self.assertEqual(EDGE_VOICES["gu"], ["gu-IN-DhwaniNeural", "gu-IN-NiranjanNeural"])
+        self.assertEqual(EDGE_VOICES["ta"], ["ta-IN-PallaviNeural", "ta-IN-ValluvarNeural"])
+        self.assertEqual(EDGE_VOICES["te"], ["te-IN-ShrutiNeural", "te-IN-MohanNeural"])
+        self.assertEqual(EDGE_VOICES["kn"], ["kn-IN-SapnaNeural", "kn-IN-GaganNeural"])
+        self.assertEqual(EDGE_VOICES["ml"], ["ml-IN-SobhanaNeural", "ml-IN-MidhunNeural"])
+        self.assertEqual(EDGE_VOICES["mr"], ["mr-IN-AarohiNeural", "mr-IN-ManoharNeural"])
+        self.assertEqual(EDGE_VOICES["cs"], ["cs-CZ-VlastaNeural", "cs-CZ-AntoninNeural"])
+        self.assertEqual(EDGE_VOICES["hu"], ["hu-HU-NoemiNeural", "hu-HU-TamasNeural"])
+
+    def test_fleet_coverage_and_mms_repos(self):
+        self.assertEqual(dub_coverage("hi")[:2], ["voxcpm (clone)", "maya (clone)"])
+        self.assertIn("xtts (clone, student mode)", dub_coverage("tr"))
+        self.assertIn("mms (draft, student mode)", dub_coverage("ur"))
+        self.assertEqual(dub_coverage("ur")[0], "mms (draft, student mode)")   # no clone model
+        self.assertIn("edge (draft)", dub_coverage("bn"))
+        self.assertNotIn("edge (draft)", dub_coverage("as"))
+        for code in ("as", "bn", "gu", "kn", "ml", "mr", "or", "pa", "ta", "te", "hi", "tr", "ur"):
+            self.assertTrue(MMS_TTS_REPOS[code].startswith("facebook/mms-tts-"), code)
+        self.assertEqual(MMS_TTS_REPOS["as"], "facebook/mms-tts-asm")
+        self.assertEqual(MMS_TTS_REPOS["or"], "facebook/mms-tts-ory")
+        self.assertEqual(MMS_TTS_REPOS["pa"], "facebook/mms-tts-pan")
 
     def test_summary_counts(self):
         s = summary()
-        self.assertIn("dub languages: 32", s)
-        self.assertIn("30 voice-cloned + 2 draft voice", s)
+        self.assertIn("dub languages: 43", s)
+        self.assertIn("42 with a clone path across the TTS fleet + 1 draft-only", s)
 
 
 # --------------------------------------------------------------------------- hardware / tts
@@ -104,10 +141,38 @@ def _info(vendor="nvidia", vram=12.0, cc="8.6", tdev="cuda", build="cuda", llama
 
 
 class TestHardwareTts(unittest.TestCase):
-    def test_auto_tts_uses_edge_for_bengali_even_on_a_big_gpu(self):
-        p = hardware.resolve(Config({"target_lang": "bn"}), _info())
+    def test_auto_tts_uses_maya_for_bengali_on_a_12gb_nvidia(self):
+        p = hardware.resolve(Config({"target_lang": "bn"}), _info())        # nvidia 12 GB, permissive
         self.assertEqual(p["device"], "cuda")
-        self.assertEqual(p["tts_backend"], "edge")            # VoxCPM2 has no Bengali -> draft voice
+        self.assertEqual((p["tts_backend"], p["tts_device"]), ("maya", "cuda"))   # Maya clones Bengali
+        # too small for Maya (needs ~10 GB): Edge draft voice (Bengali has one)
+        self.assertEqual(hardware.resolve(Config({"target_lang": "bn"}), _info(vram=6.0))["tts_backend"], "edge")
+        self.assertEqual(hardware.resolve(Config({"target_lang": "bn"}), _info(vendor="none", vram=0.0, tdev="cpu",
+                                                                                  build="cpu"))["tts_backend"], "edge")
+
+    def test_auto_tts_uses_maya_for_the_new_indic_languages(self):
+        for lang in ("as", "gu", "kn", "ml", "mr", "or", "pa", "ta", "te"):
+            p = hardware.resolve(Config({"target_lang": lang}), _info())
+            self.assertEqual((p["tts_backend"], p["tts_device"]), ("maya", "cuda"), lang)
+
+    def test_maya_needs_an_nvidia_cuda_gpu(self):
+        # AMD ROCm / Apple MPS report a usable torch device but Maya is CUDA/NVIDIA only -> Edge (or MMS in student mode)
+        amd = _info(vendor="amd")
+        self.assertEqual(hardware.resolve(Config({"target_lang": "gu"}), amd)["tts_backend"], "edge")
+        anyc = Config({"models": {"license": "any"}, "target_lang": "gu"})
+        self.assertEqual(hardware.resolve(anyc, amd)["tts_backend"], "mms")
+
+    def test_student_mode_xtts_adds_czech_and_hungarian(self):
+        for lang in ("cs", "hu"):
+            p = hardware.resolve(Config({"models": {"license": "any"}, "target_lang": lang}), _info(vram=4.0, ram=8.0))
+            self.assertEqual((p["tts_backend"], p["tts_device"]), ("xtts", "cuda"), lang)
+            # permissive: no clone model covers them -> Edge draft voice
+            self.assertEqual(hardware.resolve(Config({"target_lang": lang}), _info(vram=4.0, ram=8.0))["tts_backend"], "edge")
+
+    def test_student_mode_uses_mms_for_assamese_without_maya(self):
+        cfg = Config({"models": {"license": "any"}, "target_lang": "as"})
+        p = hardware.resolve(cfg, _info(vram=6.0, ram=8.0))
+        self.assertEqual((p["tts_backend"], p["tts_device"]), ("mms", "cpu"))
 
     def test_auto_tts_uses_edge_for_urdu_even_on_a_big_gpu(self):
         for vram in (6.0, 12.0, 24.0):
@@ -176,6 +241,33 @@ class TestTtsEdgeVoices(unittest.TestCase):
         self.assertEqual(seen["voices"], ["ur-PK-UzmaNeural", "ur-PK-AsadNeural"])
         self.assertIn("not a VoxCPM2 clone language", log)
         self.assertGreater(out[0]["audio_dur"], 0)
+
+    def test_run_tts_without_any_voice_for_assamese_fails_closed(self):
+        # no Edge voice for as/or/pa: never voice them with the Hindi fallback voices
+        with self.assertRaises(ValueError) as cm:
+            self._run("as")                      # voxcpm -> edge -> no Assamese Edge voice
+        self.assertIn("no voice for 'as'", str(cm.exception))
+        self.assertIn("maya", str(cm.exception))
+        self.assertIn("mms", str(cm.exception))
+
+    def test_run_tts_assamese_student_mode_uses_mms(self):
+        seen, out, log = self._run("as", backend="mms")
+        self.assertEqual(seen["backend"], "mms")
+        self.assertNotIn("no MMS-TTS model", log)
+        self.assertGreater(out[0]["audio_dur"], 0)
+
+    def test_run_tts_bengali_with_maya_stays_maya(self):
+        seen, out, log = self._run("bn", backend="maya")
+        self.assertEqual(seen["backend"], "maya")
+        self.assertNotIn("not a Maya 2 Native language", log)
+        self.assertGreater(out[0]["audio_dur"], 0)
+
+    def test_edge_voice_available(self):
+        self.assertTrue(tts_mod.edge_voice_available(Config({"target_lang": "bn"}), "bn"))
+        self.assertTrue(tts_mod.edge_voice_available(Config({"target_lang": "cs"}), "cs"))
+        self.assertFalse(tts_mod.edge_voice_available(Config({"target_lang": "as"}), "as"))
+        self.assertTrue(tts_mod.edge_voice_available(
+            Config({"tts": {"edge_voices_by_lang": {"as": ["v1", "v2"]}}}), "as"))
 
     def test_run_tts_hindi_keeps_voxcpm(self):
         seen, _out, log = self._run("hi")

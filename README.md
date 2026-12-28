@@ -23,27 +23,35 @@ video.mp4
                      dubbed piece by piece (same voices across pieces), then stitched into one final.mp4
 ```
 
-## Language coverage
+## Language coverage — the voice fleet
+
+Several open TTS models, each covering what it is best at; `tts.backend: auto` picks the right one per
+target language and machine (see "Maya 2 Native" and "Student mode" below).
 
 | Stage | Model | Languages |
 |---|---|---|
 | **Source (ASR)** | faster-whisper large-v3-turbo | **99** |
 | **Translation** | Hy-MT3-7B (Apache-2.0) | **102** (includes Turkish + Hindi) |
-| **Dub voice (clone)** | VoxCPM2 (Apache-2.0) | **30** + 9 Chinese dialects |
-| Draft voice (no clone) | Edge-TTS | per-language locale voices for all 32 dub languages |
-| Clone, student mode | XTTS-v2 (CPML, non-commercial) | **17** incl. Hindi, Turkish, Arabic (`models.license: any`) |
-| Clone, Hindi / Bengali option | Maya 2 Native (Apache-2.0) | **12** (11 Indian + English incl. Hindi, Bengali) via `tts.backend: maya` |
-| Draft voice, student mode | MMS-TTS (CC-BY-NC, local) | Urdu, Bengali (+ Hindi, Turkish via `tts.mms_model`) |
+| **Main voice (clone)** | VoxCPM2 (Apache-2.0) | **30** + 9 Chinese dialects (incl. Turkish, Hindi, Chinese, Arabic) |
+| **Indic voice (clone)** | Maya 2 Native (Apache-2.0) | **12** (11 Indian + English): adds **Bengali, Assamese, Gujarati, Kannada, Malayalam, Marathi, Odia, Punjabi, Tamil, Telugu**; native Hindi |
+| Low-VRAM clone | Chatterbox (MIT) | 23 incl. Hindi (5–7.5 GB cards) |
+| Clone, student mode | XTTS-v2 (CPML, non-commercial) | **17** incl. Hindi, Turkish, Arabic; adds **Czech, Hungarian** (`models.license: any`) |
+| Draft voice, student mode | MMS-TTS (CC-BY-NC, local) | Urdu + all 10 Indic languages of the fleet + Hindi, Turkish |
+| Draft voice (no clone) | Edge-TTS | 40 of the 43 dub languages (no Assamese / Odia / Punjabi voices) |
 
-**Matrix: any of 99 source languages → any of 32 dub languages** (30 voice-cloned + Bengali and Urdu as draft voices; every pair inside Hy-MT3's 102-language set).
+**Matrix: any of 99 source languages → any of 43 dub languages** (42 with a clone path across the fleet; Urdu is draft-only; every pair inside Hy-MT3's 102-language set).
 
-VoxCPM2 targets: `ar my zh da nl en fi fr de el he hi id it ja km ko lo ms no pl pt ru es sw sv tl th tr vi`
-Draft-only dub targets: `bn` (Bengali) and `ur` (Urdu) — neither VoxCPM2 nor Chatterbox covers them, so they are voiced by Edge-TTS (`bn-IN-TanishaaNeural` / `bn-IN-BashkarNeural`; `ur-PK-UzmaNeural` / `ur-PK-AsadNeural`, female then male; no voice cloning, labelled `(draft voice, no clone)` in the UI, and `tts.backend: auto` picks Edge for them automatically). With student mode (`models.license: any`) Urdu and Bengali are voiced by the local **MMS-TTS** model instead (see "Student mode"). For burned-in Urdu subtitles set `subtitles.font: "Noto Nastaliq Urdu"` (or `"Noto Sans Arabic"`) — the default `Noto Sans` has no Arabic-script glyphs; the SRT file itself is always fine.
+- VoxCPM2 (main vehicle): `ar my zh da nl en fi fr de el he hi id it ja km ko lo ms no pl pt ru es sw sv tl th tr vi`
+- Maya 2 Native adds: `as bn gu kn ml mr or pa ta te` (and native `hi`, `en`)
+- XTTS-v2 adds: `cs hu` (student mode; also covers the VoxCPM2 clone languages on small GPUs / CPU)
+- Draft-only: `ur` (Urdu) — no open clone model covers it yet; Edge `ur-PK-UzmaNeural` / `ur-PK-AsadNeural`, or local MMS in student mode.
+- `as`, `or`, `pa` have **no Edge voices**: they need Maya 2 Native (12 GB+ NVIDIA GPU) or MMS (student mode); without either the TTS stage fails with a clear message instead of voicing them with the wrong language.
+- On a 12 GB+ NVIDIA card `auto` picks **Maya** for the 10 Maya-only languages (Bengali, Assamese, Gujarati, Kannada, Malayalam, Marathi, Odia, Punjabi, Tamil, Telugu); Hindi stays VoxCPM2 by default (`tts.backend: maya` switches it). For burned-in Urdu/Arabic-script subtitles set `subtitles.font: "Noto Nastaliq Urdu"` (or `"Noto Sans Arabic"`) — the default `Noto Sans` has no Arabic-script glyphs; the SRT file itself is always fine.
 
-Both UI dropdowns (Video language, Dub language) are sorted **alphabetically by language name** and include **Chinese, Bengali and Urdu**.
+Both UI dropdowns (Video language, Dub language) are sorted **alphabetically by language name** and include **all 43 dub languages**.
 
 ```bash
-duborchestra langs     # prints the full list
+duborchestra langs     # summary + every dub language with the models that voice it (clone first, then draft)
 ```
 
 ## Design principles
@@ -384,14 +392,19 @@ Kaggle T4 16 GB); the `maya3` package is installed from GitHub on first use.
 
 ```yaml
 tts:
-  backend: maya        # instead of voxcpm / auto (auto stays VoxCPM2 on >= 7.5 GB; maya is an explicit option)
+  backend: auto        # auto: Maya for bn/as/gu/kn/ml/mr/or/pa/ta/te on 12 GB+ NVIDIA, VoxCPM2 for its 30 languages
+  # backend: maya      # force Maya for Hindi too (A/B against VoxCPM2); explicit maya is always honoured
   maya_voice: null     # null = clone each speaker from its reference clip; or a built-in voice, e.g. "Ahana", "Abhay", "Nivedita"
 ```
 
-For the Turkish → Hindi job: run the same job once with `voxcpm` and once with `maya` and compare —
-everything else (translation, timing, bed, loudness, lip-sync) is identical, so the voice is the only
-variable. For Bengali, `tts.backend: maya` gives a cloned voice instead of the Edge draft. If Maya
-cannot start (no NVIDIA / OOM) the job falls back to Edge draft (`tts.fallback_to_edge`).
+On a 12 GB+ NVIDIA GPU (e.g. Kaggle T4 16 GB) `auto` picks Maya for the 10 Maya-only languages
+(Bengali, Assamese, Gujarati, Kannada, Malayalam, Marathi, Odia, Punjabi, Tamil, Telugu) — a cloned
+voice where there was only an Edge draft before. Hindi stays VoxCPM2 by default; run the same job once
+with `voxcpm` and once with `maya` to compare — everything else (translation, timing, bed, loudness,
+lip-sync) is identical, so the voice is the only variable. If Maya cannot start (no NVIDIA / OOM) the
+job falls back to Edge draft (`tts.fallback_to_edge`). Assamese, Odia and Punjabi have no Edge voice:
+without Maya (or MMS in student mode) the TTS stage fails with a clear message instead of speaking
+the wrong language.
 
 ## Student mode (`models.license: any`)
 
@@ -409,14 +422,16 @@ duborchestra models   # the whole registry: stage, license, role, languages, VRA
 
 What student mode turns on (each one still falls back cleanly if the package is not installed):
 
-- **XTTS-v2 clone** (`tts.backend: xtts`, CPML, 17 languages incl. Hindi/Turkish/Arabic, 24 kHz, ~1.9 GB):
+- **XTTS-v2 clone** (`tts.backend: xtts`, CPML, 17 languages incl. Hindi/Turkish/Arabic + Czech/Hungarian, 24 kHz, ~1.9 GB):
   auto-selected on GPUs with ≥ 3 GB VRAM and on CPU PCs with ≥ 6 GB RAM when the permissive clones do not
-  fit. Zero-shot from the same clean reference clips; first run needs the Coqui TOS consent
-  (`COQUI_TOS_AGREED=1`). Install: `coqui-tts`.
-- **MMS-TTS open draft voice** (`tts.backend: mms`, CC-BY-NC, VITS on CPU, no cloning): auto-selected for
-  Urdu (`facebook/mms-tts-urd-script_arabic`) and Bengali (`facebook/mms-tts-ben`); also Hindi/Turkish
-  via `tts.mms_model`. Keeps the job 100 % local — no Microsoft Edge cloud call. Single voice, robotic
-  compared to Edge, meant as a draft.
+  fit — and for `cs` / `hu`, which only XTTS clones. Zero-shot from the same clean reference clips; first
+  run needs the Coqui TOS consent (`COQUI_TOS_AGREED=1`). Install: `coqui-tts`.
+- **MMS-TTS open draft voice** (`tts.backend: mms`, CC-BY-NC, VITS on CPU, no cloning): local draft voice
+  for Urdu (`facebook/mms-tts-urd-script_arabic`) and the whole Indian fleet — `as` (`mms-tts-asm`), `bn`
+  (`mms-tts-ben`), `gu`, `kn`, `ml`, `mr`, `or` (`mms-tts-ory`), `pa` (`mms-tts-pan`), `ta`, `te`, `hi`,
+  `tr`. Auto-selected for Urdu, and for Assamese / Odia / Punjabi when Maya does not fit (Edge has no
+  voices for those three). Keeps the job 100 % local — no Microsoft Edge cloud call. Single voice,
+  robotic compared to Edge, meant as a draft.
 - **DeepFilterNet3 reference denoise** (`tts.denoise_refs: auto | true | off`, MIT, CPU): cleans the
   voice-reference clips before cloning (`auto` = when `deepfilternet` is installed, `true` = auto-install).
 - **Mel-Band RoFormer separator** (`render.bed_separator: roformer | auto`, via `audio-separator`):
@@ -461,10 +476,10 @@ What student mode turns on (each one still falls back cleanly if the package is 
 | `translate.context_lines` / `speaker_genders` | `1` = neighbouring source lines given to the prompt as meaning-only context (`0` = off); optional per-speaker gender map, e.g. `{S0: female, S1: male}`, for correct grammatical gender in Hindi/Turkish/Arabic |
 | `translate.n_gpu_layers` | `auto` (default) → `-1` if all blocks + KV cache fit, else the number of blocks that fit, else `0` (CPU) |
 | `asr.compute_type` | `auto` (default) → `float16` on CUDA, `int8_float16` below 4 GB VRAM, `int8` on CPU |
-| `tts.backend` / `fallback_to_edge` | `auto` (default: `voxcpm` clone on the GPU when VRAM ≥ 7.5 GB → `chatterbox` on 5–7.5 GB cards → `voxcpm` on the CPU in system RAM when RAM ≥ 12 GB → `xtts` on small GPUs / CPU and `mms` for ur/bn in student mode → `edge` draft; Bengali uses edge in permissive mode) \| `voxcpm` \| `chatterbox` \| `maya` \| `xtts` \| `mms` \| `edge`; clone failure on GPU → CPU/RAM retry → edge |
-| `tts.maya_model` / `maya_voice` | Maya 2 Native (Apache-2.0, 2.5B, 24 kHz, 12 languages incl. Hindi + Bengali): repo id `maya-research/maya2-native`; `maya_voice: null` = clone each speaker from its reference clip, or a built-in voice name (`Ahana`, `Abhay`, `Nivedita`, … 20 voices) |
+| `tts.backend` / `fallback_to_edge` | `auto` (default — the **voice fleet** by target language: `voxcpm` clone on the GPU when VRAM ≥ 7.5 GB for its 30 languages → `chatterbox` on 5–7.5 GB cards → `voxcpm` on the CPU in system RAM when RAM ≥ 12 GB → `maya` clone for `bn as gu kn ml mr or pa ta te` on a 12 GB+ NVIDIA GPU → `xtts` on small GPUs / CPU and `mms` for `ur` + Indic in student mode → `edge` draft) \| `voxcpm` \| `chatterbox` \| `maya` \| `xtts` \| `mms` \| `edge`; clone failure on GPU → CPU/RAM retry → edge; a target with no voice on this machine (e.g. `as` without Maya/MMS) fails with a clear message |
+| `tts.maya_model` / `maya_voice` | Maya 2 Native (Apache-2.0, 2.5B, 24 kHz, 12 languages incl. Hindi + Bengali; auto for the 10 Maya-only languages on 12 GB+ NVIDIA, explicit for Hindi): repo id `maya-research/maya2-native`; `maya_voice: null` = clone each speaker from its reference clip, or a built-in voice name (`Ahana`, `Abhay`, `Nivedita`, … 20 voices) |
 | `tts.chatterbox_model` / `exaggeration` / `cfg_weight` | low-VRAM clone (MIT, 0.5B, 23 languages incl. Hindi, ~2–4 GB): repo id (`ResembleAI/chatterbox`), expressiveness 0.5 (0 = flat, 1 = dramatic), pacing hint 0.5 (lower = slower) |
-| `tts.xtts_model` / `mms_model` | student-mode backends: XTTS-v2 model id (`tts_models/multilingual/multi-dataset/xtts_v2`, CPML) and optional MMS-TTS repo override (`null` → `facebook/mms-tts-*` for ur/bn/hi/tr, CC-BY-NC) |
+| `tts.xtts_model` / `mms_model` | student-mode backends: XTTS-v2 model id (`tts_models/multilingual/multi-dataset/xtts_v2`, CPML) and optional MMS-TTS repo override (`null` → `facebook/mms-tts-*` for ur, bn, hi, tr + as, gu, kn, ml, mr, or, pa, ta, te, CC-BY-NC) |
 | `tts.denoise_refs` | `auto` (default: DeepFilterNet3-denoise the clean reference clips when `deepfilternet` is installed) \| `true` (auto-install it) \| `off` |
 | `tts.device` / `cpu_clone` | `auto` (GPU for the clone) \| `cpu` (force the clone into system RAM, e.g. CPU-only PC with ≥ 12 GB RAM); `cpu_clone: true` = small-GPU RAM fallback on, `false` = Edge draft instead |
 | `tts.edge_voices_by_lang` | optional per-language draft-voice override, e.g. `{ur: ["ur-PK-UzmaNeural", "ur-PK-AsadNeural"]}`; built-in locale voices exist for all 32 dub languages (`tts.edge_voices` is only the fallback) |
@@ -529,7 +544,7 @@ duborchestra/
 │   ├── test_core.py     38 unit tests (timing solver (flags from translate/tts survive the solver, timing flags are recomputed, never inherited, tight 0.94–1.08× band without lip-sync vs 0.88–1.12× with lip-sync, slow/fast shot counters), translation shrink pass for over-budget lines + over_budget flag just past the budget, segments, prompt, srt, ass subtitles, routing, config defaults, malformed translation items, per-stage GPU memory release, a failed stage never leaves a cached artifact, ASR audio pre-decoded with ffmpeg so faster-whisper never hits PyAV)
 │   ├── test_update_hardware.py  74 tests (per-stage hardware plans, torch version.py parsing for old `cuda = '…'` and new `cuda: Optional[str] = '…'` builds, runtime CUDA probe (a CUDA torch that cannot init the GPU falls back to CPU without reinstalling in a loop), CUDA-lib path/preload for the llama.cpp CUDA wheel probe, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel (URL parsed, verified through Cloudflare's edge, `--protocol http2`, Cloudflare Error 1033 / dead cloudflared rejected with the log tail, container-DNS failure resolved via public DNS-over-HTTPS + SNI fetch from the resolved IP, NXDOMAIN hostname rejected even when cloudflared logged a registered connection))
 │   ├── test_fetch_format.py     19 tests (YouTube-only whitelist, yt-dlp command + retry, error mapping, rotation-aware probe, subtitle scale, UI import stream)
-│   ├── test_languages_subtitles.py  61 tests (Bengali/Chinese/Urdu + alphabetical lists, Edge voices per dub language, Bengali/Urdu -> edge fallback, English subtitle second pass, translate robustness (Hy-MT3 plain-text prompt fallback when JSON is ignored, failed dub translation raises instead of dubbing the source text, llama.cpp chat -> plain completion fallback, same-as-source flag), pipeline fail-closed gates (source == target, TTS 0 lines, render without dubbed audio), render QA block (counts same-as-source / translate-failed lines), TTS fail-closed (a line without `translation` is never voiced with the source text; a cached wav is reused only while its text is unchanged; corrupt / partial wavs are rebuilt; reference clips are recut when the input changes; reference clips use the Demucs-isolated speech when available and fall back to the raw mix; the reference transcript only takes the turn speaker's lines; render QA warns when the finished video length differs from the dub timeline), VoxCPM build adaptation (a voxcpm build that rejects `seed` / `reference_wav_path` / `prompt_*` is learned once from TypeError, retried without the kwarg, `seed` becomes per-line RNG seeding; prompt-pair retry on other errors), SRT-file vs burn render modes, UI subtitle options, finished UI jobs copied to Downloads)
+│   ├── test_languages_subtitles.py  70 tests (language fleet: 43 dub languages = 30 VoxCPM2 + 10 Maya Indic + cs/hu + Urdu draft, `clone_capable`/`dub_coverage`, Edge voices per dub language (live-checked) and the 3 without Edge (as/or/pa), MMS repos for all 13, summary counts, alphabetical lists, hardware auto-routing per language (bn/Indic → maya on 12 GB+ NVIDIA, Maya needs NVIDIA, cs/hu → xtts in student mode, as → mms in student mode), TTS fail-closed when no voice exists for a target, Maya/MMS/XTTS guard fallbacks, English subtitle second pass, translate robustness (Hy-MT3 plain-text prompt fallback when JSON is ignored, failed dub translation raises instead of dubbing the source text, llama.cpp chat -> plain completion fallback, same-as-source flag), pipeline fail-closed gates (source == target, TTS 0 lines, render without dubbed audio), render QA block (counts same-as-source / translate-failed lines), TTS fail-closed (a line without `translation` is never voiced with the source text; a cached wav is reused only while its text is unchanged; corrupt / partial wavs are rebuilt; reference clips are recut when the input changes; reference clips use the Demucs-isolated speech when available and fall back to the raw mix; the reference transcript only takes the turn speaker's lines; render QA warns when the finished video length differs from the dub timeline), VoxCPM build adaptation (a voxcpm build that rejects `seed` / `reference_wav_path` / `prompt_*` is learned once from TypeError, retried without the kwarg, `seed` becomes per-line RNG seeding; prompt-pair retry on other errors), SRT-file vs burn render modes, UI subtitle options, finished UI jobs copied to Downloads)
 │   ├── test_universal.py        37 tests (5-6 min sentence-pause planning: longest pause wins, short breaths skipped, hard max, stub tail absorbed, hard-cut fallback; silence detection; real cut + stitch; SpeakerBank identity + degradation; speaker bank in segments/tts; UniversalDubber chunk/stitch/merged SRT/resume/force/partial-stage run; force or new input re-cuts pieces; --no-chunk)
 │   ├── test_quickstart.py       96 tests (one-line setup: quickstart env/app-dir/zip fallback + reuse/venv/install skip/old-python guard, cwd-shadow-proof hand-over; bootstrap argv mapping, ffmpeg bootstrap (Windows zip + Linux tar.xz, exe names and machine follow the requested platform so it passes on Linux CI), cloud secrets, Kaggle/Colab no-GPU tips + UI GPU banner, UI launch passes the job workdir in Gradio allowed_paths so results outside cwd/tmp are servable, results copied to Downloads per host (Kaggle working dir / Colab / ~/Downloads, env override) + browser auto-download JS, persistent cloud cache (Kaggle working dir / Colab Drive, symlink guard, legacy-cache move incl. plain files across filesystems, user env wins, pip-cache cap, prune), provisioning stages, workdir/export per host, shim launcher only in a venv; fresh-interpreter restart whenever pip installed/upgraded a package in-process; import preflight + clean self-heal of a broken numpy/pandas/gradio on notebook hosts + private-venv fallback; prebuilt llama.cpp wheel matrix + fallback, load-probe self-heal of a broken CUDA wheel (logs the real import error), CPU wheel on small GPUs, minimum-version checks for preinstalled packages, cwd-safe child commands; DUBORCHESTRA_WORKDIR precedence)
 │   ├── test_sherpa_diarize.py   33 tests (fallback sherpa-onnx diarization: backend resolution auto->nemotron / sherpa / pyannote, dependency specs, model download/extract/cache from GitHub releases with local overrides, diarize turn mapping + config wiring, TitaNet embedding normalisation, nemotron -> pyannote -> sherpa fallback chain in the diarize stage and in SpeakerBank embeddings)
@@ -556,7 +571,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 526 tests, no GPU
+python -m unittest discover -s tests -v     # 536 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 

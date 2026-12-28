@@ -1,13 +1,18 @@
-"""Language coverage of the default all-open stack.
+"""Language coverage of the all-open "voice fleet" (several TTS models, each covering what it is best at).
 
     ASR        faster-whisper large-v3 / large-v3-turbo  ->  99 source languages
     Translate  Hy-MT3-7B (Apache-2.0)                    -> 102 languages
-    TTS clone  VoxCPM2 (Apache-2.0)                      ->  30 target languages (+9 zh dialects)
-    Draft TTS  Edge-TTS (no cloning)                     ->  75+ locales (fallback only; also voices
-                                                            the clone-less dub targets bn + ur)
+    TTS fleet  VoxCPM2 (Apache-2.0)   main vehicle       ->  30 languages (incl. tr, hi, zh, ar ...)
+               Maya 2 Native (Apache-2.0)                ->  12 Indian + English (adds bn, as, gu, kn, ml,
+                                                             mr, or, pa, ta, te; native hi)
+               Chatterbox (MIT)                          ->  low-VRAM clone (hi + 22 others)
+               XTTS-v2 (CPML, student mode)              ->  17 languages (adds cs, hu; small GPU / CPU)
+               MMS-TTS (CC-BY-NC, student mode)          ->  local draft voice (ur, bn, hi, tr + all 10 Indic)
+               Edge-TTS (proprietary, draft fallback)    ->  40 of the 43 dub languages (no as / or / pa)
 
-So the practical matrix is: ~99 source languages in, 30 voice-cloned target
-languages + 2 draft-voice targets (Bengali, Urdu) out (any pair inside Hy-MT3's 102-language set).
+So the practical matrix is: ~99 source languages in, 43 voice-dubbed target languages out (42 with a
+clone path on some machine, Urdu draft-only) - every pair inside Hy-MT3's 102-language set.
+`dub_coverage(code)` says which model voices a language; `duborchestra langs` prints the whole fleet.
 """
 
 from __future__ import annotations
@@ -22,19 +27,27 @@ VOXCPM2_LANGS: dict[str, str] = {
     "sv": "Swedish", "tl": "Tagalog", "th": "Thai", "tr": "Turkish", "vi": "Vietnamese",
 }
 
-# Dub (target) languages offered in the UI: the 30 VoxCPM2 clone languages + the draft-voice targets.
-# VoxCPM2 (30) and Chatterbox (23) do not cover Bengali or Urdu, so bn and ur are voiced by Edge draft
-# voices (bn-IN / ur-PK) instead of cloning: they show up as "(draft voice, no clone)" and
-# `tts.backend: auto` picks Edge for them automatically.
-DRAFT_ONLY_LANGS: dict[str, str] = {"bn": "Bengali", "ur": "Urdu"}
-DUB_LANGS: dict[str, str] = {**VOXCPM2_LANGS, **DRAFT_ONLY_LANGS}
+# Dub (target) languages offered in the UI / CLI = the whole TTS fleet:
+#   30 VoxCPM2 (main vehicle) + 12 extra: 10 Indian languages Maya 2 Native adds (as bn gu kn ml mr or pa ta te),
+#   2 XTTS-v2 additions (cs hu) and Urdu (ur, draft only - no open clone model covers it yet).
+# `clone_capable(code)` = at least one clone model covers it; only Urdu is draft-only.
+EXTRA_DUB_LANGS: dict[str, str] = {
+    "as": "Assamese", "bn": "Bengali", "cs": "Czech", "gu": "Gujarati", "hu": "Hungarian",
+    "kn": "Kannada", "ml": "Malayalam", "mr": "Marathi", "or": "Odia", "pa": "Punjabi",
+    "ta": "Tamil", "te": "Telugu", "ur": "Urdu",
+}
+DRAFT_ONLY_LANGS: dict[str, str] = {"ur": "Urdu"}
+DUB_LANGS: dict[str, str] = {**VOXCPM2_LANGS, **EXTRA_DUB_LANGS}
 
 # Edge-TTS draft voices per dub language: [female, male] (checked against edge_tts.list_voices()).
+# Edge has NO voices for Assamese (as), Odia (or) or Punjabi (pa): those three run on the Maya 2 Native
+# clone (12 GB+ NVIDIA) or the local MMS draft voice in student mode - there is no Edge fallback.
 EDGE_VOICES: dict[str, list[str]] = {
     "ar": ["ar-EG-SalmaNeural", "ar-EG-ShakirNeural"],
     "bn": ["bn-IN-TanishaaNeural", "bn-IN-BashkarNeural"],
     "my": ["my-MM-NilarNeural", "my-MM-ThihaNeural"],
     "zh": ["zh-CN-XiaoxiaoNeural", "zh-CN-YunjianNeural"],
+    "cs": ["cs-CZ-VlastaNeural", "cs-CZ-AntoninNeural"],
     "da": ["da-DK-ChristelNeural", "da-DK-JeppeNeural"],
     "nl": ["nl-NL-ColetteNeural", "nl-NL-MaartenNeural"],
     "en": ["en-US-AvaNeural", "en-US-AndrewNeural"],
@@ -42,14 +55,19 @@ EDGE_VOICES: dict[str, list[str]] = {
     "fr": ["fr-FR-YvetteNeural", "fr-FR-YvesNeural"],
     "de": ["de-DE-TanjaNeural", "de-DE-ChristophNeural"],
     "el": ["el-GR-AthinaNeural", "el-GR-NestorasNeural"],
+    "gu": ["gu-IN-DhwaniNeural", "gu-IN-NiranjanNeural"],
     "he": ["he-IL-HilaNeural", "he-IL-AvriNeural"],
     "hi": ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"],
+    "hu": ["hu-HU-NoemiNeural", "hu-HU-TamasNeural"],
     "id": ["id-ID-GadisNeural", "id-ID-ArdiNeural"],
     "it": ["it-IT-IsabellaNeural", "it-IT-DiegoNeural"],
     "ja": ["ja-JP-NanamiNeural", "ja-JP-KeitaNeural"],
+    "kn": ["kn-IN-SapnaNeural", "kn-IN-GaganNeural"],
     "km": ["km-KH-SreymomNeural", "km-KH-PisethNeural"],
     "ko": ["ko-KR-SunHiNeural", "ko-KR-HyunsuMultilingualNeural"],
     "lo": ["lo-LA-KeomanyNeural", "lo-LA-ChanthavongNeural"],
+    "ml": ["ml-IN-SobhanaNeural", "ml-IN-MidhunNeural"],
+    "mr": ["mr-IN-AarohiNeural", "mr-IN-ManoharNeural"],
     "ms": ["ms-MY-YasminNeural", "ms-MY-OsmanNeural"],
     "no": ["nb-NO-PernilleNeural", "nb-NO-FinnNeural"],
     "pl": ["pl-PL-ZofiaNeural", "pl-PL-MarekNeural"],
@@ -58,6 +76,8 @@ EDGE_VOICES: dict[str, list[str]] = {
     "es": ["es-ES-XimenaNeural", "es-ES-AlvaroNeural"],
     "sw": ["sw-KE-ZuriNeural", "sw-KE-RafikiNeural"],
     "sv": ["sv-SE-SofieNeural", "sv-SE-MattiasNeural"],
+    "ta": ["ta-IN-PallaviNeural", "ta-IN-ValluvarNeural"],
+    "te": ["te-IN-ShrutiNeural", "te-IN-MohanNeural"],
     "tl": ["fil-PH-BlessicaNeural", "fil-PH-AngeloNeural"],
     "th": ["th-TH-PremwadeeNeural", "th-TH-NiwatNeural"],
     "tr": ["tr-TR-EmelNeural", "tr-TR-AhmetNeural"],
@@ -80,12 +100,22 @@ XTTS_LANGS: dict[str, str] = {
 }
 
 # Meta MMS-TTS (CC-BY-NC 4.0): one small VITS model per language, no cloning. Student mode uses it as
-# the open, fully-local draft voice for the clone-less dub targets (Urdu, Bengali) instead of Edge.
+# the open, fully-local draft voice for the clone-less dub targets (Urdu) and as the local fallback
+# for every Indian language in the fleet (repo ids checked on Hugging Face, Dec 2026).
 MMS_TTS_REPOS: dict[str, str] = {
     "ur": "facebook/mms-tts-urd-script_arabic",
     "bn": "facebook/mms-tts-ben",
     "hi": "facebook/mms-tts-hin",
     "tr": "facebook/mms-tts-tur",
+    "as": "facebook/mms-tts-asm",
+    "gu": "facebook/mms-tts-guj",
+    "kn": "facebook/mms-tts-kan",
+    "ml": "facebook/mms-tts-mal",
+    "mr": "facebook/mms-tts-mar",
+    "or": "facebook/mms-tts-ory",
+    "pa": "facebook/mms-tts-pan",
+    "ta": "facebook/mms-tts-tam",
+    "te": "facebook/mms-tts-tel",
 }
 
 
@@ -110,11 +140,34 @@ def maya_supported(code: str) -> bool:
     return str(code or "").strip().lower() in MAYA_LANGS
 
 
+def dub_coverage(code: str) -> list[str]:
+    """Which TTS models of the fleet can voice this dub language (clone first, then draft)."""
+    c = str(code or "").strip().lower()
+    out: list[str] = []
+    if c in VOXCPM2_LANGS:
+        out.append("voxcpm (clone)")
+    if c in MAYA_LANGS:
+        out.append("maya (clone)")
+    if c in XTTS_LANGS:
+        out.append("xtts (clone, student mode)")
+    if c in MMS_TTS_REPOS:
+        out.append("mms (draft, student mode)")
+    if c in EDGE_VOICES:
+        out.append("edge (draft)")
+    return out
+
+
+def clone_capable(code: str) -> bool:
+    """True when at least one clone model of the fleet covers this dub language (only Urdu is draft-only)."""
+    c = str(code or "").strip().lower()
+    return c in VOXCPM2_LANGS or c in MAYA_LANGS or c in XTTS_LANGS
+
+
 def dub_label(code: str) -> str:
-    """Dropdown label: 'hi - Hindi', or 'ur - Urdu (draft voice, no clone)' for draft-only languages."""
+    """Dropdown label: 'hi - Hindi', or 'ur - Urdu (draft voice, no clone)' when no clone model covers it."""
     c = str(code or "").strip().lower()
     name = DUB_LANGS.get(c, c)
-    return f"{c} - {name}" if clone_supported(c) else f"{c} - {name} (draft voice, no clone)"
+    return f"{c} - {name}" if clone_capable(c) else f"{c} - {name} (draft voice, no clone)"
 
 
 def dub_choices() -> list[str]:
@@ -168,9 +221,10 @@ HYMT3_LANG_COUNT = 102
 
 
 def summary() -> str:
+    n_clone = sum(1 for c in DUB_LANGS if clone_capable(c))
     return (
         f"source languages (Whisper): {len(WHISPER_LANGS)} | "
         f"translation (Hy-MT3-7B): {HYMT3_LANG_COUNT} | "
-        f"dub languages: {len(DUB_LANGS)} ({len(VOXCPM2_LANGS)} voice-cloned + "
-        f"{len(set(DUB_LANGS) - set(VOXCPM2_LANGS))} draft voice)"
+        f"dub languages: {len(DUB_LANGS)} ({n_clone} with a clone path across the TTS fleet + "
+        f"{len(DUB_LANGS) - n_clone} draft-only)"
     )

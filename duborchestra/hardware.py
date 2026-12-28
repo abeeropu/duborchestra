@@ -30,7 +30,7 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
-from .languages import clone_supported, mms_supported, xtts_supported
+from .languages import clone_supported, maya_supported, mms_supported, xtts_supported
 from .registry import allow_noncommercial
 
 # PyTorch wheel indexes per vendor. Pascal/Volta (compute < 7.0) were dropped from
@@ -336,7 +336,7 @@ def stage_plan(vram_gb: float, vendor: str = "none", noncommercial: bool = False
     plan = dict(TIER_PLANS[tier])
     if noncommercial:
         plan["tts"] = (plan["tts"]
-                       + "; student mode: + XTTS-v2 clone (CPML) on >= 3 GB GPUs / CPU, MMS-TTS open draft (ur, bn)")
+                       + "; student mode: + XTTS-v2 clone (CPML) on >= 3 GB GPUs / CPU, MMS-TTS open draft (ur + Indic)")
         plan["bed"] = plan["bed"] + " or Mel-Band RoFormer"
     plan.update(tier=tier, vram_gb=round(float(vram_gb or 0.0), 1),
                 license="any" if noncommercial else "permissive")
@@ -410,6 +410,10 @@ def resolve(cfg, info: dict | None = None) -> dict:
             tts, tts_device = "chatterbox", device             # 6 GB class: the 0.5B clone fits the GPU
         elif device != "cpu" and ram_clone:
             tts, tts_device = "voxcpm", "cpu"                  # GPU too small even for chatterbox -> system RAM
+        elif device == "cuda" and vendor == "nvidia" and mem >= 10.0 and maya_supported(target):
+            # voice fleet: Maya 2 Native (Apache-2.0) fills the languages the main vehicle lacks
+            # (Bengali, Assamese, Gujarati, Kannada, Malayalam, Marathi, Odia, Punjabi, Tamil, Telugu)
+            tts, tts_device = "maya", "cuda"
         elif nc and xtts_supported(target) and ((device != "cpu" and mem >= 3.0) or (device == "cpu" and ram >= 6.0)):
             tts, tts_device = "xtts", (device if device != "cpu" else "cpu")   # student mode: small-GPU / CPU clone (CPML)
         elif nc and mms_supported(target):
