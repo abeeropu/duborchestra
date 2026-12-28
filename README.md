@@ -282,10 +282,14 @@ running** (`ui/hostenv.py` decides, `ui/tunnel.py` opens the tunnel):
   running on the host either way.
 - **The tunnel is watched while the cell runs:** if cloudflared dies (killed, network drop), DubOrchestra starts
   it again and prints a **new** link banner (up to 3 times), instead of leaving a dead link on screen.
-- **Tunnel transport:** cloudflared is started with `--protocol http2` (TCP only, no QUIC/UDP) because UDP is
-  throttled/blocked on some hosts (Kaggle) where QUIC never registers the tunnel. If the host's DNS cannot resolve
-  the fresh `*.trycloudflare.com` name from inside the container, DubOrchestra trusts cloudflared's own
-  `Registered tunnel connection` log line instead of rejecting a working link.
+- **Tunnel transport & verification:** cloudflared is started with `--protocol http2` (TCP only, no QUIC/UDP)
+  because UDP is throttled/blocked on some hosts (Kaggle) where QUIC never registers the tunnel. The printed
+  `*.trycloudflare.com` link is verified end to end before the banner appears: when the container's own DNS
+  cannot resolve the fresh hostname, the name is resolved through **public DNS-over-HTTPS** (1.1.1.1 / 8.8.8.8,
+  addressed by IP) and fetched from that IP with SNI = hostname. A hostname that public DNS does not know yet
+  (the browser would show `DNS_PROBE_FINISHED_NXDOMAIN`), or that answers Cloudflare "Error 1033", is rejected
+  — cloudflared's `Registered tunnel connection` log line alone is not trusted — and the UI falls back to the
+  Gradio share link instead of printing a dead URL.
 - **Keep the cell/terminal running** while you use a tunnel or Colab-proxy UI — the link is a child process and
   dies when you stop it. The quick-tunnel URL is random per run and **public**: anyone with the link can open the
   UI until you stop it.
@@ -428,7 +432,7 @@ duborchestra/
 │       └── tunnel.py    cloudflared quick tunnel: download once, start, parse the public https URL
 ├── tests/
 │   ├── test_core.py     31 unit tests (timing solver, segments, prompt, srt, ass subtitles, routing, config defaults, malformed translation items, per-stage GPU memory release, ASR audio pre-decoded with ffmpeg so faster-whisper never hits PyAV)
-│   ├── test_update_hardware.py  71 tests (per-stage hardware plans, torch version.py parsing for old `cuda = '…'` and new `cuda: Optional[str] = '…'` builds, runtime CUDA probe (a CUDA torch that cannot init the GPU falls back to CPU without reinstalling in a loop), CUDA-lib path/preload for the llama.cpp CUDA wheel probe, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel (URL parsed, verified through Cloudflare's edge, `--protocol http2`, Cloudflare Error 1033 / dead cloudflared rejected with the log tail, DNS-blocked host accepted only when cloudflared registered its connection))
+│   ├── test_update_hardware.py  74 tests (per-stage hardware plans, torch version.py parsing for old `cuda = '…'` and new `cuda: Optional[str] = '…'` builds, runtime CUDA probe (a CUDA torch that cannot init the GPU falls back to CPU without reinstalling in a loop), CUDA-lib path/preload for the llama.cpp CUDA wheel probe, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel (URL parsed, verified through Cloudflare's edge, `--protocol http2`, Cloudflare Error 1033 / dead cloudflared rejected with the log tail, container-DNS failure resolved via public DNS-over-HTTPS + SNI fetch from the resolved IP, NXDOMAIN hostname rejected even when cloudflared logged a registered connection))
 │   ├── test_fetch_format.py     19 tests (YouTube-only whitelist, yt-dlp command + retry, error mapping, rotation-aware probe, subtitle scale, UI import stream)
 │   ├── test_languages_subtitles.py  46 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, translate robustness (Hy-MT3 plain-text prompt fallback when JSON is ignored, failed dub translation raises instead of dubbing the source text, llama.cpp chat -> plain completion fallback, same-as-source flag), pipeline fail-closed gates (source == target, TTS 0 lines, render without dubbed audio), render QA block, SRT-file vs burn render modes, UI subtitle options, finished UI jobs copied to Downloads)
 │   ├── test_universal.py        36 tests (5-6 min sentence-pause planning: longest pause wins, short breaths skipped, hard max, stub tail absorbed, hard-cut fallback; silence detection; real cut + stitch; SpeakerBank identity + degradation; speaker bank in segments/tts; UniversalDubber chunk/stitch/merged SRT/resume/force/partial-stage run; force or new input re-cuts pieces; --no-chunk)
@@ -453,7 +457,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 401 tests, no GPU
+python -m unittest discover -s tests -v     # 404 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 

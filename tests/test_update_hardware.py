@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -910,10 +911,46 @@ class TestTunnel(unittest.TestCase):
         self.assertEqual(cmd[4], "http2")
         self.assertEqual(cmd[-2:], ["--url", "http://127.0.0.1:7860"])
 
-    def test_start_quick_tunnel_accepts_dns_blocked_host_when_cloudflared_registered(self):
+    def test_resolve_public_reads_doh_answer_and_handles_nxdomain(self):
+        from duborchestra.ui import tunnel
+
+        class _Resp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps(self.payload).encode("utf-8")
+
+        seen = []
+
+        def fake_urlopen(req, timeout=0):
+            seen.append(req.full_url)
+            return _Resp({"Status": 0, "Answer": [{"type": 5, "data": "x.cfargotunnel.com."},
+                                                  {"type": 1, "data": "104.16.9.9"}]})
+
+        with mock.patch.object(tunnel.urllib.request, "urlopen", fake_urlopen):
+            self.assertEqual(tunnel.resolve_public("abc.trycloudflare.com"), "104.16.9.9")
+        self.assertTrue(seen[0].startswith("https://1.1.1.1/dns-query?name=abc.trycloudflare.com"))
+        with mock.patch.object(tunnel.urllib.request, "urlopen",
+                               lambda req, timeout=0: _Resp({"Status": 3, "Authority": []})):
+            self.assertIsNone(tunnel.resolve_public("missing.trycloudflare.com"))
+
+    def test_start_quick_tunnel_accepts_dns_blocked_host_via_doh_and_ip_probe(self):
         from duborchestra.ui import tunnel
         logs = []
         dns_err = "URLError: <urlopen error [Errno -2] Name or service not known>"
+        seen = {}
+
+        def ip_probe(host, ip, timeout=8.0):
+            seen["ip"] = (host, ip)
+            return (True, "HTTP 200")
+
         with tempfile.TemporaryDirectory() as td:
             exe = self._fake_cloudflared(
                 td,
@@ -924,10 +961,12 @@ class TestTunnel(unittest.TestCase):
             with mock.patch.object(tunnel, "ensure_cloudflared", lambda workdir, log=print: exe):
                 url, proc = tunnel.start_quick_tunnel(
                     7860, td, log=logs.append, timeout=15, verify_timeout=8,
-                    probe=lambda u: (False, dns_err))
+                    probe=lambda u: (False, dns_err),
+                    resolver=lambda host: "104.16.9.9", ip_probe=ip_probe)
             try:
                 self.assertEqual(url, "https://dns-blocked.trycloudflare.com")
                 self.assertIsNotNone(proc)
+                self.assertEqual(seen["ip"], ("dns-blocked.trycloudflare.com", "104.16.9.9"))
             finally:
                 if proc is not None:
                     proc.terminate()
@@ -935,7 +974,51 @@ class TestTunnel(unittest.TestCase):
                         proc.wait(timeout=10)
                     except Exception:  # noqa: BLE001
                         proc.kill()
-        self.assertTrue(any("registered tunnel connection" in m for m in logs), logs)
+        self.assertTrue(any("via DoH 104.16.9.9" in m for m in logs), logs)
+
+    def test_start_quick_tunnel_rejects_hostname_missing_from_public_dns_even_if_registered(self):
+        # cloudflared logs "Registered tunnel connection" but the name never appears in public DNS
+        # -> the browser would show DNS_PROBE_FINISHED_NXDOMAIN, so the tunnel must be rejected.
+        from duborchestra.ui import tunnel
+        logs = []
+        dns_err = "URLError: <urlopen error [Errno -2] Name or service not known>"
+        with tempfile.TemporaryDirectory() as td:
+            exe = self._fake_cloudflared(
+                td,
+                "echo 2026-01-01T00:00:00Z INF https://nxdomain-tunnel.trycloudflare.com\n"
+                "echo 2026-01-01T00:00:00Z INF Registered tunnel connection connIndex=0 protocol=http2\n"
+                + ("ping -n 30 127.0.0.1 >nul\n" if sys.platform == "win32" else "sleep 30\n"),
+            )
+            with mock.patch.object(tunnel, "ensure_cloudflared", lambda workdir, log=print: exe):
+                url, proc = tunnel.start_quick_tunnel(
+                    7860, td, log=logs.append, timeout=15, verify_timeout=1.5,
+                    probe=lambda u: (False, dns_err), resolver=lambda host: None,
+                    ip_probe=lambda host, ip, timeout=8.0: (True, "HTTP 200"))
+        self.assertIsNone(url)
+        self.assertIsNone(proc)
+        joined = "\n".join(logs)
+        self.assertIn("does not open the UI", joined)
+        self.assertIn("DoH NXDOMAIN", joined)
+        self.assertIn("not published in public DNS", joined)
+
+    def test_start_quick_tunnel_rejects_when_doh_resolves_but_cloudflare_says_1033(self):
+        from duborchestra.ui import tunnel
+        logs = []
+        dns_err = "URLError: <urlopen error [Errno -2] Name or service not known>"
+        with tempfile.TemporaryDirectory() as td:
+            exe = self._fake_cloudflared(
+                td,
+                "echo 2026-01-01T00:00:00Z INF https://edge-530.trycloudflare.com\n"
+                + ("ping -n 30 127.0.0.1 >nul\n" if sys.platform == "win32" else "sleep 30\n"),
+            )
+            with mock.patch.object(tunnel, "ensure_cloudflared", lambda workdir, log=print: exe):
+                url, proc = tunnel.start_quick_tunnel(
+                    7860, td, log=logs.append, timeout=15, verify_timeout=1.5,
+                    probe=lambda u: (False, dns_err), resolver=lambda host: "104.16.9.9",
+                    ip_probe=lambda host, ip, timeout=8.0: (False, "HTTP 530"))
+        self.assertIsNone(url)
+        self.assertIsNone(proc)
+        self.assertTrue(any("does not open the UI (HTTP 530)" in m for m in logs), logs)
 
     def test_start_quick_tunnel_rejects_dns_failure_without_registration(self):
         from duborchestra.ui import tunnel
@@ -950,7 +1033,7 @@ class TestTunnel(unittest.TestCase):
             with mock.patch.object(tunnel, "ensure_cloudflared", lambda workdir, log=print: exe):
                 url, proc = tunnel.start_quick_tunnel(
                     7860, td, log=logs.append, timeout=15, verify_timeout=1.5,
-                    probe=lambda u: (False, dns_err))
+                    probe=lambda u: (False, dns_err), resolver=lambda host: None)
         self.assertIsNone(url)
         self.assertIsNone(proc)
         self.assertTrue(any("does not open the UI" in m for m in logs), logs)
