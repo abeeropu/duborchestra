@@ -221,6 +221,14 @@ def _before_job(cfg, raw_argv: list[str], stages: list[str], log=print) -> dict:
         out = {}
     if out.get("installed"):
         log(f"[deps] installed: {', '.join(out['installed'])}")
+        if not os.environ.get("DUBORCHESTRA_DEPS_REEXEC"):
+            # pip may have replaced a library this process already imported (numpy, torch, ...):
+            # old compiled core + new .py files -> never continue the job in this process
+            log("[deps] restarting in a fresh interpreter (packages were installed)")
+            sys.stdout.flush()
+            os.environ["DUBORCHESTRA_DEPS_REEXEC"] = "1"
+            os.execv(sys.executable, python_cmd(*raw_argv))
+    os.environ.pop("DUBORCHESTRA_DEPS_REEXEC", None)      # never leaks into child jobs
     if out.get("failed"):
         log(f"[deps] could not install: {', '.join(out['failed'])}")
     return out

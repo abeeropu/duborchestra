@@ -490,6 +490,18 @@ def main(argv=None, log=print) -> int:
     if s.get("failed"):
         log(f"[setup] WARNING: could not install {', '.join(s['failed'])} - the job will retry before it starts")
 
+    prov_round = int(os.environ.get("DUBORCHESTRA_PROVISION_ROUND", "0") or 0)
+    if s.get("installed") and prov_round < 2:
+        # pip may have replaced numpy/pandas/torch on disk while THIS process already imported the old
+        # build (bootstrap -> cli -> pipeline -> speakers -> numpy). Old compiled core + new .py files
+        # is what breaks `import gradio` with "'numpy.ufunc' object has no attribute '__qualname__'".
+        # Never run the app in a process that loaded a library pip just replaced: start clean.
+        log("[setup] restarting in a fresh interpreter (packages were installed)")
+        env = os.environ.copy()
+        env["DUBORCHESTRA_PROVISION_ROUND"] = str(prov_round + 1)
+        env["PYTHONSAFEPATH"] = "1"
+        return subprocess.call([sys.executable, "-c", _BOOT_CHILD, *argv], env=env)
+
     argv2 = resolve_argv(argv)
     healed: list[str] = []
     ok, err = preflight.heal(sys.executable, preflight.modules_for(argv2), log=log, healed=healed)

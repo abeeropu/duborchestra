@@ -422,7 +422,7 @@ class TestBootstrapMain(unittest.TestCase):
         self.tmp.cleanup()
 
     def _run_main(self, argv, env, cli_rc=0, fetch_result=None, venv=True, heal_result=(True, ""), fallback=None,
-                  healed=(), reexec_rc=None):
+                  healed=(), reexec_rc=None, provision_installed=()):
         env = dict(env)
         env.setdefault("DUBORCHESTRA_HOME", str(self.base / "h"))
         calls = {"cli": None, "shim": 0, "export": [], "ffmpeg": 0, "workdir": None, "hf_token": None,
@@ -460,7 +460,8 @@ class TestBootstrapMain(unittest.TestCase):
             mock.patch.object(bootstrap, "load_cloud_secrets", lambda log=None: None),
             mock.patch.object(bootstrap, "ensure_ffmpeg", lambda home, log=None: calls.__setitem__("ffmpeg", calls["ffmpeg"] + 1)),
             mock.patch.object(bootstrap, "provision",
-                              lambda cfg, log=None: {"summary": {"installed": ["x"], "failed": []}, "profile": "p"}),
+                              lambda cfg, log=None: {"summary": {"installed": list(provision_installed), "failed": []},
+                                                     "profile": "p"}),
             mock.patch.object(bootstrap.preflight, "heal", fake_heal),
             mock.patch.object(bootstrap.subprocess, "call", fake_call),
             mock.patch.object(bootstrap, "fallback_venv", fake_fallback),
@@ -562,6 +563,37 @@ class TestBootstrapMain(unittest.TestCase):
         rc, calls, _ = self._run_main(["doctor"], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive"})
         self.assertEqual(calls["heal"], [(sys.executable, ("numpy", "numpy.ma"))])
 
+    def test_installing_packages_restarts_in_a_fresh_interpreter(self):
+        # the parent already imported the pre-upgrade numpy; pip may replace it on disk -> never run the app here
+        rc, calls, logs = self._run_main([], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive"},
+                                         provision_installed=["pyannote.audio>=4.0", "llama-cpp-python>=0.3"], reexec_rc=5)
+        self.assertEqual(rc, 5)
+        self.assertIsNone(calls["cli"])
+        self.assertEqual(calls["heal"], [])                   # no heal/launch in the stale-import process
+        self.assertEqual(len(calls["reexec"]), 1)
+        cmd, env = calls["reexec"][0]
+        self.assertEqual(cmd[:3], [sys.executable, "-c", bootstrap._BOOT_CHILD])
+        self.assertEqual(cmd[3:], [])
+        self.assertEqual(env["DUBORCHESTRA_PROVISION_ROUND"], "1")
+        self.assertEqual(env["PYTHONSAFEPATH"], "1")
+        self.assertTrue(any("fresh interpreter" in ln and "installed" in ln for ln in logs))
+
+    def test_provision_restart_is_capped(self):
+        rc, calls, _ = self._run_main([], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive",
+                                           "DUBORCHESTRA_PROVISION_ROUND": "2"},
+                                      provision_installed=["x"])
+        self.assertEqual(calls["reexec"], [])
+        self.assertEqual(calls["cli"], ["ui"])
+
+    def test_second_pass_after_restart_runs_the_app(self):
+        # fresh process: provision finds nothing to install -> heal -> launch
+        rc, calls, _ = self._run_main([], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive",
+                                           "DUBORCHESTRA_PROVISION_ROUND": "1"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls["reexec"], [])
+        self.assertEqual(calls["cli"], ["ui"])
+        self.assertEqual(len(calls["heal"]), 1)
+
     def test_heal_repair_restarts_in_a_fresh_interpreter(self):
         rc, calls, logs = self._run_main([], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive"},
                                          healed=["numpy"], reexec_rc=3)
@@ -603,6 +635,38 @@ class TestBootstrapMain(unittest.TestCase):
         self.assertEqual(calls["fallback"], [])
         self.assertEqual(calls["cli"], ["ui"])
         self.assertTrue(any("WARNING" in ln for ln in logs))
+
+
+# --------------------------------------------------------------------------- cli: deps install -> fresh interpreter
+class TestCliDepsRestart(unittest.TestCase):
+    def _run(self, installed, env):
+        from duborchestra import cli
+        logs: list[str] = []
+        seen = {}
+        ex = mock.MagicMock(side_effect=lambda *a: seen.__setitem__("flag_at_exec", os.environ.get("DUBORCHESTRA_DEPS_REEXEC")))
+        with mock.patch.dict(os.environ, dict(env), clear=True), \
+                mock.patch.object(cli.update, "auto_update", lambda cfg: {"status": "up_to_date"}), \
+                mock.patch.object(cli.deps, "ensure", lambda cfg, stages, log=None: {"installed": list(installed), "failed": []}), \
+                mock.patch.object(cli.os, "execv", ex):
+            out = cli._before_job(Config({}), ["run", "clip.mp4"], ["extract"], log=logs.append)
+            flag = seen.get("flag_at_exec")
+        return out, logs, ex, flag
+
+    def test_installed_deps_restart_in_a_fresh_interpreter(self):
+        from duborchestra import python_cmd
+        out, logs, ex, flag = self._run(["voxcpm", "soundfile"], {})
+        self.assertEqual(out["installed"], ["voxcpm", "soundfile"])
+        ex.assert_called_once_with(sys.executable, python_cmd("run", "clip.mp4"))
+        self.assertEqual(flag, "1")                          # the re-exec'd child sees the loop guard
+        self.assertTrue(any("fresh interpreter" in ln for ln in logs))
+
+    def test_deps_restart_happens_once_and_flag_is_cleared(self):
+        out, logs, ex, flag = self._run(["voxcpm"], {"DUBORCHESTRA_DEPS_REEXEC": "1"})
+        ex.assert_not_called()
+        self.assertIsNone(flag)                              # cleared for child jobs once nothing was installed
+        out, logs, ex, flag = self._run([], {"DUBORCHESTRA_DEPS_REEXEC": "1"})
+        ex.assert_not_called()
+        self.assertIsNone(flag)
 
 
 # --------------------------------------------------------------------------- preflight / self-heal helpers
