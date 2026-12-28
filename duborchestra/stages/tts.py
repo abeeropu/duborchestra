@@ -87,33 +87,83 @@ class VoxCPMBackend:
         self.model = VoxCPM.from_pretrained(cfg.get("tts.model", "openbmb/VoxCPM2"), load_denoiser=False,
                                             device=load_dev)
         self.sr = int(getattr(getattr(self.model, "tts_model", None), "sample_rate", 48000))
+        self._unsupported: set[str] = set()      # kwargs this voxcpm build rejects (learned from TypeError)
+        self._n_lines = 0                        # used to vary the global seed per line when `seed` is unsupported
         if dev in ("cuda", "xpu", "mps") and hasattr(self.model, "to"):
             try:
                 self.model.to(dev)          # best effort: some builds pick the device themselves
             except Exception:  # noqa: BLE001
                 pass
 
+    def _seed_everything(self, seed: int) -> None:
+        """Seed Python/numpy/torch for builds whose generate() has no `seed` argument."""
+        import random
+
+        random.seed(seed)
+        try:
+            import numpy as np
+
+            np.random.seed(seed % (2 ** 32))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            import torch
+
+            torch.manual_seed(seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _generate(self, kw: dict):
+        """Call model.generate(**kw), dropping keyword arguments this voxcpm build does not know.
+
+        voxcpm versions differ (e.g. released builds forward **kwargs to _generate(), which has no `seed`
+        -> "VoxCPM._generate() got an unexpected keyword argument 'seed'"). Instead of failing every line,
+        learn the unsupported names once and seed the RNGs globally for `seed`.
+        """
+        kw = {k: v for k, v in kw.items() if k not in self._unsupported}
+        for _ in range(8):
+            try:
+                return self.model.generate(**kw)
+            except TypeError as exc:
+                m = re.search(r"unexpected keyword argument ['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", str(exc))
+                name = m.group(1) if m else ""
+                if not name or name not in kw:
+                    raise
+                print(f"[tts] this VoxCPM build does not accept '{name}' - retrying without it", flush=True)
+                self._unsupported.add(name)
+                val = kw.pop(name)
+                if name == "seed" and val is not None:
+                    self._seed_everything(int(val) + self._n_lines)
+                    self._n_lines += 1
+        return self.model.generate(**kw)
+
     def synth(self, text: str, out_path: Path, ref: dict | None = None) -> None:
         import soundfile as sf
 
         c = self.cfg
+        seed = int(c.get("tts.seed", 42))
         kw = dict(
             text=text,
             cfg_value=float(c.get("tts.cfg_value", 2.0)),
             inference_timesteps=int(c.get("tts.inference_timesteps", 10)),
-            seed=int(c.get("tts.seed", 42)),
         )
+        if "seed" in self._unsupported:          # this build has no `seed=` argument: seed the RNGs instead
+            self._seed_everything(seed + self._n_lines)
+            self._n_lines += 1
+        else:
+            kw["seed"] = seed
         if ref and ref.get("audio"):
             kw["reference_wav_path"] = ref["audio"]
             if ref.get("text"):
                 kw["prompt_wav_path"] = ref["audio"]
                 kw["prompt_text"] = ref["text"]
         try:
-            wav = self.model.generate(**kw)
-        except Exception:
-            kw.pop("prompt_wav_path", None)
-            kw.pop("prompt_text", None)
-            wav = self.model.generate(**kw)
+            wav = self._generate(kw)
+        except Exception:  # noqa: BLE001 - prompt/reference pair rejected by this build -> retry without prompt
+            kw2 = {k: v for k, v in kw.items() if k not in ("prompt_wav_path", "prompt_text")}
+            wav = self._generate(kw2)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         sf.write(str(out_path), wav, self.sr)
 

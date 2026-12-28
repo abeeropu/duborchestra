@@ -265,6 +265,104 @@ class TestTtsEdgeVoices(unittest.TestCase):
         self.assertEqual(calls, [("voxcpm", "cuda"), ("edge", "cuda")])
 
 
+class TestVoxCpmBackendKwargs(unittest.TestCase):
+    """Regression (Kaggle log): older voxcpm builds raise TypeError
+    'VoxCPM._generate() got an unexpected keyword argument seed' -> every line failed -> 0/N -> job aborted."""
+
+    def _backend(self, fake, seeds):
+        b = object.__new__(tts_mod.VoxCPMBackend)
+        b.cfg = Config({"tts": {"seed": 7, "cfg_value": 2.0, "inference_timesteps": 4}})
+        b.model = fake
+        b.sr = 16000
+        b._unsupported = set()
+        b._n_lines = 0
+        b._seed_everything = lambda s: seeds.append(s)
+        return b
+
+    def _synth(self, backend, td, name="line_0000.wav", ref=None):
+        out = Path(td) / name
+        backend.synth("नमस्ते", out, ref)
+        return out
+
+    def test_unsupported_seed_is_dropped_once_and_rngs_seeded(self):
+        import numpy as np
+
+        class FakeModel:
+            def __init__(self):
+                self.calls = []
+
+            def generate(self, **kw):
+                self.calls.append(dict(kw))
+                if "seed" in kw:
+                    raise TypeError("VoxCPM._generate() got an unexpected keyword argument 'seed'")
+                return np.zeros(1600, dtype=np.float32)
+
+        fake, seeds = FakeModel(), []
+        b = self._backend(fake, seeds)
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as buf:
+            out1 = self._synth(b, d, "line_0000.wav", {"audio": "refs/S0.wav", "text": "Merhaba"})
+            out2 = self._synth(b, d, "line_0001.wav", {"audio": "refs/S0.wav", "text": "Merhaba"})
+            sizes = (out1.stat().st_size, out2.stat().st_size)
+        self.assertGreater(sizes[0], 0)
+        self.assertGreater(sizes[1], 0)
+        self.assertEqual(b._unsupported, {"seed"})
+        self.assertEqual(len(fake.calls), 3)                      # 1 failed with seed, then 1 + 1 without
+        self.assertNotIn("seed", fake.calls[1])
+        self.assertEqual(fake.calls[1]["prompt_text"], "Merhaba")
+        self.assertEqual(fake.calls[1]["reference_wav_path"], "refs/S0.wav")
+        self.assertNotIn("seed", fake.calls[2])
+        self.assertEqual(seeds, [7, 8])                           # per-line seed applied globally
+        self.assertIn("does not accept 'seed'", buf.getvalue())
+
+    def test_reference_kwarg_is_dropped_when_the_build_does_not_know_it(self):
+        import numpy as np
+
+        class FakeModel:
+            def __init__(self):
+                self.calls = []
+
+            def generate(self, **kw):
+                self.calls.append(dict(kw))
+                if "reference_wav_path" in kw:
+                    raise TypeError("VoxCPM._generate() got an unexpected keyword argument 'reference_wav_path'")
+                return np.zeros(1600, dtype=np.float32)
+
+        fake, seeds = FakeModel(), []
+        b = self._backend(fake, seeds)
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            out = self._synth(b, d, ref={"audio": "refs/S1.wav", "text": "Nasilsin"})
+            size = out.stat().st_size
+        self.assertGreater(size, 0)
+        self.assertEqual(b._unsupported, {"reference_wav_path"})
+        self.assertEqual(fake.calls[-1]["prompt_wav_path"], "refs/S1.wav")
+        self.assertNotIn("reference_wav_path", fake.calls[-1])
+
+    def test_prompt_pair_is_retried_without_prompt_on_other_errors(self):
+        import numpy as np
+
+        class FakeModel:
+            def __init__(self):
+                self.calls = []
+
+            def generate(self, **kw):
+                self.calls.append(dict(kw))
+                if "prompt_text" in kw or "prompt_wav_path" in kw:
+                    raise ValueError("prompt audio and prompt text do not match")
+                return np.zeros(1600, dtype=np.float32)
+
+        fake, seeds = FakeModel(), []
+        b = self._backend(fake, seeds)
+        with tempfile.TemporaryDirectory() as d:
+            out = self._synth(b, d, ref={"audio": "refs/S2.wav", "text": "Merhaba"})
+            size = out.stat().st_size
+        self.assertGreater(size, 0)
+        self.assertEqual(len(fake.calls), 2)
+        self.assertIn("prompt_text", fake.calls[0])
+        self.assertNotIn("prompt_text", fake.calls[1])
+        self.assertNotIn("prompt_wav_path", fake.calls[1])
+        self.assertEqual(fake.calls[1]["reference_wav_path"], "refs/S2.wav")
+
+
 # --------------------------------------------------------------------------- translate (English pass)
 def _items_from(prompt: str) -> list[dict]:
     return json.loads(prompt.split("Segments JSON:\n", 1)[1])
