@@ -377,6 +377,7 @@ tts:
 | `ui.port` / `inbrowser` | local UI port (7860) and whether to open the browser tab on a desktop |
 | `ui.tunnel` | how the UI is exposed: `auto` (default: browser locally, Colab proxy, cloudflared tunnel on Kaggle, SSH hint on headless) \| `off` \| `cloudflared` \| `share`; env `DUBORCHESTRA_TUNNEL` overrides |
 | `ui.share` | `true` = Gradio share link (public) |
+| `ui.allowed_paths` | extra folders Gradio may serve result files from (the job workdir is always allowed, so `final.mp4`/`dub.srt` can be returned even when the workdir is outside cwd/tmp, e.g. `/kaggle/temp/work` on Kaggle) |
 | `subtitles.language` | `none` (default), `english`, `target` (dub language) or `source` (original language) |
 | `subtitles.burn` | `true` (default) = subtitles burned into the video; `false` = delivered as `dub.srt` only, not burned in (the UI's "SRT file" toggle) |
 | `subtitles.font` / `font_size` / `primary_color` / `outline_color` / `outline` / `shadow` / `margin_v` | burned-in subtitle style (Netflix-style default: bold white, black outline 3, shadow 2, bottom-centre; sizes at 1080p, scaled by the short side) |
@@ -415,7 +416,7 @@ duborchestra/
 │   ├── test_fetch_format.py     19 tests (YouTube-only whitelist, yt-dlp command + retry, error mapping, rotation-aware probe, subtitle scale, UI import stream)
 │   ├── test_languages_subtitles.py  35 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, SRT-file vs burn render modes, UI subtitle options)
 │   ├── test_universal.py        36 tests (5-6 min sentence-pause planning: longest pause wins, short breaths skipped, hard max, stub tail absorbed, hard-cut fallback; silence detection; real cut + stitch; SpeakerBank identity + degradation; speaker bank in segments/tts; UniversalDubber chunk/stitch/merged SRT/resume/force/partial-stage run; force or new input re-cuts pieces; --no-chunk)
-│   ├── test_quickstart.py       86 tests (one-line setup: quickstart env/app-dir/zip fallback + reuse/venv/install skip/old-python guard, cwd-shadow-proof hand-over; bootstrap argv mapping, ffmpeg bootstrap (Windows zip + Linux tar.xz, exe names and machine follow the requested platform so it passes on Linux CI), cloud secrets, Kaggle/Colab no-GPU tips + UI GPU banner, persistent cloud cache (Kaggle working dir / Colab Drive, symlink guard, legacy-cache move, user env wins, pip-cache cap, prune), provisioning stages, workdir/export per host, shim launcher only in a venv; fresh-interpreter restart whenever pip installed/upgraded a package in-process; import preflight + clean self-heal of a broken numpy/pandas/gradio on notebook hosts + private-venv fallback; prebuilt llama.cpp wheel matrix + fallback, load-probe self-heal of a broken CUDA wheel, CPU wheel on small GPUs, minimum-version checks for preinstalled packages, cwd-safe child commands; DUBORCHESTRA_WORKDIR precedence)
+│   ├── test_quickstart.py       89 tests (one-line setup: quickstart env/app-dir/zip fallback + reuse/venv/install skip/old-python guard, cwd-shadow-proof hand-over; bootstrap argv mapping, ffmpeg bootstrap (Windows zip + Linux tar.xz, exe names and machine follow the requested platform so it passes on Linux CI), cloud secrets, Kaggle/Colab no-GPU tips + UI GPU banner, UI launch passes the job workdir in Gradio allowed_paths so results outside cwd/tmp are servable, persistent cloud cache (Kaggle working dir / Colab Drive, symlink guard, legacy-cache move, user env wins, pip-cache cap, prune), provisioning stages, workdir/export per host, shim launcher only in a venv; fresh-interpreter restart whenever pip installed/upgraded a package in-process; import preflight + clean self-heal of a broken numpy/pandas/gradio on notebook hosts + private-venv fallback; prebuilt llama.cpp wheel matrix + fallback, load-probe self-heal of a broken CUDA wheel, CPU wheel on small GPUs, minimum-version checks for preinstalled packages, cwd-safe child commands; DUBORCHESTRA_WORKDIR precedence)
 │   ├── test_sherpa_diarize.py   33 tests (fallback sherpa-onnx diarization: backend resolution auto->nemotron / sherpa / pyannote, dependency specs, model download/extract/cache from GitHub releases with local overrides, diarize turn mapping + config wiring, TitaNet embedding normalisation, nemotron -> pyannote -> sherpa fallback chain in the diarize stage and in SpeakerBank embeddings)
 │   ├── test_nemotron_diarize.py 32 tests (default Nemotron 3 backend: golden mel filterbank/logmel values, decode + speaker numbering, speaker cache, chunked inference contract, SHA-256-pinned model download, diarize() wiring, optional real-model test)
 │   ├── test_render_bed.py       14 tests (vocal-separated bed: Demucs separation + cache + fallbacks with fake torch/demucs, atempo chains, per-shot bed retiming against a real ffmpeg retime vs the drifting global retime)
@@ -436,7 +437,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 370 tests, no GPU
+python -m unittest discover -s tests -v     # 373 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 

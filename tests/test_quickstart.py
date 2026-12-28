@@ -721,6 +721,62 @@ class TestBootstrapMain(unittest.TestCase):
         self.assertIn("Change runtime type", c)
         self.assertIn("T4 GPU", c)
 
+    def test_allowed_paths_include_job_workdir(self):
+        from duborchestra.ui import app as ui_app
+        root = Path(ui_app.__file__).resolve().parents[2]
+        kaggle = str(Path("/kaggle/temp/work").resolve())
+        # relative default workdir resolves against the project root (same as job_stream)
+        self.assertEqual(ui_app.allowed_paths({"workdir": "work"}), [str((root / "work").resolve())])
+        # Kaggle: absolute workdir outside cwd and /tmp
+        self.assertEqual(ui_app.allowed_paths({"workdir": "/kaggle/temp/work"}), [kaggle])
+        # extra folders from ui.allowed_paths (list or comma-separated string), deduped
+        extra = ui_app.allowed_paths({"workdir": "/kaggle/temp/work",
+                                      "ui.allowed_paths": ["/kaggle/temp/work", "/data/shared", ""]})
+        self.assertEqual(extra, [kaggle, str(Path("/data/shared").resolve())])
+        self.assertEqual(ui_app.allowed_paths({"workdir": "/w", "ui.allowed_paths": "/a, /b"}),
+                         [str(Path(p).resolve()) for p in ("/w", "/a", "/b")])
+
+    def test_launch_kwargs_carry_allowed_paths_on_gradio_5_and_6(self):
+        from duborchestra.ui import app as ui_app
+        kaggle = str(Path("/kaggle/temp/work").resolve())
+        cfg = {"workdir": "/kaggle/temp/work", "ui.port": 7999}
+        blocks_kw, launch_kw = ui_app.launch_kwargs(cfg, 5, theme="T")
+        self.assertEqual(launch_kw["allowed_paths"], [kaggle])
+        self.assertEqual(launch_kw["server_port"], 7999)
+        self.assertFalse(launch_kw["show_api"])
+        self.assertEqual(blocks_kw["theme"], "T")
+        blocks_kw, launch_kw = ui_app.launch_kwargs(cfg, 6, theme="T")
+        self.assertEqual(launch_kw["allowed_paths"], [kaggle])
+        self.assertNotIn("show_api", launch_kw)
+        self.assertEqual(launch_kw["theme"], "T")
+        self.assertNotIn("theme", blocks_kw)
+
+    def test_serve_and_share_fallback_forward_allowed_paths(self):
+        from duborchestra.ui import app as ui_app
+        seen = []
+        kaggle = [str(Path("/kaggle/temp/work").resolve())]
+
+        class FakeDemo:
+            def launch(self, **kw):
+                seen.append(kw)
+
+            def close(self):
+                pass
+
+        cfg = {"workdir": "/kaggle/temp/work", "ui.port": 7860}
+        _, launch_kw = ui_app.launch_kwargs(cfg, 5, theme=None)
+        with mock.patch.object(ui_app, "exposure", return_value=("local", "browser", 7860)):
+            ui_app._serve(FakeDemo(), cfg, launch_kw)
+        self.assertEqual(seen[-1]["allowed_paths"], kaggle)
+        # non-blocking launch + share fallback keep allowed_paths too
+        with mock.patch.object(ui_app, "exposure", return_value=("kaggle", "tunnel", 7860)), \
+                mock.patch.object(ui_app, "_start_tunnel", return_value=None), \
+                mock.patch.object(ui_app, "_keep_alive"):
+            ui_app._serve(FakeDemo(), cfg, launch_kw)
+        self.assertTrue(seen[-1]["share"])
+        self.assertEqual(seen[-1]["allowed_paths"], kaggle)
+        self.assertTrue(all(kw.get("allowed_paths") == kaggle for kw in seen))
+
     def test_kaggle_no_args_opens_ui_with_cloud_workdir(self):
         rc, calls, logs = self._run_main([], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive"})
         self.assertEqual(rc, 0)

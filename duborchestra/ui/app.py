@@ -86,6 +86,64 @@ def _project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _workdir_path(cfg) -> Path:
+    """Absolute workdir - the same folder job_stream() creates `job_*` folders in."""
+    wd = Path(str(cfg.get("workdir", "work") or "work")).expanduser()
+    if not wd.is_absolute():
+        wd = _project_root() / wd
+    return wd.resolve()
+
+
+def allowed_paths(cfg) -> list[str]:
+    """Folders Gradio may serve files from (launch(allowed_paths=...)).
+
+    Gradio only serves files inside its own temp dir, the current working directory, or these paths.
+    Jobs write their results to `<workdir>/job_*/09_render/` - on Kaggle that is /kaggle/temp/work,
+    which is neither the cwd (/kaggle/working) nor /tmp, so without this Gradio raises
+    InvalidPathError when it tries to return final.mp4 / dub.srt. Extra folders can be added with
+    `ui.allowed_paths` in the config (string or list).
+    """
+    paths: list[str] = []
+
+    def add(p) -> None:
+        if not p:
+            return
+        s = str(Path(str(p)).expanduser().resolve())
+        if s not in paths:
+            paths.append(s)
+
+    add(_workdir_path(cfg))
+    extra = cfg.get("ui.allowed_paths", None)
+    if isinstance(extra, str):
+        extra = [x.strip() for x in extra.split(",") if x.strip()]
+    if isinstance(extra, (list, tuple)):
+        for item in extra:
+            add(item)
+    return paths
+
+
+def launch_kwargs(cfg, gr_major: int = 5, theme=None) -> tuple[dict, dict]:
+    """(blocks_kw, launch_kw) for `gr.Blocks(**blocks_kw)` and `demo.launch(**launch_kw)`.
+
+    Gradio 6 moved theme/css from Blocks() to launch() and dropped show_api; both are supported.
+    allowed_paths always contains the job workdir so results (final.mp4, dub.srt) can be returned.
+    """
+    blocks_kw: dict = {"title": "DubOrchestra"}
+    launch_kw: dict = {
+        "server_name": "0.0.0.0",
+        "server_port": int(cfg.get("ui.port", 7860)),
+        "share": bool(cfg.get("ui.share", False)),
+        "inbrowser": bool(cfg.get("ui.inbrowser", True)),
+        "allowed_paths": allowed_paths(cfg),
+    }
+    if gr_major >= 6:
+        launch_kw.update({"theme": theme, "css": CSS})
+    else:
+        blocks_kw.update({"theme": theme, "css": CSS})
+        launch_kw["show_api"] = False
+    return blocks_kw, launch_kw
+
+
 def subtitle_options_enabled(value) -> bool:
     """True unless Subtitles is set to 'None' (then the SRT toggle + style controls are greyed out)."""
     return str(value) != "None"
@@ -196,9 +254,7 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
     c.set("source_lang", "auto" if str(src).startswith("Auto") else str(src).split(" ")[0])
     c.set("target_lang", str(tgt).split(" ")[0])
     c.set("diarize.num_speakers", None)          # speakers are always auto-detected
-    job_dir = Path(c.get("workdir", "work")) / f"job_{time.strftime('%Y%m%d_%H%M%S')}"
-    if not job_dir.is_absolute():
-        job_dir = _project_root() / job_dir
+    job_dir = _workdir_path(c) / f"job_{time.strftime('%Y%m%d_%H%M%S')}"
     job_dir.mkdir(parents=True, exist_ok=True)
     c.set("workdir", str(job_dir))
 
@@ -485,18 +541,7 @@ def launch(cfg) -> None:
         gr_major = int(str(gr.__version__).split(".")[0])
     except Exception:  # noqa: BLE001
         gr_major = 5
-    blocks_kw: dict = {"title": "DubOrchestra"}
-    launch_kw: dict = {
-        "server_name": "0.0.0.0",
-        "server_port": int(cfg.get("ui.port", 7860)),
-        "share": bool(cfg.get("ui.share", False)),
-        "inbrowser": bool(cfg.get("ui.inbrowser", True)),
-    }
-    if gr_major >= 6:
-        launch_kw.update({"theme": theme, "css": CSS})
-    else:
-        blocks_kw.update({"theme": theme, "css": CSS})
-        launch_kw["show_api"] = False
+    blocks_kw, launch_kw = launch_kwargs(cfg, gr_major, theme)
 
     sub_default_lang = SUB_LANG_REVERSE.get(str(cfg.get("subtitles.language", "none") or "none").lower(), "None")
     subs_on = sub_default_lang != "None"          # None -> subtitle options start greyed out / unclickable

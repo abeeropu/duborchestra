@@ -154,6 +154,7 @@ DEFAULTS: dict = {
         "share": False,
         "inbrowser": True,
         "tunnel": "auto",        # auto | off | cloudflared | share  (auto = browser locally, Colab proxy, cloudflared on Kaggle, hint on headless)
+        "allowed_paths": [],     # extra folders Gradio may serve files from (the job workdir is always allowed)
     },
 }
 
