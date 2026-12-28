@@ -457,6 +457,155 @@ class TestBootstrapProvision(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- bootstrap: main flows
+class TestCloudCache(unittest.TestCase):
+    """Kaggle/Colab: model + wheel caches live on the persistent disk so a new session skips the downloads."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.user_home = self.base / "userhome"
+        self.user_home.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _configure(self, kind, env, symlinks=True):
+        logs: list[str] = []
+        patches = [mock.patch.object(bootstrap, "_home_or_none", lambda: self.user_home),
+                   mock.patch.object(bootstrap, "_supports_symlinks", lambda d: symlinks)]
+        for m in patches:
+            m.start()
+        try:
+            got = bootstrap.configure_cloud_cache(kind, log=logs.append, env=env)
+        finally:
+            for m in reversed(patches):
+                m.stop()
+        return got, env, logs
+
+    def test_cache_is_skipped_where_symlinks_do_not_work(self):
+        root = self.base / "cache"
+        env = {"DUBORCHESTRA_CLOUD_CACHE": str(root)}
+        got, env, logs = self._configure("kaggle", env, symlinks=False)
+        self.assertIsNone(got)
+        self.assertEqual(env, {"DUBORCHESTRA_CLOUD_CACHE": str(root)})
+        self.assertIn("does not support symlinks", "\n".join(logs))
+
+    def test_supports_symlinks_probe_leaves_no_files(self):
+        d = self.base / "probe"
+        d.mkdir()
+        self.assertIsInstance(bootstrap._supports_symlinks(d), bool)
+        self.assertEqual(list(d.iterdir()), [])
+
+    def test_local_never_uses_a_cloud_cache(self):
+        env = {"PATH": "/usr/bin"}
+        got, env, logs = self._configure("local", env)
+        self.assertIsNone(got)
+        self.assertEqual(env, {"PATH": "/usr/bin"})
+        self.assertEqual(logs, [])
+
+    def test_disabled_or_custom_root(self):
+        env = {"DUBORCHESTRA_CLOUD_CACHE": "0"}
+        self.assertIsNone(bootstrap.cloud_cache_root("kaggle", env))
+        env = {"DUBORCHESTRA_CLOUD_CACHE": "off"}
+        self.assertIsNone(bootstrap.cloud_cache_root("colab", env))
+        root = self.base / "mycache"
+        env = {"DUBORCHESTRA_CLOUD_CACHE": str(root)}
+        self.assertEqual(bootstrap.cloud_cache_root("kaggle", env), root)
+
+    def test_kaggle_default_root_under_working_dir_and_adopts_legacy_cache(self):
+        kw = self.base / "kw"
+        kw.mkdir()
+        # caches from an earlier run in the SAME session (before the persistent cache existed)
+        (self.user_home / ".cache" / "huggingface" / "hub" / "models--x").mkdir(parents=True)
+        (self.user_home / ".cache" / "huggingface" / "hub" / "models--x" / "blob").write_bytes(b"w")
+        (self.user_home / ".cache" / "torch" / "hub" / "checkpoints").mkdir(parents=True)
+        (self.user_home / ".cache" / "torch" / "hub" / "checkpoints" / "d.pt").write_bytes(b"t")
+        (self.user_home / ".duborchestra" / "models" / "nemotron3").mkdir(parents=True)
+        (self.user_home / ".duborchestra" / "models" / "nemotron3" / "model.onnx").write_bytes(b"n")
+        env = {"KAGGLE_KERNEL_RUN_TYPE": "Interactive",
+               "DUBORCHESTRA_HOME": str(self.user_home / ".duborchestra")}   # what quickstart passes on Kaggle
+        with mock.patch.object(bootstrap, "KAGGLE_WORKING", kw):
+            got, env, logs = self._configure("kaggle", env)
+        root = kw / "duborchestra_cache"
+        self.assertEqual(got, root)
+        self.assertEqual(env["HF_HOME"], str(root / "hf"))
+        self.assertEqual(env["TORCH_HOME"], str(root / "torch"))
+        self.assertEqual(env["DUBORCHESTRA_HOME"], str(root / "home"))
+        self.assertEqual(env["PIP_CACHE_DIR"], str(root / "pip"))
+        for d in ("hf", "torch", "home", "pip"):
+            self.assertTrue((root / d).is_dir())
+        self.assertTrue((root / "hf" / "hub" / "models--x" / "blob").exists())
+        self.assertTrue((root / "torch" / "hub" / "checkpoints" / "d.pt").exists())
+        self.assertTrue((root / "home" / "models" / "nemotron3" / "model.onnx").exists())
+        self.assertFalse((self.user_home / ".cache" / "huggingface" / "hub").exists())
+        text = "\n".join(logs)
+        self.assertIn("cloud cache:", text)
+        self.assertIn("Save Version", text)
+        self.assertIn("moved existing cache", text)
+
+    def test_kaggle_without_working_dir_is_a_noop(self):
+        with mock.patch.object(bootstrap, "KAGGLE_WORKING", self.base / "nope"):
+            self.assertIsNone(bootstrap.cloud_cache_root("kaggle", {}))
+            env = {"KAGGLE_KERNEL_RUN_TYPE": "Interactive"}
+            got, env, logs = self._configure("kaggle", env)
+        self.assertIsNone(got)
+        self.assertEqual(env, {"KAGGLE_KERNEL_RUN_TYPE": "Interactive"})
+        self.assertEqual(logs, [])
+
+    def test_colab_uses_drive_only_when_mounted(self):
+        env = {"COLAB_GPU": "1"}
+        with mock.patch.object(bootstrap, "COLAB_DRIVE", self.base / "no-drive"):
+            got, env, logs = self._configure("colab", env)
+        self.assertIsNone(got)
+        self.assertIn("mount Google Drive", "\n".join(logs))
+        self.assertEqual(env, {"COLAB_GPU": "1"})
+        drive = self.base / "MyDrive"
+        drive.mkdir()
+        with mock.patch.object(bootstrap, "COLAB_DRIVE", drive):
+            got, env, logs = self._configure("colab", {"COLAB_GPU": "1"})
+        self.assertEqual(got, drive / "duborchestra_cache")
+        self.assertEqual(env["HF_HOME"], str(got / "hf"))
+        self.assertEqual(env["DUBORCHESTRA_HOME"], str(got / "home"))
+        self.assertNotIn("PIP_CACHE_DIR", env)                 # Drive free quota is kept for the models
+
+    def test_user_set_variables_always_win(self):
+        root = self.base / "cache"
+        env = {"DUBORCHESTRA_CLOUD_CACHE": str(root),
+               "HF_HOME": "/my/hf", "TORCH_HOME": "/my/torch",
+               "DUBORCHESTRA_HOME": "/my/home", "PIP_CACHE_DIR": "/my/pip"}
+        got, env, logs = self._configure("kaggle", env)
+        self.assertEqual(got, root)
+        self.assertEqual(env["HF_HOME"], "/my/hf")
+        self.assertEqual(env["TORCH_HOME"], "/my/torch")
+        self.assertEqual(env["DUBORCHESTRA_HOME"], "/my/home")
+        self.assertEqual(env["PIP_CACHE_DIR"], "/my/pip")
+        self.assertFalse((self.base / "cache" / "home").exists())   # nothing created for the overridden home
+
+    def test_pip_cache_can_be_disabled_separately(self):
+        root = self.base / "cache"
+        env = {"DUBORCHESTRA_CLOUD_CACHE": str(root), "DUBORCHESTRA_CLOUD_PIP_CACHE": "0"}
+        got, env, logs = self._configure("kaggle", env)
+        self.assertEqual(got, root)
+        self.assertNotIn("PIP_CACHE_DIR", env)
+        self.assertFalse((root / "pip").exists())
+        self.assertNotIn("pip wheels", "\n".join(logs))
+
+    def test_prune_cache_removes_oldest_files_first(self):
+        d = self.base / "pipcache"
+        (d / "sub").mkdir(parents=True)
+        now = 1_700_000_000.0
+        for i, size in enumerate((400, 400, 400)):            # 1200 bytes total
+            f = d / "a" if i == 0 else d / "sub" / f"b{i}"
+            f.write_bytes(b"x" * size)
+            os.utime(f, (now + i, now + i))
+        freed = bootstrap.prune_cache(d, 900)
+        self.assertEqual(freed, 400)                          # oldest file (a) deleted, 800 left
+        self.assertFalse((d / "a").exists())
+        self.assertTrue((d / "sub" / "b1").exists() and (d / "sub" / "b2").exists())
+        self.assertEqual(bootstrap.prune_cache(d, 10_000), 0)  # under the cap: nothing to do
+        self.assertEqual(bootstrap.prune_cache(self.base / "missing", 10), 0)
+
+
 class TestBootstrapMain(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

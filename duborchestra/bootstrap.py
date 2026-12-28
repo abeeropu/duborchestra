@@ -82,6 +82,183 @@ def export_dir(kind: str) -> Path | None:
     return Path(EXPORT_DIRS[kind]) if kind in EXPORT_DIRS else None
 
 
+# ------------------------------------------------------------------ cloud cache (Kaggle / Colab)
+# Notebook sessions start on a brand-new machine every time, so anything under ~/.cache or ~/.duborchestra is
+# wiped when the session ends. Kaggle keeps /kaggle/working when the notebook is saved ("Save Version") and
+# Colab keeps Google Drive, so the model weights (+ pip wheels on Kaggle) are parked there instead: the first
+# run downloads once, every later session starts with the models already on disk.
+CLOUD_CACHE_NAME = "duborchestra_cache"
+KAGGLE_WORKING = Path("/kaggle/working")
+COLAB_DRIVE = Path("/content/drive/MyDrive")
+_CLOUD_OFF = ("0", "off", "false", "no", "none")
+_PIP_CACHE_MAX_GB = 4.0
+
+
+def _cloud_disabled(env) -> bool:
+    return str(env.get("DUBORCHESTRA_CLOUD_CACHE", "") or "").strip().lower() in _CLOUD_OFF
+
+
+def cloud_cache_root(kind: str, env=None) -> Path | None:
+    """Folder that survives between notebook sessions (None = no persistent place / disabled).
+
+    Kaggle: <KAGGLE_WORKING>/duborchestra_cache (kept by "Save Version"); Colab: <Drive>/duborchestra_cache
+    (only when Google Drive is mounted). DUBORCHESTRA_CLOUD_CACHE=0 turns it off, =/some/path overrides it.
+    """
+    env = os.environ if env is None else env
+    raw = str(env.get("DUBORCHESTRA_CLOUD_CACHE", "") or "").strip()
+    if raw.lower() in _CLOUD_OFF:
+        return None
+    if raw:
+        return Path(raw).expanduser()
+    if kind == "kaggle":
+        return KAGGLE_WORKING / CLOUD_CACHE_NAME if KAGGLE_WORKING.is_dir() else None
+    if kind == "colab":
+        return COLAB_DRIVE / CLOUD_CACHE_NAME if COLAB_DRIVE.is_dir() else None
+    return None
+
+
+def _home_or_none() -> Path | None:
+    try:
+        return Path.home()
+    except RuntimeError:                       # stripped environment: no HOME / USERPROFILE
+        return None
+
+
+def _supports_symlinks(d: Path) -> bool:
+    """The HF cache keeps snapshots as symlinks to blobs; on a filesystem without symlinks it would copy
+    every weight twice (Google Drive on some setups), so the persistent cache is only used where they work."""
+    probe = Path(d) / f".symlink_probe_{os.getpid()}"
+    target = Path(d) / f".symlink_target_{os.getpid()}"
+    try:
+        target.write_bytes(b"x")
+        try:
+            os.symlink(target.name, probe)
+            return True
+        finally:
+            for p in (probe, target):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        return False
+
+
+def _move_tree(src: Path, dst: Path) -> None:
+    """Move a folder keeping symlinks intact (rename first, symlink-aware copy across filesystems)."""
+    try:
+        os.rename(src, dst)
+        return
+    except OSError:
+        pass
+    shutil.copytree(src, dst, symlinks=True)
+    shutil.rmtree(src, ignore_errors=True)
+
+
+def _adopt_cache(src: Path, dst: Path, log=print) -> None:
+    """First run with the persistent cache: move an existing default cache (same session) into it."""
+    try:
+        if not src.is_dir():
+            return
+        dst.mkdir(parents=True, exist_ok=True)
+        if any(dst.iterdir()):
+            return
+        moved = 0
+        for item in src.iterdir():
+            target = dst / item.name
+            if not target.exists():
+                _move_tree(item, target)
+                moved += 1
+        if moved:
+            log(f"[setup] moved existing cache {src} -> {dst} (no re-download needed)")
+    except Exception as exc:  # noqa: BLE001 - best effort; whatever is missing is simply downloaded again
+        log(f"[setup] could not move existing cache {src} ({exc}) - it will be downloaded again")
+
+
+def configure_cloud_cache(kind: str, log=print, env=None) -> Path | None:
+    """Point HF / torch / app / pip caches at the notebook's persistent folder so the next session is instant.
+
+    Variables the user already set always win; DUBORCHESTRA_CLOUD_CACHE=0 disables the whole thing.
+    Returns the cache root that is in use (None on local machines / when disabled / unavailable).
+    """
+    env = os.environ if env is None else env
+    root = cloud_cache_root(kind, env)
+    if root is None:
+        if kind == "colab" and not _cloud_disabled(env):
+            log("[setup] tip: mount Google Drive before starting (from google.colab import drive; "
+                "drive.mount('/content/drive')) and the model cache is kept for the next session")
+        return None
+    home = _home_or_none()
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        if not _supports_symlinks(root):
+            log(f"[setup] cloud cache skipped: {root} does not support symlinks (the HF cache needs them)")
+            return None
+        legacy = {
+            "HF_HOME": home / ".cache" / "huggingface" if home is not None else None,
+            "TORCH_HOME": home / ".cache" / "torch" if home is not None else None,
+        }
+        for key, d in (("HF_HOME", root / "hf"), ("TORCH_HOME", root / "torch")):
+            d.mkdir(parents=True, exist_ok=True)
+            if not env.get(key):
+                if legacy[key] is not None:
+                    _adopt_cache(legacy[key], d, log)
+                env[key] = str(d)
+        home_env = env.get("DUBORCHESTRA_HOME")
+        default_home = str(home / ".duborchestra") if home is not None else ""
+        if not home_env or home_env == default_home:       # default home (also what quickstart passes on) -> keep it
+            (root / "home").mkdir(parents=True, exist_ok=True)
+            if home is not None:
+                _adopt_cache(home / ".duborchestra", root / "home", log)
+            env["DUBORCHESTRA_HOME"] = str(root / "home")
+        pip_cache = False
+        if kind == "kaggle" and str(env.get("DUBORCHESTRA_CLOUD_PIP_CACHE", "1") or "1").strip().lower() not in _CLOUD_OFF:
+            (root / "pip").mkdir(parents=True, exist_ok=True)
+            if not env.get("PIP_CACHE_DIR"):
+                env["PIP_CACHE_DIR"] = str(root / "pip")
+            pip_cache = True
+    except OSError as exc:
+        log(f"[setup] cloud cache unavailable ({exc}) - models are downloaded normally")
+        return None
+    kept = ("kept across sessions with Persistence: Files only (or press Save Version before closing)" if kind == "kaggle"
+            else "kept on your Google Drive")
+    log(f"[setup] cloud cache: {root} (models{' + pip wheels' if pip_cache else ''} reused next session - {kept})")
+    return root
+
+
+def prune_cache(directory, max_bytes: int) -> int:
+    """Delete the oldest files in a cache folder until it is under max_bytes. Returns the bytes freed."""
+    d = Path(directory)
+    if max_bytes <= 0 or not d.is_dir():
+        return 0
+    files: list[tuple[float, int, Path]] = []
+    total = 0
+    try:
+        for p in d.rglob("*"):
+            if p.is_file() and not p.is_symlink():
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                files.append((st.st_mtime, st.st_size, p))
+                total += st.st_size
+    except OSError:
+        return 0
+    if total <= max_bytes:
+        return 0
+    files.sort(key=lambda t: t[0])
+    freed = 0
+    for _, size, p in files:
+        if total - freed <= max_bytes:
+            break
+        try:
+            p.unlink()
+            freed += size
+        except OSError:
+            pass
+    return freed
+
+
 # ------------------------------------------------------------------ secrets
 def load_cloud_secrets(log=print, env=None) -> str | None:
     """Put HF_TOKEN into the environment from Kaggle / Colab notebook secrets. Returns its source or None."""
@@ -480,9 +657,10 @@ def main(argv=None, log=print) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     os.environ.setdefault("PYTHONSAFEPATH", "1")     # child `python -m duborchestra ...` jobs ignore cwd (3.11+)
     kind = env_kind()
-    home = home_dir()
     log("")
     log("DubOrchestra - one-line setup")
+    cloud_root = configure_cloud_cache(kind, log=log)   # sets DUBORCHESTRA_HOME / HF_HOME / TORCH_HOME / PIP_CACHE_DIR
+    home = home_dir()
     log(f"[setup] machine: {kind} | python {sys.version.split()[0]} | home: {home}")
 
     load_cloud_secrets(log)
@@ -543,6 +721,10 @@ def main(argv=None, log=print) -> int:
         log(f"[setup] installed: {', '.join(s['installed'])}")
     if s.get("failed"):
         log(f"[setup] WARNING: could not install {', '.join(s['failed'])} - the job will retry before it starts")
+    if cloud_root is not None and os.environ.get("PIP_CACHE_DIR") == str(cloud_root / "pip"):
+        freed = prune_cache(cloud_root / "pip", int(_PIP_CACHE_MAX_GB * 1e9))
+        if freed:
+            log(f"[setup] pip wheel cache trimmed to {_PIP_CACHE_MAX_GB:.0f} GB ({freed / 1e9:.1f} GB freed)")
 
     prov_round = int(os.environ.get("DUBORCHESTRA_PROVISION_ROUND", "0") or 0)
     if s.get("installed") and prov_round < 2:
