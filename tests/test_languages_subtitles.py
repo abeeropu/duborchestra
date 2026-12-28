@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -577,7 +578,12 @@ class TestVoxCpmBackendKwargs(unittest.TestCase):
 
     def _synth(self, backend, td, name="line_0000.wav", ref=None):
         out = Path(td) / name
-        backend.synth("नमस्ते", out, ref)
+        # soundfile is an optional backend dep (installed with voxcpm, absent in the base CI install):
+        # fake it like the other backend tests so this regression test needs no optional package.
+        fake_sf = types.ModuleType("soundfile")
+        fake_sf.write = lambda path, data, sr: Path(path).write_bytes(b"RIFF" + b"\x00" * 64)
+        with mock.patch.dict(sys.modules, {"soundfile": fake_sf}):
+            backend.synth("नमस्ते", out, ref)
         return out
 
     def test_unsupported_seed_is_dropped_once_and_rngs_seeded(self):
