@@ -402,7 +402,7 @@ duborchestra/
 │       ├── hostenv.py   host detection (local / colab / kaggle / remote) -> exposure plan, SSH/RunPod hint
 │       └── tunnel.py    cloudflared quick tunnel: download once, start, parse the public https URL
 ├── tests/
-│   ├── test_core.py     25 unit tests (timing solver, segments, prompt, srt, ass subtitles, routing, config defaults, malformed translation items)
+│   ├── test_core.py     29 unit tests (timing solver, segments, prompt, srt, ass subtitles, routing, config defaults, malformed translation items, per-stage GPU memory release)
 │   ├── test_update_hardware.py  60 tests (per-stage hardware plans, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel)
 │   ├── test_fetch_format.py     19 tests (YouTube-only whitelist, yt-dlp command + retry, error mapping, rotation-aware probe, subtitle scale, UI import stream)
 │   ├── test_languages_subtitles.py  35 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, SRT-file vs burn render modes, UI subtitle options)
@@ -428,7 +428,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 350 tests, no GPU
+python -m unittest discover -s tests -v     # 354 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 

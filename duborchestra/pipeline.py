@@ -8,6 +8,8 @@ Re-running skips any stage whose artifact already exists (use force=True to redo
 from __future__ import annotations
 
 import copy
+import gc
+import sys
 import time
 from pathlib import Path
 
@@ -17,6 +19,26 @@ from .stages import align, asr, diarize, extract, render, segments, shots as sho
 from .utils import load_json, save_json
 
 STAGES = ["extract", "shots", "asr", "diarize", "segments", "translate", "tts", "align", "render"]
+
+
+def release_gpu_memory() -> None:
+    """Hand freed GPU memory back to the driver between stages.
+
+    Stages run strictly one after another and each stage's model is a local variable that is released
+    when the stage returns, so two stage models are never on the GPU at the same time. PyTorch's caching
+    allocator would however keep those freed blocks reserved for the process; collecting and calling
+    empty_cache() returns them to the driver so the next stage starts from a clean card (same for the
+    next piece of a chunked long video). No-op when torch was never imported (extract/shots/...).
+    """
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return
+    try:
+        gc.collect()                       # break reference cycles first so the tensors are really gone
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001 - cache cleanup must never fail a job
+        pass
 
 ARTIFACTS = {
     "extract": "01_extract.json",
@@ -77,6 +99,7 @@ class Pipeline:
         self.log(f"{tag} run  {name}")
         t0 = time.time()
         getattr(self, f"_stage_{name}")()
+        release_gpu_memory()               # one model at a time: give this stage's VRAM back before the next
         self.log(f"{tag} done {name} ({time.time() - t0:.1f}s)")
 
     # ------------------------------------------------------------------- stages

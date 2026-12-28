@@ -8,8 +8,10 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -158,6 +160,49 @@ class TestTranslateHelpers(unittest.TestCase):
         self.assertEqual(t.calls, 1)                       # one batch call, no per-line retries
         self.assertFalse(any(ln["flags"] for ln in lines))
         self.assertEqual(_items_from_output('[{"id": null, "text": "x"}, {"id": 2, "text": "ok"}]'), [(2, "ok")])
+
+
+class TestGpuMemoryRelease(unittest.TestCase):
+    """Stages run one at a time and each stage hands its VRAM back before the next one starts."""
+
+    def test_noop_when_torch_was_never_imported(self):
+        from duborchestra import pipeline
+        with mock.patch.dict(sys.modules, {"torch": None}):
+            pipeline.release_gpu_memory()                      # must not raise
+
+    def test_calls_empty_cache_when_cuda_is_available(self):
+        from duborchestra import pipeline
+        calls = []
+        fake = types.SimpleNamespace(cuda=types.SimpleNamespace(
+            is_available=lambda: True, empty_cache=lambda: calls.append(1)))
+        with mock.patch.dict(sys.modules, {"torch": fake}):
+            pipeline.release_gpu_memory()
+        self.assertEqual(calls, [1])
+
+    def test_cuda_probe_errors_are_swallowed(self):
+        from duborchestra import pipeline
+        def boom():
+            raise RuntimeError("no driver")
+        fake = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=boom, empty_cache=lambda: None))
+        with mock.patch.dict(sys.modules, {"torch": fake}):
+            pipeline.release_gpu_memory()                      # must not raise
+
+    def test_run_stage_releases_after_each_stage_and_skips_cached(self):
+        from duborchestra import pipeline
+        with tempfile.TemporaryDirectory() as d:
+            p = object.__new__(pipeline.Pipeline)
+            p.workdir = Path(d)
+            p.force = False
+            p.log = lambda *_: None
+            ran = []
+            p._stage_extract = lambda: ran.append("extract")
+            with mock.patch.object(pipeline, "release_gpu_memory") as rel:
+                p.run_stage("extract")
+                self.assertEqual(rel.call_count, 1)
+                (Path(d) / "01_extract.json").write_text("{}", encoding="utf-8")
+                p.run_stage("extract")                         # cached -> nothing loaded, nothing to release
+                self.assertEqual(rel.call_count, 1)
+            self.assertEqual(ran, ["extract"])
 
 
 class TestSrtAndRouting(unittest.TestCase):
