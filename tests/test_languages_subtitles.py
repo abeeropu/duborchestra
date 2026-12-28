@@ -23,8 +23,8 @@ import yaml  # noqa: E402
 from duborchestra import cli, hardware  # noqa: E402
 from duborchestra.config import Config  # noqa: E402
 from duborchestra.languages import (  # noqa: E402
-    DUB_LANGS, EDGE_VOICES, MMS_TTS_REPOS, VOXCPM2_LANGS, WHISPER_LANGS, clone_capable, clone_supported,
-    dub_choices, dub_coverage, dub_label, source_choices, summary,
+    DUB_LANGS, EDGE_VOICES, MMS_TTS_REPOS, VOXCPM2_LANGS, WHISPER_LANG_NAMES, WHISPER_LANGS,
+    clone_capable, clone_supported, dub_choices, dub_coverage, dub_label, source_choices, summary,
 )
 from duborchestra.stages import render as render_mod  # noqa: E402
 from duborchestra.stages import translate as tr_mod  # noqa: E402
@@ -125,6 +125,38 @@ class TestDubLanguages(unittest.TestCase):
         s = summary()
         self.assertIn("dub languages: 43", s)
         self.assertIn("42 with a clone path across the TTS fleet + 1 draft-only", s)
+
+    def test_client_pairs_europe_to_hindi_and_english(self):
+        # Spanish / German / Italian / French / Portuguese / Polish / Norwegian clients -> Hindi or English
+        sources = ["es", "de", "it", "fr", "pt", "pl", "no"]
+        for src in sources:
+            self.assertIn(src, WHISPER_LANGS, src)
+            self.assertTrue(WHISPER_LANG_NAMES.get(src), src)
+        for tgt in ("hi", "en"):
+            self.assertIn(tgt, DUB_LANGS)
+            self.assertTrue(clone_capable(tgt))
+            self.assertTrue(tts_mod.edge_voice_available(Config({"target_lang": tgt}), tgt))
+            for src in sources:
+                prompt = tr_mod.build_prompt(
+                    [{"id": 0, "start": 0.0, "end": 2.0, "text": "hola", "max_chars": 40}],
+                    Config({"source_lang": src, "target_lang": tgt}))
+                self.assertIn(f"from {WHISPER_LANG_NAMES[src]} to {WHISPER_LANG_NAMES[tgt]}", prompt, (src, tgt))
+        # Norwegian: Whisper emits `no`, Hy-MT3 lists Norwegian as nb/nn - the prompt carries the full name,
+        # so there is no code mismatch (lang_name("no") == "Norwegian").
+        self.assertEqual(tr_mod.lang_name("no"), "Norwegian")
+        self.assertEqual(tr_mod.lang_name("nn"), "Nynorsk")
+        self.assertEqual(tr_mod.lang_name("pl"), "Polish")
+        self.assertEqual(tr_mod.lang_name("pt"), "Portuguese")
+
+    def test_client_pairs_have_a_cloned_voice_on_every_tier(self):
+        for tgt in ("hi", "en"):
+            t4 = hardware.resolve(Config({"target_lang": tgt}), _info())              # nvidia 12 GB (T4 class)
+            self.assertEqual((t4["tts_backend"], t4["tts_device"]), ("voxcpm", "cuda"), tgt)
+            six = hardware.resolve(Config({"target_lang": tgt}), _info(vram=6.0))
+            self.assertEqual(six["tts_backend"], "chatterbox", tgt)
+            cpu = hardware.resolve(Config({"target_lang": tgt, "tts": {"device": "cpu"}}),
+                                   _info(vendor="none", vram=0.0, tdev="cpu", build="cpu", ram=16.0))
+            self.assertEqual((cpu["tts_backend"], cpu["tts_device"]), ("voxcpm", "cpu"), tgt)
 
 
 # --------------------------------------------------------------------------- hardware / tts

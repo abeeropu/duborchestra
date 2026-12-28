@@ -500,13 +500,31 @@ Edge. A language not in the 43 (e.g. `xx`) now fails closed instead of borrowing
 
 ### 16.3 Validation
 
-- `tests/test_languages_subtitles.py`: 61 → **70 tests** (43-language fleet, labels, coverage map,
+- `tests/test_languages_subtitles.py`: 61 → **72 tests** (43-language fleet, labels, coverage map,
   Edge-voice coverage + the 3 missing, MMS repos, summary, hardware routing for bn/Indic/AMD/cs/hu/as,
-  fail-closed for `as` without a voice, Maya/MMS/XTTS guards).
+  fail-closed for `as` without a voice, Maya/MMS/XTTS guards, client pairs es/de/it/fr/pt/pl/no → hi/en).
 - `tests/test_student_mode.py`: 40 → **41 tests** (MMS guard now uses French for the Edge fallback;
   unknown target fails closed).
-- Full suite: **536 tests OK** (2 skipped), `compileall` clean, `smoke_render` OK,
+- Full suite: **538 tests OK** (2 skipped), `compileall` clean, `smoke_render` OK,
   `config.example.yaml` == `DEFAULTS`.
+
+### 16.5 Client-pair check (es / de / it / fr / pt / pl / no → hi / en)
+
+A Spanish, German, Italian, French, Portuguese, Polish or Norwegian client targeting Hindi (Indian
+audience) or English (international audience) is covered end to end on every tier:
+
+| Step | Coverage |
+|---|---|
+| ASR (Whisper large-v3-turbo, 99 langs) | all seven source codes (`es de it fr pt pl no`, plus `nn`) are in `WHISPER_LANGS`; `source_lang: auto` detects, or set it explicitly |
+| Translation (Hy-MT3, 102 langs, checked on the official README) | `es de it fr pt pl hi en` listed since Hy-MT2; Norwegian listed as `nb`/`nn` — the prompt carries the full name (`lang_name("no") == "Norwegian"`), so Whisper's `no` code never reaches the model as a code |
+| Voice (`hi`, `en`) | both in VoxCPM2's 30 (main vehicle): T4 16 GB → `voxcpm/cuda`, 6 GB → `chatterbox/cuda`, CPU PC with `tts.device: cpu` and ≥ 12 GB RAM → `voxcpm/cpu`; Maya/XTTS/Edge as fallbacks; `hi` also has MMS (student) |
+| Diarization | language-agnostic (Nemotron / pyannote / sherpa) |
+
+Caveats: translation quality per pair is not equal — the Hy-MT3 team itself warns that the 102
+languages do not all have the same domain data, so for Norwegian → Hindi do a quick read of the
+translated lines before the final render (`translate.glossary` for brand names; `translate.speaker_genders`
+for grammatical gender). Subtitles: set `subtitles.language` to `target` or `english` as needed.
+Locked by `test_client_pairs_*` in `tests/test_languages_subtitles.py`.
 
 ### 16.4 Known limits
 
