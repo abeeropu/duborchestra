@@ -104,7 +104,7 @@ DEFAULTS: dict = {
         "exaggeration": 0.5,     # chatterbox emotion/intensity control (0.25-2.0; higher = more expressive, faster)
         "cfg_weight": 0.5,       # chatterbox pacing guidance (lower = slower, more deliberate pacing)
         "edge_voices": ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"],   # fallback when the target has no locale map
-        "edge_voices_by_lang": {},   # optional per-language override, e.g. {"bn": ["bn-IN-TanishaaNeural", "bn-IN-BashkarNeural"]}
+        "edge_voices_by_lang": {},   # optional per-language override, e.g. {"ur": ["ur-PK-UzmaNeural", "ur-PK-AsadNeural"]}
     },
     "shots": {"detect": True, "min_shot_seconds": 0.6, "threshold": 27.0},
     "timing": {

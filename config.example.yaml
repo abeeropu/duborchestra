@@ -93,7 +93,7 @@ tts:
   ref_max_seconds: 20
   clean_refs: true          # cut voice-reference clips from Demucs-isolated speech (cleaner clone) when available
   edge_voices: ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"]   # fallback when the target has no built-in locale map
-  edge_voices_by_lang: {}   # optional overrides, e.g. {bn: ["bn-IN-TanishaaNeural", "bn-IN-BashkarNeural"]}
+  edge_voices_by_lang: {}   # optional overrides, e.g. {ur: ["ur-PK-UzmaNeural", "ur-PK-AsadNeural"]} (female, male)
 
 shots:
   detect: true              # PySceneDetect camera-cut detection

@@ -3,10 +3,11 @@
     ASR        faster-whisper large-v3 / large-v3-turbo  ->  99 source languages
     Translate  Hy-MT3-7B (Apache-2.0)                    -> 102 languages
     TTS clone  VoxCPM2 (Apache-2.0)                      ->  30 target languages (+9 zh dialects)
-    Draft TTS  Edge-TTS (no cloning)                     ->  75+ locales (fallback only)
+    Draft TTS  Edge-TTS (no cloning)                     ->  75+ locales (fallback only; also voices
+                                                            the clone-less dub targets bn + ur)
 
 So the practical matrix is: ~99 source languages in, 30 voice-cloned target
-languages out (any pair inside Hy-MT3's 102-language set).
+languages + 2 draft-voice targets (Bengali, Urdu) out (any pair inside Hy-MT3's 102-language set).
 """
 
 from __future__ import annotations
@@ -21,9 +22,12 @@ VOXCPM2_LANGS: dict[str, str] = {
     "sv": "Swedish", "tl": "Tagalog", "th": "Thai", "tr": "Turkish", "vi": "Vietnamese",
 }
 
-# Dub (target) languages offered in the UI: the 30 VoxCPM2 clone languages + Bengali.
-# VoxCPM2 does not cover Bengali, so bn is voiced by the Edge draft voice (bn-IN) instead of cloning.
-DUB_LANGS: dict[str, str] = {**VOXCPM2_LANGS, "bn": "Bengali"}
+# Dub (target) languages offered in the UI: the 30 VoxCPM2 clone languages + the draft-voice targets.
+# VoxCPM2 (30) and Chatterbox (23) do not cover Bengali or Urdu, so bn and ur are voiced by Edge draft
+# voices (bn-IN / ur-PK) instead of cloning: they show up as "(draft voice, no clone)" and
+# `tts.backend: auto` picks Edge for them automatically.
+DRAFT_ONLY_LANGS: dict[str, str] = {"bn": "Bengali", "ur": "Urdu"}
+DUB_LANGS: dict[str, str] = {**VOXCPM2_LANGS, **DRAFT_ONLY_LANGS}
 
 # Edge-TTS draft voices per dub language: [female, male] (checked against edge_tts.list_voices()).
 EDGE_VOICES: dict[str, list[str]] = {
@@ -57,17 +61,18 @@ EDGE_VOICES: dict[str, list[str]] = {
     "tl": ["fil-PH-BlessicaNeural", "fil-PH-AngeloNeural"],
     "th": ["th-TH-PremwadeeNeural", "th-TH-NiwatNeural"],
     "tr": ["tr-TR-EmelNeural", "tr-TR-AhmetNeural"],
+    "ur": ["ur-PK-UzmaNeural", "ur-PK-AsadNeural"],
     "vi": ["vi-VN-HoaiMyNeural", "vi-VN-NamMinhNeural"],
 }
 
 
 def clone_supported(code: str) -> bool:
-    """True if VoxCPM2 voice cloning covers this dub language (Bengali is draft-only)."""
+    """True if VoxCPM2 voice cloning covers this dub language (Bengali / Urdu are draft-only)."""
     return str(code or "").strip().lower() in VOXCPM2_LANGS
 
 
 def dub_label(code: str) -> str:
-    """Dropdown label: 'hi - Hindi', or 'bn - Bengali (draft voice, no clone)' for draft-only languages."""
+    """Dropdown label: 'hi - Hindi', or 'ur - Urdu (draft voice, no clone)' for draft-only languages."""
     c = str(code or "").strip().lower()
     name = DUB_LANGS.get(c, c)
     return f"{c} - {name}" if clone_supported(c) else f"{c} - {name} (draft voice, no clone)"

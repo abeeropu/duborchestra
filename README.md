@@ -16,7 +16,7 @@ video.mp4
    ├─ 4  diarize     NVIDIA Nemotron 3 Diarization ONNX (token-free, default) + pyannote community-1 / sherpa-onnx fallbacks   who spoke when
    ├─ 5  segments    speaker-attributed lines + merge
    ├─ 6  translate   Hy-MT3-7B GGUF via llama.cpp        (Apache-2.0)  102 languages, duration-aware
-   ├─ 7  tts         VoxCPM2 zero-shot cloning           (Apache-2.0)  30 languages (+ Bengali draft voice)
+   ├─ 7  tts         VoxCPM2 zero-shot cloning           (Apache-2.0)  30 languages (+ Bengali, Urdu draft voices)
    ├─ 8  align       4-layer timing solver               (pure Python) "dynamic duration"
    ├─ 9  render      per-shot retime + vocal-separated music bed (Demucs) + mix + mux + SRT   (ffmpeg)
    └─ (auto)         any duration: long videos are chunked after sentences (5-6 min pieces),
@@ -30,14 +30,14 @@ video.mp4
 | **Source (ASR)** | faster-whisper large-v3-turbo | **99** |
 | **Translation** | Hy-MT3-7B (Apache-2.0) | **102** (includes Turkish + Hindi) |
 | **Dub voice (clone)** | VoxCPM2 (Apache-2.0) | **30** + 9 Chinese dialects |
-| Draft voice (no clone) | Edge-TTS | per-language locale voices for all 31 dub languages |
+| Draft voice (no clone) | Edge-TTS | per-language locale voices for all 32 dub languages |
 
-**Matrix: any of 99 source languages → any of 31 dub languages** (30 voice-cloned + Bengali as a draft voice; every pair inside Hy-MT3's 102-language set).
+**Matrix: any of 99 source languages → any of 32 dub languages** (30 voice-cloned + Bengali and Urdu as draft voices; every pair inside Hy-MT3's 102-language set).
 
 VoxCPM2 targets: `ar my zh da nl en fi fr de el he hi id it ja km ko lo ms no pl pt ru es sw sv tl th tr vi`
-Draft-only dub target: `bn` (Bengali) — VoxCPM2 has no Bengali, so it is voiced by Edge-TTS `bn-IN-TanishaaNeural` / `bn-IN-BashkarNeural` (no voice cloning; labelled `(draft voice, no clone)` in the UI, and `tts.backend: auto` picks Edge for it automatically).
+Draft-only dub targets: `bn` (Bengali) and `ur` (Urdu) — neither VoxCPM2 nor Chatterbox covers them, so they are voiced by Edge-TTS (`bn-IN-TanishaaNeural` / `bn-IN-BashkarNeural`; `ur-PK-UzmaNeural` / `ur-PK-AsadNeural`, female then male; no voice cloning, labelled `(draft voice, no clone)` in the UI, and `tts.backend: auto` picks Edge for them automatically). For burned-in Urdu subtitles set `subtitles.font: "Noto Nastaliq Urdu"` (or `"Noto Sans Arabic"`) — the default `Noto Sans` has no Arabic-script glyphs; the SRT file itself is always fine.
 
-Both UI dropdowns (Video language, Dub language) are sorted **alphabetically by language name** and include **Chinese and Bengali**.
+Both UI dropdowns (Video language, Dub language) are sorted **alphabetically by language name** and include **Chinese, Bengali and Urdu**.
 
 ```bash
 duborchestra langs     # prints the full list
@@ -316,7 +316,7 @@ The UI flow is the same as HeyGen dubbing:
 
 1. **Upload video** (drag & drop box) — **or paste a YouTube link** into the "…or paste a YouTube link" field and press **Import link** (YouTube only, see "YouTube link import" below).
 2. **Video language** — defaults to **Auto (detect language)**: Whisper detects the source language and the console prints it (e.g. `detected language: tr (98% confidence)`). Pick a language from the dropdown to force one.
-3. **Dub language** — any of the 31 dub languages (30 voice-cloned + Bengali draft voice), alphabetical.
+3. **Dub language** — any of the 32 dub languages (30 voice-cloned + Bengali and Urdu draft voices), alphabetical.
 4. **Remove background sound** toggle — ON keeps only the dubbed voices (`render.bed: none`); OFF (default) keeps the music / sound-effects bed under the dub (`render.bed: separated`: Demucs vocal separation, so the original voices are separated out and never play under the dub; the bed follows every shot's retime).
 5. **Subtitles** — `None` (default), `English`, `Original language` or `Dub language`.
    - **SRT file** toggle: **ON** = subtitles come as a separate `dub.srt` file, **not** burned into the video (`subtitles.burn: false`); **OFF** = subtitles are burned into the video Netflix-style (`subtitles.burn: true`) — pick a preset (`Netflix`, `Classic yellow`, `Bold`, `Minimal`) and fine-tune font, text colour, outline colour, outline width, shadow and size (authored at 1080p, auto-scaled to the short side of the video).
@@ -395,7 +395,7 @@ tts:
 | `tts.backend` / `fallback_to_edge` | `auto` (default: `voxcpm` clone on the GPU when VRAM ≥ 7.5 GB → `chatterbox` on 5–7.5 GB cards → `voxcpm` on the CPU in system RAM when RAM ≥ 12 GB → `edge` draft; Bengali always uses edge) \| `voxcpm` \| `chatterbox` \| `edge`; clone failure on GPU → CPU/RAM retry → edge |
 | `tts.chatterbox_model` / `exaggeration` / `cfg_weight` | low-VRAM clone (MIT, 0.5B, 23 languages incl. Hindi, ~2–4 GB): repo id (`ResembleAI/chatterbox`), expressiveness 0.5 (0 = flat, 1 = dramatic), pacing hint 0.5 (lower = slower) |
 | `tts.device` / `cpu_clone` | `auto` (GPU for the clone) \| `cpu` (force the clone into system RAM, e.g. CPU-only PC with ≥ 12 GB RAM); `cpu_clone: true` = small-GPU RAM fallback on, `false` = Edge draft instead |
-| `tts.edge_voices_by_lang` | optional per-language draft-voice override, e.g. `{bn: ["bn-IN-TanishaaNeural", "bn-IN-BashkarNeural"]}`; built-in locale voices exist for all 31 dub languages (`tts.edge_voices` is only the fallback) |
+| `tts.edge_voices_by_lang` | optional per-language draft-voice override, e.g. `{ur: ["ur-PK-UzmaNeural", "ur-PK-AsadNeural"]}`; built-in locale voices exist for all 32 dub languages (`tts.edge_voices` is only the fallback) |
 | `timing.max_audio_stretch` | default 0.10 (+10% speech speed-up before the picture bends) |
 | `timing.min_video_speed` / `max_video_speed` | default 0.94 / 1.08 — natural band without lip-sync; slower/faster shots are flagged in QA (`slow_shots`, `fast_shots`, `needs_rewrite`) instead of silently slowing the reel |
 | `timing.lipsync_min_video_speed` / `lipsync_max_video_speed` | 0.88 / 1.12 — the wider band used when `lipsync.enabled` is true (the mouth is re-rendered) |
@@ -455,7 +455,7 @@ duborchestra/
 │   ├── test_core.py     38 unit tests (timing solver (flags from translate/tts survive the solver, timing flags are recomputed, never inherited, tight 0.94–1.08× band without lip-sync vs 0.88–1.12× with lip-sync, slow/fast shot counters), translation shrink pass for over-budget lines + over_budget flag just past the budget, segments, prompt, srt, ass subtitles, routing, config defaults, malformed translation items, per-stage GPU memory release, a failed stage never leaves a cached artifact, ASR audio pre-decoded with ffmpeg so faster-whisper never hits PyAV)
 │   ├── test_update_hardware.py  74 tests (per-stage hardware plans, torch version.py parsing for old `cuda = '…'` and new `cuda: Optional[str] = '…'` builds, runtime CUDA probe (a CUDA torch that cannot init the GPU falls back to CPU without reinstalling in a loop), CUDA-lib path/preload for the llama.cpp CUDA wheel probe, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel (URL parsed, verified through Cloudflare's edge, `--protocol http2`, Cloudflare Error 1033 / dead cloudflared rejected with the log tail, container-DNS failure resolved via public DNS-over-HTTPS + SNI fetch from the resolved IP, NXDOMAIN hostname rejected even when cloudflared logged a registered connection))
 │   ├── test_fetch_format.py     19 tests (YouTube-only whitelist, yt-dlp command + retry, error mapping, rotation-aware probe, subtitle scale, UI import stream)
-│   ├── test_languages_subtitles.py  59 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, translate robustness (Hy-MT3 plain-text prompt fallback when JSON is ignored, failed dub translation raises instead of dubbing the source text, llama.cpp chat -> plain completion fallback, same-as-source flag), pipeline fail-closed gates (source == target, TTS 0 lines, render without dubbed audio), render QA block (counts same-as-source / translate-failed lines), TTS fail-closed (a line without `translation` is never voiced with the source text; a cached wav is reused only while its text is unchanged; corrupt / partial wavs are rebuilt; reference clips are recut when the input changes; reference clips use the Demucs-isolated speech when available and fall back to the raw mix; the reference transcript only takes the turn speaker's lines; render QA warns when the finished video length differs from the dub timeline), VoxCPM build adaptation (a voxcpm build that rejects `seed` / `reference_wav_path` / `prompt_*` is learned once from TypeError, retried without the kwarg, `seed` becomes per-line RNG seeding; prompt-pair retry on other errors), SRT-file vs burn render modes, UI subtitle options, finished UI jobs copied to Downloads)
+│   ├── test_languages_subtitles.py  61 tests (Bengali/Chinese/Urdu + alphabetical lists, Edge voices per dub language, Bengali/Urdu -> edge fallback, English subtitle second pass, translate robustness (Hy-MT3 plain-text prompt fallback when JSON is ignored, failed dub translation raises instead of dubbing the source text, llama.cpp chat -> plain completion fallback, same-as-source flag), pipeline fail-closed gates (source == target, TTS 0 lines, render without dubbed audio), render QA block (counts same-as-source / translate-failed lines), TTS fail-closed (a line without `translation` is never voiced with the source text; a cached wav is reused only while its text is unchanged; corrupt / partial wavs are rebuilt; reference clips are recut when the input changes; reference clips use the Demucs-isolated speech when available and fall back to the raw mix; the reference transcript only takes the turn speaker's lines; render QA warns when the finished video length differs from the dub timeline), VoxCPM build adaptation (a voxcpm build that rejects `seed` / `reference_wav_path` / `prompt_*` is learned once from TypeError, retried without the kwarg, `seed` becomes per-line RNG seeding; prompt-pair retry on other errors), SRT-file vs burn render modes, UI subtitle options, finished UI jobs copied to Downloads)
 │   ├── test_universal.py        37 tests (5-6 min sentence-pause planning: longest pause wins, short breaths skipped, hard max, stub tail absorbed, hard-cut fallback; silence detection; real cut + stitch; SpeakerBank identity + degradation; speaker bank in segments/tts; UniversalDubber chunk/stitch/merged SRT/resume/force/partial-stage run; force or new input re-cuts pieces; --no-chunk)
 │   ├── test_quickstart.py       96 tests (one-line setup: quickstart env/app-dir/zip fallback + reuse/venv/install skip/old-python guard, cwd-shadow-proof hand-over; bootstrap argv mapping, ffmpeg bootstrap (Windows zip + Linux tar.xz, exe names and machine follow the requested platform so it passes on Linux CI), cloud secrets, Kaggle/Colab no-GPU tips + UI GPU banner, UI launch passes the job workdir in Gradio allowed_paths so results outside cwd/tmp are servable, results copied to Downloads per host (Kaggle working dir / Colab / ~/Downloads, env override) + browser auto-download JS, persistent cloud cache (Kaggle working dir / Colab Drive, symlink guard, legacy-cache move incl. plain files across filesystems, user env wins, pip-cache cap, prune), provisioning stages, workdir/export per host, shim launcher only in a venv; fresh-interpreter restart whenever pip installed/upgraded a package in-process; import preflight + clean self-heal of a broken numpy/pandas/gradio on notebook hosts + private-venv fallback; prebuilt llama.cpp wheel matrix + fallback, load-probe self-heal of a broken CUDA wheel (logs the real import error), CPU wheel on small GPUs, minimum-version checks for preinstalled packages, cwd-safe child commands; DUBORCHESTRA_WORKDIR precedence)
 │   ├── test_sherpa_diarize.py   33 tests (fallback sherpa-onnx diarization: backend resolution auto->nemotron / sherpa / pyannote, dependency specs, model download/extract/cache from GitHub releases with local overrides, diarize turn mapping + config wiring, TitaNet embedding normalisation, nemotron -> pyannote -> sherpa fallback chain in the diarize stage and in SpeakerBank embeddings)
@@ -480,7 +480,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 469 tests, no GPU
+python -m unittest discover -s tests -v     # 471 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 

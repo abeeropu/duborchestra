@@ -13,7 +13,7 @@ Every model is open-source and runs locally:
     ASR        faster-whisper large-v3-turbo      (MIT, 99 languages)
     Diarize    NVIDIA Nemotron 3 Diarization      (OpenMDW-1.1, ONNX, token-free; optional fallback pyannote community-1 with a free HF token)
     Translate  Hy-MT3-7B GGUF via llama.cpp       (Apache-2.0, 102 languages)
-    TTS/clone  VoxCPM2                            (Apache-2.0, 30 languages + Bengali draft)
+    TTS/clone  VoxCPM2                            (Apache-2.0, 30 languages + Bengali/Urdu draft voices)
     Mix        vocal separation + ffmpeg          (open-source, see render.py)
 """
 

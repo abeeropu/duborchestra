@@ -52,7 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--only", choices=STAGES, default=None, help="run a single stage")
     r.add_argument("--force", action="store_true", help="ignore cached artifacts")
     r.add_argument("--source", default=None, help="source language code (default: config source_lang, usually auto)")
-    r.add_argument("--target", default=None, help="dub language code, e.g. hi, zh, bn (default: config target_lang)")
+    r.add_argument("--target", default=None, help="dub language code, e.g. hi, zh, bn, ur (default: config target_lang)")
     r.add_argument("--remove-bg", dest="remove_bg", action="store_true",
                    help="keep only the dubbed voices (render.bed: none)")
     r.add_argument("--subtitles", choices=("none", "english", "source", "target"), default=None,

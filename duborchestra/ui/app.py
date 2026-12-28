@@ -607,8 +607,8 @@ def import_stream(gr, cfg, url):
 def launch(cfg) -> None:
     import gradio as gr
 
-    # Alphabetical lists; both include Chinese and Bengali (source: all 99 Whisper languages,
-    # dub: 30 VoxCPM2 clone targets + Bengali as a draft-voice target).
+    # Alphabetical lists; both include Chinese, Bengali and Urdu (source: all 99 Whisper languages,
+    # dub: 30 VoxCPM2 clone targets + Bengali and Urdu as draft-voice targets).
     src_choices = [AUTO_LABEL] + source_choices()
     tgt_choices = dub_choices()
     tgt_code = str(cfg.get("target_lang", "hi") or "hi").strip().lower()

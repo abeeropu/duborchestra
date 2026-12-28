@@ -40,14 +40,17 @@ class TestDubLanguages(unittest.TestCase):
         self.assertIn("zh", WHISPER_LANGS)
         self.assertIn("bn", DUB_LANGS)
         self.assertIn("zh", DUB_LANGS)
-        self.assertEqual(len(DUB_LANGS), 31)                     # 30 VoxCPM2 clone targets + Bengali
+        self.assertIn("ur", DUB_LANGS)                           # Urdu: draft voice (no clone model covers it)
+        self.assertEqual(len(DUB_LANGS), 32)                     # 30 VoxCPM2 clone targets + Bengali + Urdu
         self.assertTrue(set(VOXCPM2_LANGS) <= set(DUB_LANGS))
         src = source_choices()
         self.assertEqual(len(src), 99)
         self.assertIn("bn - Bengali", src)
         self.assertIn("zh - Chinese", src)
+        self.assertIn("ur - Urdu", src)
         dub = dub_choices()
         self.assertIn("bn - Bengali (draft voice, no clone)", dub)
+        self.assertIn("ur - Urdu (draft voice, no clone)", dub)
         self.assertIn("zh - Chinese", dub)
 
     def test_both_lists_are_alphabetical(self):
@@ -57,15 +60,18 @@ class TestDubLanguages(unittest.TestCase):
             self.assertEqual(len(names), len(set(names)))
         dub_names = [c.split(" - ", 1)[1] for c in dub_choices()]
         self.assertLess(dub_names.index("Bengali (draft voice, no clone)"), dub_names.index("Chinese"))
+        self.assertLess(dub_names.index("Turkish"), dub_names.index("Urdu (draft voice, no clone)"))
         self.assertEqual(dub_names[0], "Arabic")
         self.assertEqual(source_choices()[0].split(" - ", 1)[1], "Afrikaans")
 
     def test_clone_support_and_labels(self):
         self.assertFalse(clone_supported("bn"))
+        self.assertFalse(clone_supported("ur"))
         self.assertTrue(clone_supported("zh"))
         self.assertTrue(clone_supported("HI"))
         self.assertEqual(dub_label("zh"), "zh - Chinese")
         self.assertEqual(dub_label("bn"), "bn - Bengali (draft voice, no clone)")
+        self.assertEqual(dub_label("ur"), "ur - Urdu (draft voice, no clone)")
         self.assertEqual(dub_label("hi"), "hi - Hindi")
 
     def test_edge_voices_cover_every_dub_language(self):
@@ -74,13 +80,14 @@ class TestDubLanguages(unittest.TestCase):
             self.assertEqual(len(voices), 2, code)
             self.assertEqual(len(set(voices)), 2, code)
         self.assertTrue(EDGE_VOICES["bn"][0].startswith("bn-IN-"))
+        self.assertTrue(EDGE_VOICES["ur"][0].startswith("ur-PK-"))
         self.assertTrue(EDGE_VOICES["zh"][0].startswith("zh-CN-"))
         self.assertTrue(EDGE_VOICES["hi"][0].startswith("hi-IN-"))
 
     def test_summary_counts(self):
         s = summary()
-        self.assertIn("dub languages: 31", s)
-        self.assertIn("30 voice-cloned + 1 draft voice", s)
+        self.assertIn("dub languages: 32", s)
+        self.assertIn("30 voice-cloned + 2 draft voice", s)
 
 
 # --------------------------------------------------------------------------- hardware / tts
@@ -102,6 +109,12 @@ class TestHardwareTts(unittest.TestCase):
         self.assertEqual(p["device"], "cuda")
         self.assertEqual(p["tts_backend"], "edge")            # VoxCPM2 has no Bengali -> draft voice
 
+    def test_auto_tts_uses_edge_for_urdu_even_on_a_big_gpu(self):
+        for vram in (6.0, 12.0, 24.0):
+            p = hardware.resolve(Config({"target_lang": "ur"}), _info(vram=vram))
+            self.assertEqual(p["tts_backend"], "edge")        # neither VoxCPM2 nor Chatterbox covers Urdu
+            self.assertEqual(p["tts_device"], "")
+
     def test_auto_tts_uses_voxcpm_for_clone_languages(self):
         self.assertEqual(hardware.resolve(Config({"target_lang": "hi"}), _info())["tts_backend"], "voxcpm")
         self.assertEqual(hardware.resolve(Config({"target_lang": "zh"}), _info())["tts_backend"], "voxcpm")
@@ -111,6 +124,8 @@ class TestTtsEdgeVoices(unittest.TestCase):
     def test_voice_selection_by_target_language(self):
         self.assertEqual(tts_mod.edge_voices_for(Config({"target_lang": "bn"})),
                          ["bn-IN-TanishaaNeural", "bn-IN-BashkarNeural"])
+        self.assertEqual(tts_mod.edge_voices_for(Config({"target_lang": "ur"})),
+                         ["ur-PK-UzmaNeural", "ur-PK-AsadNeural"])      # female first, then male
         self.assertEqual(tts_mod.edge_voices_for(Config({"target_lang": "zh"}))[0], "zh-CN-XiaoxiaoNeural")
         self.assertEqual(tts_mod.edge_voices_for(Config({"target_lang": "hi"}))[0], "hi-IN-SwaraNeural")
 
@@ -152,6 +167,13 @@ class TestTtsEdgeVoices(unittest.TestCase):
         seen, out, log = self._run("bn")
         self.assertEqual(seen["backend"], "edge")
         self.assertEqual(seen["voices"][0], "bn-IN-TanishaaNeural")
+        self.assertIn("not a VoxCPM2 clone language", log)
+        self.assertGreater(out[0]["audio_dur"], 0)
+
+    def test_run_tts_urdu_switches_voxcpm_to_edge(self):
+        seen, out, log = self._run("ur")
+        self.assertEqual(seen["backend"], "edge")
+        self.assertEqual(seen["voices"], ["ur-PK-UzmaNeural", "ur-PK-AsadNeural"])
         self.assertIn("not a VoxCPM2 clone language", log)
         self.assertGreater(out[0]["audio_dur"], 0)
 
@@ -1007,18 +1029,19 @@ class TestUiSubtitleOptions(unittest.TestCase):
         self.assertIs(job_cfg["subtitles"]["burn"], False)
 
     def test_job_stream_sets_dub_language_from_label(self):
-        # Bengali is a valid dub target (draft voice) and must reach the job config.
-        with tempfile.TemporaryDirectory() as td:
-            video = Path(td) / "in.mp4"
-            video.write_bytes(b"x")
-            cfg = Config({"workdir": td})
-            with mock.patch.dict(os.environ, {"DUBORCHESTRA_DOWNLOADS_DIR": str(Path(td) / "Downloads")}), \
-                    mock.patch.object(ui_app, "_job_command",
-                                      lambda cfg_path, input_path: [sys.executable, "-c", JOB_SCRIPT, str(cfg_path)]):
-                list(ui_app.job_stream(_FakeGr, cfg, str(video), "tr - Turkish", dub_label("bn"), {}))
-            job_cfg = yaml.safe_load(next(Path(td).glob("job_*/job_config.yaml")).read_text(encoding="utf-8"))
-        self.assertEqual(job_cfg["target_lang"], "bn")
-        self.assertEqual(job_cfg["source_lang"], "tr")
+        # Bengali and Urdu are valid dub targets (draft voices) and must reach the job config.
+        for code in ("bn", "ur"):
+            with tempfile.TemporaryDirectory() as td:
+                video = Path(td) / "in.mp4"
+                video.write_bytes(b"x")
+                cfg = Config({"workdir": td})
+                with mock.patch.dict(os.environ, {"DUBORCHESTRA_DOWNLOADS_DIR": str(Path(td) / "Downloads")}), \
+                        mock.patch.object(ui_app, "_job_command",
+                                          lambda cfg_path, input_path: [sys.executable, "-c", JOB_SCRIPT, str(cfg_path)]):
+                    list(ui_app.job_stream(_FakeGr, cfg, str(video), "tr - Turkish", dub_label(code), {}))
+                job_cfg = yaml.safe_load(next(Path(td).glob("job_*/job_config.yaml")).read_text(encoding="utf-8"))
+            self.assertEqual(job_cfg["target_lang"], code)
+            self.assertEqual(job_cfg["source_lang"], "tr")
 
     def test_job_stream_copies_results_to_downloads(self):
         with tempfile.TemporaryDirectory() as td:
