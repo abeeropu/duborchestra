@@ -132,18 +132,33 @@ def probe_tunnel(url: str, timeout: float = 8.0) -> tuple[bool, str]:
         return (False, f"{type(exc).__name__}: {exc}")
 
 
-def _wait_until_reachable(url: str, proc: subprocess.Popen, timeout: float, probe) -> tuple[bool, str]:
-    """Poll the public URL until it answers or cloudflared exits / timeout expires."""
+def _looks_like_dns_failure(why: str) -> bool:
+    w = (why or "").lower()
+    return any(s in w for s in ("name or service not known", "temporary failure in name resolution",
+                                "nodename nor servname", "getaddrinfo failed", "no address associated",
+                                "errno -2", "errno -3"))
+
+
+def _wait_until_reachable(url: str, proc: subprocess.Popen, timeout: float, probe,
+                          registered: dict | None = None) -> tuple[str, str]:
+    """Poll the public URL until it answers or cloudflared exits / timeout expires.
+
+    Returns ("ok", why) when the URL forwards to the UI, ("assumed", why) when this host cannot resolve the
+    fresh hostname (some sandboxes' DNS lags / blocks *.trycloudflare.com) but cloudflared itself logged a
+    registered tunnel connection, and ("fail", why) otherwise.
+    """
     deadline = time.time() + max(0.0, timeout)
     why = "not checked"
     while True:
         if proc.poll() is not None:
-            return False, f"cloudflared exited with code {proc.returncode}"
+            return "fail", f"cloudflared exited with code {proc.returncode}"
         ok, why = probe(url)
         if ok:
-            return True, why
+            return "ok", why
+        if registered and registered.get("ok") and _looks_like_dns_failure(why):
+            return "assumed", why
         if time.time() >= deadline:
-            return False, why
+            return "fail", why
         time.sleep(1.0)
 
 
@@ -156,6 +171,10 @@ def _terminate(proc: subprocess.Popen) -> None:
     try:
         if proc.poll() is None:
             proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                proc.kill()
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -168,11 +187,14 @@ def _terminate(proc: subprocess.Popen) -> None:
 def start_quick_tunnel(port: int, workdir: str | os.PathLike, log=print,
                        timeout: float = 45.0, verify_timeout: float = 40.0,
                        probe=probe_tunnel) -> tuple[str | None, subprocess.Popen | None]:
-    """Start `cloudflared tunnel --url http://127.0.0.1:<port>` and return (public_url, proc).
+    """Start `cloudflared tunnel --protocol http2 --url http://127.0.0.1:<port>` and return (public_url, proc).
 
-    The URL is only returned once it has been fetched through Cloudflare's edge (so it really opens the
-    local UI). If cloudflared prints a URL but the link stays on "Error 1033" or the process dies, the
-    cloudflared log tail is printed and (None, None) is returned so the caller can fall back.
+    `--protocol http2` (TCP) instead of QUIC (UDP 7844): UDP is throttled/blocked on some hosts (e.g. Kaggle
+    notebooks), where cloudflared prints the URL and then never registers the tunnel -> Cloudflare "Error 1033".
+    The URL is only returned once it has been fetched through Cloudflare's edge (so it really opens the local
+    UI); if this host's DNS cannot resolve the fresh hostname, cloudflared's own "Registered tunnel connection"
+    log line is accepted instead. If the link still stays on "Error 1033" or the process dies, the cloudflared
+    log tail is printed and (None, None) is returned so the caller can fall back.
     """
     exe = ensure_cloudflared(workdir, log)
     if not exe:
@@ -182,7 +204,8 @@ def start_quick_tunnel(port: int, workdir: str | os.PathLike, log=print,
         if sys.platform == "win32":
             kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.Popen(
-            [exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{int(port)}"],
+            [exe, "tunnel", "--no-autoupdate", "--protocol", "http2",
+             "--url", f"http://127.0.0.1:{int(port)}"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             encoding="utf-8", errors="replace", bufsize=1, **kw,
         )
@@ -190,6 +213,7 @@ def start_quick_tunnel(port: int, workdir: str | os.PathLike, log=print,
         log(f"[ui] could not start cloudflared: {exc}")
         return None, None
     found: dict = {"url": None}
+    registered: dict = {"ok": False}
     tail: list[str] = []
 
     def reader() -> None:
@@ -200,6 +224,9 @@ def start_quick_tunnel(port: int, workdir: str | os.PathLike, log=print,
                 u = parse_quick_tunnel_url(line)
                 if u and not found["url"]:
                     found["url"] = u
+                low = line.lower()
+                if "registered tunnel connection" in low or "connection registered" in low:
+                    registered["ok"] = True
         except Exception:  # noqa: BLE001
             pass
 
@@ -210,9 +237,14 @@ def start_quick_tunnel(port: int, workdir: str | os.PathLike, log=print,
     if found["url"]:
         url = found["url"]
         log(f"[ui] cloudflared printed {url} - checking that it opens the UI...")
-        ok, why = _wait_until_reachable(url, proc, verify_timeout, probe)
-        if ok:
+        status, why = _wait_until_reachable(url, proc, verify_timeout, probe, registered)
+        if status == "ok":
             log(f"[ui] tunnel is reachable ({why})")
+            atexit.register(lambda: proc.poll() is None and proc.terminate())
+            return url, proc
+        if status == "assumed":
+            log(f"[ui] cannot resolve {url} from inside this host ({why}), but cloudflared reports a "
+                "registered tunnel connection - using that link")
             atexit.register(lambda: proc.poll() is None and proc.terminate())
             return url, proc
         log(f"[ui] tunnel URL {url} does not open the UI ({why})"

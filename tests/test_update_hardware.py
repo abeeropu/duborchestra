@@ -881,6 +881,80 @@ class TestTunnel(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("URLError", why)
 
+    def test_start_quick_tunnel_forces_http2_and_accepts_registered_connection(self):
+        from duborchestra.ui import tunnel
+
+        class FakeProc:
+            def __init__(self, lines):
+                self.stdout = iter(lines)
+                self.returncode = None
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+        lines = ["INF |  https://http2-tunnel.trycloudflare.com  |\n",
+                 "INF Registered tunnel connection connIndex=0 ip=198.41.192.227 location=sin05 protocol=http2\n"]
+        with mock.patch.object(tunnel, "ensure_cloudflared", lambda workdir, log=print: "cloudflared"), \
+                mock.patch.object(tunnel.subprocess, "Popen", return_value=FakeProc(lines)) as popen, \
+                mock.patch.object(tunnel.atexit, "register"):
+            url, proc = tunnel.start_quick_tunnel(
+                7860, "work", log=lambda m: None, timeout=5,
+                probe=lambda u: (True, "HTTP 200"))
+        self.assertEqual(url, "https://http2-tunnel.trycloudflare.com")
+        self.assertIsNotNone(proc)
+        cmd = popen.call_args[0][0]
+        self.assertEqual(cmd[1:4], ["tunnel", "--no-autoupdate", "--protocol"])
+        self.assertEqual(cmd[4], "http2")
+        self.assertEqual(cmd[-2:], ["--url", "http://127.0.0.1:7860"])
+
+    def test_start_quick_tunnel_accepts_dns_blocked_host_when_cloudflared_registered(self):
+        from duborchestra.ui import tunnel
+        logs = []
+        dns_err = "URLError: <urlopen error [Errno -2] Name or service not known>"
+        with tempfile.TemporaryDirectory() as td:
+            exe = self._fake_cloudflared(
+                td,
+                "echo 2026-01-01T00:00:00Z INF https://dns-blocked.trycloudflare.com\n"
+                "echo 2026-01-01T00:00:00Z INF Registered tunnel connection connIndex=0 protocol=http2\n"
+                + ("ping -n 30 127.0.0.1 >nul\n" if sys.platform == "win32" else "sleep 30\n"),
+            )
+            with mock.patch.object(tunnel, "ensure_cloudflared", lambda workdir, log=print: exe):
+                url, proc = tunnel.start_quick_tunnel(
+                    7860, td, log=logs.append, timeout=15, verify_timeout=8,
+                    probe=lambda u: (False, dns_err))
+            try:
+                self.assertEqual(url, "https://dns-blocked.trycloudflare.com")
+                self.assertIsNotNone(proc)
+            finally:
+                if proc is not None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except Exception:  # noqa: BLE001
+                        proc.kill()
+        self.assertTrue(any("registered tunnel connection" in m for m in logs), logs)
+
+    def test_start_quick_tunnel_rejects_dns_failure_without_registration(self):
+        from duborchestra.ui import tunnel
+        logs = []
+        dns_err = "URLError: <urlopen error [Errno -2] Name or service not known>"
+        with tempfile.TemporaryDirectory() as td:
+            exe = self._fake_cloudflared(
+                td,
+                "echo 2026-01-01T00:00:00Z INF https://never-registered.trycloudflare.com\n"
+                + ("ping -n 30 127.0.0.1 >nul\n" if sys.platform == "win32" else "sleep 30\n"),
+            )
+            with mock.patch.object(tunnel, "ensure_cloudflared", lambda workdir, log=print: exe):
+                url, proc = tunnel.start_quick_tunnel(
+                    7860, td, log=logs.append, timeout=15, verify_timeout=1.5,
+                    probe=lambda u: (False, dns_err))
+        self.assertIsNone(url)
+        self.assertIsNone(proc)
+        self.assertTrue(any("does not open the UI" in m for m in logs), logs)
+
     def test_start_quick_tunnel_timeout_returns_none(self):
         from duborchestra.ui import tunnel
         logs = []
