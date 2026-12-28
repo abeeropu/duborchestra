@@ -449,12 +449,21 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
     if box.get("rc", 1) != 0:
         lines.append("")
         lines.append(f"[error] job exited with code {box.get('rc')}")
-        yield (gr.update(value=screen()), f"Failed after {elapsed:.1f}s — see console.", *idle)
+        why = ""
+        for ln in reversed(lines):
+            s = ln.strip()
+            if s.startswith("[error]") or s.startswith("RuntimeError:") or s.startswith("ValueError:") or "Error:" in s:
+                why = s
+                break
+        tail = f" — `{why[:220]}`" if why else " — see console."
+        yield (gr.update(value=screen()), f"Failed after {elapsed:.1f}s{tail}", *idle)
         return
 
     out_dir = job_dir / "09_render"
     final, srt = out_dir / "final.mp4", out_dir / "dub.srt"
-    summary = json.loads((out_dir / "timing_report.json").read_text(encoding="utf-8")).get("summary", {})
+    report = json.loads((out_dir / "timing_report.json").read_text(encoding="utf-8"))
+    summary = report.get("summary", {})
+    qa = report.get("qa") or {}
     saved = save_to_downloads(job_dir)            # Downloads/DubOrchestra/<job>/ (real Downloads on a PC)
     lines.append("")
     lines.append(f"Done in {elapsed:.1f}s -> {final}")
@@ -462,6 +471,13 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
         lines.append(f"[ui] saved to Downloads: {saved}")
     status = (f"Done in {elapsed:.1f}s — **{summary.get('lines', '?')} lines**, "
               f"{summary.get('needs_review', 0)} flagged for review.")
+    if qa:
+        status += (f" Dubbed speech: **{qa.get('dubbed_lines', '?')}/{qa.get('lines', '?')} lines**"
+                   f" ({qa.get('dubbed_seconds', 0)}s), bed: {qa.get('bed', 'none')}.")
+        for w in qa.get("warnings") or []:
+            lines.append(f"[qa  ] WARNING: {w}")
+        if qa.get("warnings"):
+            status += "\n\n⚠️ **" + "; ".join(qa["warnings"]) + "**"
     if saved is not None:
         status += f" Saved to `{saved}`."
     yield (
@@ -469,7 +485,7 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
         status,
         str(final),
         str(srt),
-        json.dumps(summary, indent=2),
+        json.dumps({"summary": summary, "qa": qa} if qa else summary, indent=2, ensure_ascii=False),
         gr.update(visible=True),
     )
 

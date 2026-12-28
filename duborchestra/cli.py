@@ -331,9 +331,13 @@ def main(argv: list[str] | None = None) -> int:
         stages = _selected_stages(args)
         _before_job(cfg, raw_argv, stages)
         hardware.resolve(cfg)
-        with update.job_lock():
-            dub = UniversalDubber(cfg, args.input, force=args.force)
-            out = dub.run(only=args.only, from_stage=args.from_stage, to_stage=args.to_stage)
+        try:
+            with update.job_lock():
+                dub = UniversalDubber(cfg, args.input, force=args.force)
+                out = dub.run(only=args.only, from_stage=args.from_stage, to_stage=args.to_stage)
+        except Exception as exc:  # noqa: BLE001 - one clean line, then the traceback for the log
+            print(f"[error] {type(exc).__name__}: {exc}", flush=True)
+            raise
         print(f"\nDone -> {out.get('final') if isinstance(out, dict) else out}")
         return 0
 

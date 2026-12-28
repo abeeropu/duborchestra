@@ -376,6 +376,9 @@ class TestPipelineSpeakerBank(unittest.TestCase):
 
             def fake_run_tts(lns, refs, c, workdir, out_path):
                 captured["refs"] = dict(refs)
+                for ln in lns:                       # a synthesized line carries its audio path
+                    ln["audio_path"] = str(Path(workdir) / "tts" / f"line_{int(ln['id']):04d}.wav")
+                    ln["audio_dur"] = 2.0
                 save_json(out_path, lns)
                 return lns
 

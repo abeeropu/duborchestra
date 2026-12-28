@@ -52,7 +52,13 @@ duborchestra langs     # prints the full list
 3. **Zero-shot cloning needs no training.** Reference clips are cut automatically from
    each speaker's longest clean diarization turn in the episode itself.
 4. **Every stage is cached as JSON.** Re-run one stage without redoing the rest.
-5. **Every license is permissive** (MIT / Apache-2.0). Free to publish, free to sell.
+5. **Fail closed — never ship a video that only *looks* dubbed.** A translation that fails is an error (it is
+   never silently replaced by the source text, which a cloned voice would read out in the original language),
+   TTS that synthesizes nothing stops the job, the renderer refuses to mix a timeline with no dubbed speech,
+   and a failed vocal separation drops the music bed instead of putting the original voices under the dub.
+   Every finished job writes a `qa` block into `09_render/timing_report.json` (dubbed/silent lines, failed
+   translations, bed actually used, warnings) that the UI shows under the status line.
+6. **Every license is permissive** (MIT / Apache-2.0). Free to publish, free to sell.
 
 ## The 4-layer timing solver (`stages/align.py`)
 
@@ -424,12 +430,12 @@ duborchestra/
 │   ├── test_core.py     31 unit tests (timing solver, segments, prompt, srt, ass subtitles, routing, config defaults, malformed translation items, per-stage GPU memory release, ASR audio pre-decoded with ffmpeg so faster-whisper never hits PyAV)
 │   ├── test_update_hardware.py  71 tests (per-stage hardware plans, torch version.py parsing for old `cuda = '…'` and new `cuda: Optional[str] = '…'` builds, runtime CUDA probe (a CUDA torch that cannot init the GPU falls back to CPU without reinstalling in a loop), CUDA-lib path/preload for the llama.cpp CUDA wheel probe, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel (URL parsed, verified through Cloudflare's edge, `--protocol http2`, Cloudflare Error 1033 / dead cloudflared rejected with the log tail, DNS-blocked host accepted only when cloudflared registered its connection))
 │   ├── test_fetch_format.py     19 tests (YouTube-only whitelist, yt-dlp command + retry, error mapping, rotation-aware probe, subtitle scale, UI import stream)
-│   ├── test_languages_subtitles.py  36 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, SRT-file vs burn render modes, UI subtitle options, finished UI jobs copied to Downloads)
+│   ├── test_languages_subtitles.py  46 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, translate robustness (Hy-MT3 plain-text prompt fallback when JSON is ignored, failed dub translation raises instead of dubbing the source text, llama.cpp chat -> plain completion fallback, same-as-source flag), pipeline fail-closed gates (source == target, TTS 0 lines, render without dubbed audio), render QA block, SRT-file vs burn render modes, UI subtitle options, finished UI jobs copied to Downloads)
 │   ├── test_universal.py        36 tests (5-6 min sentence-pause planning: longest pause wins, short breaths skipped, hard max, stub tail absorbed, hard-cut fallback; silence detection; real cut + stitch; SpeakerBank identity + degradation; speaker bank in segments/tts; UniversalDubber chunk/stitch/merged SRT/resume/force/partial-stage run; force or new input re-cuts pieces; --no-chunk)
 │   ├── test_quickstart.py       95 tests (one-line setup: quickstart env/app-dir/zip fallback + reuse/venv/install skip/old-python guard, cwd-shadow-proof hand-over; bootstrap argv mapping, ffmpeg bootstrap (Windows zip + Linux tar.xz, exe names and machine follow the requested platform so it passes on Linux CI), cloud secrets, Kaggle/Colab no-GPU tips + UI GPU banner, UI launch passes the job workdir in Gradio allowed_paths so results outside cwd/tmp are servable, results copied to Downloads per host (Kaggle working dir / Colab / ~/Downloads, env override) + browser auto-download JS, persistent cloud cache (Kaggle working dir / Colab Drive, symlink guard, legacy-cache move incl. plain files across filesystems, user env wins, pip-cache cap, prune), provisioning stages, workdir/export per host, shim launcher only in a venv; fresh-interpreter restart whenever pip installed/upgraded a package in-process; import preflight + clean self-heal of a broken numpy/pandas/gradio on notebook hosts + private-venv fallback; prebuilt llama.cpp wheel matrix + fallback, load-probe self-heal of a broken CUDA wheel (logs the real import error), CPU wheel on small GPUs, minimum-version checks for preinstalled packages, cwd-safe child commands; DUBORCHESTRA_WORKDIR precedence)
 │   ├── test_sherpa_diarize.py   33 tests (fallback sherpa-onnx diarization: backend resolution auto->nemotron / sherpa / pyannote, dependency specs, model download/extract/cache from GitHub releases with local overrides, diarize turn mapping + config wiring, TitaNet embedding normalisation, nemotron -> pyannote -> sherpa fallback chain in the diarize stage and in SpeakerBank embeddings)
 │   ├── test_nemotron_diarize.py 32 tests (default Nemotron 3 backend: golden mel filterbank/logmel values, decode + speaker numbering, speaker cache, chunked inference contract, SHA-256-pinned model download, diarize() wiring, optional real-model test)
-│   ├── test_render_bed.py       14 tests (vocal-separated bed: Demucs separation + cache + fallbacks with fake torch/demucs, atempo chains, per-shot bed retiming against a real ffmpeg retime vs the drifting global retime)
+│   ├── test_render_bed.py       14 tests (vocal-separated bed: Demucs separation + cache + fallbacks with fake torch/demucs (a failed separation drops the bed — the original voices are never mixed under the dub), atempo chains, per-shot bed retiming against a real ffmpeg retime vs the drifting global retime)
 │   ├── test_hftoken.py          24 tests (HF token flow: mask/format, save/load/clear in DUBORCHESTRA_HOME, 0600 file permissions, env beats file, live check (whoami + model terms), CLI `duborchestra token`, UI helpers: job env HF_TOKEN injection, status markdown, save_hf_token outcomes)
 │   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed; burns subtitles, then SRT-file mode)
 ├── .github/workflows/tests.yml   GitHub Actions: test suite + smoke render on every push (no GPU, no models)
@@ -447,7 +453,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 391 tests, no GPU
+python -m unittest discover -s tests -v     # 401 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 

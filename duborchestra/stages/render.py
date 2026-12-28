@@ -80,7 +80,7 @@ def _separate_bed(input_path: str | Path, workdir: Path, cfg, log=print) -> Path
         import torch
         from demucs.api import Separator
     except Exception as exc:  # noqa: BLE001 - optional dependency (auto-installed by deps)
-        log(f"[render] vocal separation unavailable ({type(exc).__name__}: {exc}); falling back to the original track as bed")
+        log(f"[render] vocal separation unavailable ({type(exc).__name__}: {exc}); rendering with dubbed voices only (no music bed)")
         return None
     try:
         want_dev = str(cfg.get("render.bed_device", "auto") or "auto").strip().lower()
@@ -97,7 +97,7 @@ def _separate_bed(input_path: str | Path, workdir: Path, cfg, log=print) -> Path
         log(f"[render] vocal separation done -> {out.name} ({len(mono) / 44100:.1f}s)")
         return out
     except Exception as exc:  # noqa: BLE001 - never fail the render over the bed
-        log(f"[render] vocal separation failed ({type(exc).__name__}: {exc}); falling back to the original track as bed")
+        log(f"[render] vocal separation failed ({type(exc).__name__}: {exc}); rendering with dubbed voices only (no music bed)")
         return None
 
 
@@ -167,11 +167,17 @@ def build_audio(
     out_dir: Path,
     workdir: Path,
     shots: list[dict] | None = None,
+    info: dict | None = None,
 ) -> Path:
-    """Assemble the dub track on the new timeline: lines + (optional) music bed."""
+    """Assemble the dub track on the new timeline: lines + (optional) music bed.
+
+    `info` (optional dict) is filled with what actually went into the mix:
+    {"bed": "none"|"original"|"separated", "bed_requested": ..., "bed_fallback": bool}.
+    """
     sr = int(cfg.get("render.audio_sr", 48000))
     total_samples = int(round(total_new * sr))
     buf = np.zeros(total_samples + sr, dtype=np.float32)
+    dubbed_lines = 0
 
     for ln in lines:
         ap = ln.get("audio_path")
@@ -184,29 +190,50 @@ def build_audio(
         end = min(len(buf), pos + len(samples))
         if end > pos:
             buf[pos:end] += samples[: end - pos]
+            dubbed_lines += 1
 
     bed_mode = str(cfg.get("render.bed", "separated") or "none").strip().lower()
+    bed_used = "none"
+    bed_fallback = False
     if bed_mode in ("original", "demucs", "separated") and meta.get("has_audio") and total_new > 0:
         orig_total = float(meta.get("duration") or 0.0)
         bed_src: str | Path = input_path
         if bed_mode in ("demucs", "separated"):
             # music / SFX only: the original speech is separated out so it never plays under the dub
-            bed_src = _separate_bed(input_path, workdir, cfg) or input_path
-        gain = float(cfg.get("render.bed_volume", 0.30))
-        bed = decode_audio(bed_src, sr=sr)
-        placed = False
-        if shots:
-            try:
-                placed = _place_bed_per_shot(buf, bed, shots, sr, gain)
-            except Exception as exc:  # noqa: BLE001 - any ffmpeg hiccup -> global retime below
-                print(f"[render] per-shot bed retime failed ({type(exc).__name__}: {exc}); using a single global retime")
-                placed = False
-        if not placed:
-            rate = (orig_total / total_new) if orig_total > 0 else 1.0
-            af = f"atempo={rate:.6f}" if abs(rate - 1.0) > 1e-4 and 0.5 <= rate <= 2.0 else None
-            bed_g = decode_audio(bed_src, sr=sr, af=af)
-            m = min(len(buf), len(bed_g))
-            buf[:m] += bed_g[:m] * gain
+            sep = _separate_bed(input_path, workdir, cfg)
+            if sep is None:
+                # NEVER fall back to the original track here: that would play the original voices
+                # under the dub. Separation failed -> voices only (no music bed).
+                bed_fallback = True
+                bed_used = "none"
+                print("[render] WARNING: vocal separation failed - rendering WITHOUT a music bed "
+                      "(dubbed voices only; the original voices are never mixed under the dub)")
+                bed_src = None
+            else:
+                bed_src = sep
+                bed_used = "separated"
+        else:
+            bed_used = "original"
+        if bed_src is not None:
+            gain = float(cfg.get("render.bed_volume", 0.30))
+            bed = decode_audio(bed_src, sr=sr)
+            placed = False
+            if shots:
+                try:
+                    placed = _place_bed_per_shot(buf, bed, shots, sr, gain)
+                except Exception as exc:  # noqa: BLE001 - any ffmpeg hiccup -> global retime below
+                    print(f"[render] per-shot bed retime failed ({type(exc).__name__}: {exc}); using a single global retime")
+                    placed = False
+            if not placed:
+                rate = (orig_total / total_new) if orig_total > 0 else 1.0
+                af = f"atempo={rate:.6f}" if abs(rate - 1.0) > 1e-4 and 0.5 <= rate <= 2.0 else None
+                bed_g = decode_audio(bed_src, sr=sr, af=af)
+                m = min(len(buf), len(bed_g))
+                buf[:m] += bed_g[:m] * gain
+
+    if info is not None:
+        info.update({"bed": bed_used, "bed_requested": bed_mode, "bed_fallback": bed_fallback,
+                     "dubbed_lines": dubbed_lines})
 
     peak = float(np.max(np.abs(buf))) if buf.size else 1.0
     if peak > 1.0:
@@ -236,9 +263,19 @@ def run_render(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    lines = timeline.get("lines") or []
+    voiced = [ln for ln in lines if ln.get("audio_path")]
+    # Hard gate: a video with no dubbed line would carry only the original/music audio - never ship that.
+    if not voiced:
+        raise RuntimeError(
+            f"render: none of the {len(lines)} line(s) has synthesized speech - refusing to write a video "
+            "with only the original audio; see the [tts] / [translate] lines above"
+        )
+
     video = retime_video(input_path, timeline["shots"], meta, cfg, out_dir, workdir)
-    audio = build_audio(input_path, meta, timeline["lines"], float(timeline["total_new"]), cfg, out_dir, workdir,
-                        shots=timeline.get("shots"))
+    mix_info: dict = {}
+    audio = build_audio(input_path, meta, lines, float(timeline["total_new"]), cfg, out_dir, workdir,
+                        shots=timeline.get("shots"), info=mix_info)
 
     final = out_dir / "final.mp4"
     mux(video, audio, final)
@@ -283,12 +320,43 @@ def run_render(
         else:
             sub_info.update({"burned": False, "mode": "file"})
 
+    all_flags = [f for ln in lines for f in (ln.get("flags") or [])]
+    qa_warnings: list[str] = []
+    silent = len(lines) - len(voiced)
+    n_tr_failed = sum(1 for f in all_flags if str(f).endswith("translate_failed"))
+    n_tts_failed = sum(1 for f in all_flags if f == "tts_failed")
+    n_same = sum(1 for f in all_flags if f == "same_as_source")
+    if n_tr_failed:
+        qa_warnings.append(f"{n_tr_failed} line(s) kept the source-language text (translation failed)")
+    if n_same:
+        qa_warnings.append(f"{n_same} line(s) have a translation identical to the source text")
+    if n_tts_failed:
+        qa_warnings.append(f"{n_tts_failed} line(s) failed in TTS")
+    if silent:
+        qa_warnings.append(f"{silent} of {len(lines)} line(s) have no dubbed audio (silent gaps)")
+    if mix_info.get("bed_fallback"):
+        qa_warnings.append("vocal separation failed: the music bed was dropped (dubbed voices only)")
+    qa = {
+        "ok": not qa_warnings,
+        "lines": len(lines),
+        "dubbed_lines": len(voiced),
+        "silent_lines": silent,
+        "translate_failed": n_tr_failed,
+        "same_as_source": n_same,
+        "tts_failed": n_tts_failed,
+        "no_audio": sum(1 for f in all_flags if f == "no_audio"),
+        "dubbed_seconds": round(sum(float(ln.get("audio_dur") or 0.0) for ln in voiced), 2),
+        "bed": mix_info.get("bed", "none"),
+        "bed_requested": mix_info.get("bed_requested", str(cfg.get("render.bed", "separated"))),
+        "warnings": qa_warnings,
+    }
     report = {
         "summary": timeline.get("summary", {}),
         "total_orig": timeline.get("total_orig"),
         "total_new": timeline.get("total_new"),
         "final_duration": probe(final).get("duration"),
         "background": str(cfg.get("render.bed", "separated")),
+        "qa": qa,
         "subtitles": sub_info,
         "lines": [
             {

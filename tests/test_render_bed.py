@@ -164,15 +164,19 @@ class TestSeparateBed(unittest.TestCase):
         self.assertTrue(any("vocal separation failed" in ln and "CUDA out of memory" in ln for ln in logs))
         self.assertFalse((self.work / "bed_demucs.wav").exists())
 
-    def test_failed_separation_falls_back_to_original_bed(self):
-        # bed: separated, but the separator is unavailable -> the original track is used, audio still rendered
+    def test_failed_separation_drops_the_bed_instead_of_mixing_original_voices(self):
+        # bed: separated, but the separator is unavailable -> NO bed at all (dubbed voices only).
+        # Falling back to the original track here would play the original voices under the dub.
         cfg = Config({"render": {"bed": "separated", "bed_volume": 1.0, "audio_sr": 48000}})
         meta = {"has_audio": True, "duration": 2.0}
+        info: dict = {}
         with mock.patch.dict(sys.modules, {"torch": None}):
-            wav = render.build_audio(self.wav, meta, [], 2.0, cfg, self.work, self.work)
+            wav = render.build_audio(self.wav, meta, [], 2.0, cfg, self.work, self.work, info=info)
         y = decode_audio(wav, sr=48000)
         self.assertAlmostEqual(len(y) / 48000, 2.0, delta=0.05)
-        self.assertGreater(float(np.sqrt(np.mean(y[: 48000] ** 2))), 0.2)   # original tone is there
+        self.assertLess(float(np.sqrt(np.mean(y[: 48000] ** 2))), 1e-4)   # silence: original tone NOT mixed in
+        self.assertEqual(info["bed"], "none")
+        self.assertTrue(info["bed_fallback"])
 
 
 def _tone_input(path: Path, sr: int = 48000) -> None:

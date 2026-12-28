@@ -152,9 +152,20 @@ class Pipeline:
                 cfg = copy.deepcopy(self.cfg)
                 cfg.set("source_lang", detected)
                 self.log(f"[translate] using ASR-detected source language: {detected}")
+        src = str(cfg.get("source_lang", "") or "").strip().lower()
+        tgt = str(cfg.get("target_lang", "") or "").strip().lower()
+        if src and tgt and src == tgt:
+            raise RuntimeError(
+                f"source language and dub language are both '{tgt}' - there is nothing to translate. "
+                "Pick the real video language (or Auto) and a different dub language."
+            )
         out = translate.run_translate(load_json(self.art("segments")), cfg, self.art("translate"))
         flagged = sum(1 for ln in out if ln.get("flags"))
         self.log(f"[translate] {len(out)} line(s) -> {cfg.get('target_lang')}  ({flagged} flagged)")
+        if flagged:
+            for ln in out[:5]:
+                if ln.get("flags"):
+                    self.log(f"[translate] line {ln.get('id')} flags: {', '.join(ln['flags'])}")
 
     def _stage_tts(self) -> None:
         ex = load_json(self.art("extract"))
@@ -172,6 +183,13 @@ class Pipeline:
         out = tts.run_tts(lines, refs, self.cfg, self.workdir, self.art("tts"))
         done = sum(1 for ln in out if ln.get("audio_path"))
         self.log(f"[tts] synthesized {done}/{len(out)} line(s)")
+        if out and done == 0:
+            raise RuntimeError(
+                f"[tts] no speech was synthesized (0/{len(out)} line(s)) - see the [tts] errors above; "
+                "refusing to continue to an undubbed video"
+            )
+        if done < len(out):
+            self.log(f"[tts] WARNING: {len(out) - done} line(s) have no audio and will be silent in the dub")
 
     def _stage_align(self) -> None:
         ex = load_json(self.art("extract"))
@@ -213,3 +231,11 @@ class Pipeline:
             "[qa  ] lines={lines} pushed={pushed} stretched={stretched} needs_review={needs_review} "
             "shots_retimed={shots_retimed}".format(**summary)
         )
+        qa = out.get("report", {}).get("qa") or {}
+        if qa:
+            self.log(
+                "[qa  ] dubbed={dubbed_lines}/{lines} silent={silent_lines} "
+                "translate_failed={translate_failed} tts_failed={tts_failed} bed={bed}".format(**qa)
+            )
+            for w in qa.get("warnings") or []:
+                self.log(f"[qa  ] WARNING: {w}")

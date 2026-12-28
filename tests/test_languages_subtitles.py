@@ -29,6 +29,7 @@ from duborchestra.languages import (  # noqa: E402
 from duborchestra.stages import render as render_mod  # noqa: E402
 from duborchestra.stages import translate as tr_mod  # noqa: E402
 from duborchestra.stages import tts as tts_mod  # noqa: E402
+from duborchestra.utils import load_json, save_json  # noqa: E402
 from duborchestra.ui import app as ui_app  # noqa: E402
 
 
@@ -356,13 +357,197 @@ class TestEnglishSubtitlesTranslate(unittest.TestCase):
         self.assertIn("second pass", buf.getvalue())
 
 
+class _PlainOnlyTranslator:
+    """Hy-MT3-style model: ignores the JSON batch prompt, answers Hy-MT3's native plain prompt."""
+
+    def __init__(self, plain="नमस्ते दोस्त"):
+        self.prompts: list[str] = []
+        self.plain = plain
+
+    def chat(self, prompt: str) -> str:
+        self.prompts.append(prompt)
+        if "Segments JSON:" in prompt:
+            return "Here is the translation: नमस्ते"          # not a JSON array -> parse fails
+        return self.plain
+
+
+class TestTranslateRobustness(unittest.TestCase):
+    """Regression: the dub must never silently speak the source text with a cloned voice."""
+
+    def test_plain_text_fallback_when_model_does_not_answer_json(self):
+        fake = _PlainOnlyTranslator("नमस्ते दोस्त")
+        cfg = Config({"source_lang": "tr", "target_lang": "hi", "subtitles": {"language": "none"},
+                      "translate": {"backend": "llama_cpp"}})
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(tr_mod, "make_translator", lambda c: fake), \
+             contextlib.redirect_stdout(io.StringIO()):
+            out = tr_mod.run_translate(_tlines(), cfg, Path(d) / "06_translate.json")
+        self.assertEqual([ln["translation"] for ln in out], ["नमस्ते दोस्त", "नमस्ते दोस्त"])
+        self.assertEqual(out[0]["flags"], [])
+        plain_prompts = [p for p in fake.prompts if "Segments JSON:" not in p]
+        self.assertEqual(len(plain_prompts), 2)
+        self.assertIn("Translate the following text into Hindi.", plain_prompts[0])
+        self.assertIn("Merhaba", plain_prompts[0])
+
+    def test_main_translation_failure_raises_instead_of_dubbing_source_text(self):
+        class Broken:
+            def chat(self, prompt: str) -> str:
+                raise RuntimeError("llama_decode failed")
+
+        cfg = Config({"source_lang": "tr", "target_lang": "hi", "translate": {"backend": "llama_cpp"}})
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(tr_mod, "make_translator", lambda c: Broken()), \
+             contextlib.redirect_stdout(buf):
+            with self.assertRaises(RuntimeError) as cm:
+                tr_mod.run_translate(_tlines(), cfg, Path(d) / "06_translate.json")
+        self.assertIn("translation failed for 2/2 line(s)", str(cm.exception))
+        self.assertIn("refusing to dub untranslated text", str(cm.exception))
+        self.assertIn("[translate] line 0 failed", buf.getvalue())
+
+    def test_clean_reply_strips_fences_prefix_and_quotes(self):
+        self.assertEqual(tr_mod.clean_reply("```\nनमस्ते\n```"), "नमस्ते")
+        self.assertEqual(tr_mod.clean_reply('Translation: "नमस्ते"'), "नमस्ते")
+        self.assertEqual(tr_mod.clean_reply("  नमस्ते   दोस्त \n"), "नमस्ते दोस्त")
+
+    def test_translation_identical_to_source_is_flagged(self):
+        class Echo:
+            def chat(self, prompt: str) -> str:
+                return json.dumps([{"id": it["id"], "text": it["text"]} for it in _items_from(prompt)])
+
+        cfg = Config({"source_lang": "tr", "target_lang": "hi", "translate": {"backend": "llama_cpp"}})
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(tr_mod, "make_translator", lambda c: Echo()):
+            out = tr_mod.run_translate(_tlines(), cfg, Path(d) / "06_translate.json")
+        self.assertEqual([ln["flags"] for ln in out], [["same_as_source"], ["same_as_source"]])
+
+    def test_llama_chat_falls_back_to_plain_completion(self):
+        calls = {"chat": 0, "raw": 0}
+
+        class FakeLLM:
+            def create_chat_completion(self, **kw):
+                calls["chat"] += 1
+                raise RuntimeError("This model does not support chat completions")
+
+            def __call__(self, prompt, **kw):
+                calls["raw"] += 1
+                return {"choices": [{"text": " नमस्ते "}]}
+
+        t = object.__new__(tr_mod.LlamaCppTranslator)
+        t.cfg = Config({"translate": {"backend": "llama_cpp"}})
+        t.llm = FakeLLM()
+        t._raw = False
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(t.chat("prompt one"), " नमस्ते ")
+            self.assertEqual(t.chat("prompt two"), " नमस्ते ")
+        self.assertEqual(calls, {"chat": 1, "raw": 2})          # chat tried once, then plain forever
+        self.assertIn("plain text", buf.getvalue())
+
+    def test_llama_chat_prefers_chat_completion(self):
+        class FakeLLM:
+            def create_chat_completion(self, **kw):
+                return {"choices": [{"message": {"content": "नमस्ते"}}]}
+
+            def __call__(self, prompt, **kw):
+                raise AssertionError("plain completion used although chat works")
+
+        t = object.__new__(tr_mod.LlamaCppTranslator)
+        t.cfg = Config({"translate": {"backend": "llama_cpp"}})
+        t.llm = FakeLLM()
+        t._raw = False
+        self.assertEqual(t.chat("x"), "नमस्ते")
+
+
+class TestPipelineGates(unittest.TestCase):
+    """Fail-closed gates: a job must stop loudly instead of shipping an undubbed video."""
+
+    def _pipe(self, d, cfg):
+        from duborchestra import pipeline as pl
+        p = object.__new__(pl.Pipeline)
+        p.cfg = cfg
+        p.workdir = Path(d)
+        p.log = lambda m: None
+        p.speaker_bank = None
+        return p
+
+    def test_same_source_and_target_language_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pipe(d, Config({"source_lang": "hi", "target_lang": "hi"}))
+            with self.assertRaises(RuntimeError) as cm:
+                p._stage_translate()
+        self.assertIn("nothing to translate", str(cm.exception))
+
+    def test_tts_stage_refuses_zero_synthesized_lines(self):
+        from duborchestra import pipeline as pl
+        with tempfile.TemporaryDirectory() as d:
+            wd = Path(d)
+            save_json(wd / "01_extract.json", {"input": "x.mp4", "meta": {"duration": 1.0}, "source_wav": "s.wav"})
+            save_json(wd / "04_diarize.json", {"turns": []})
+            save_json(wd / "06_translate.json", [{
+                "id": 0, "speaker": "S0", "start": 0.0, "end": 1.0, "text": "Merhaba",
+                "translation": "नमस्ते", "flags": ["tts_failed"],
+            }])
+            p = self._pipe(d, Config({"target_lang": "hi", "tts": {"backend": "voxcpm"}}))
+            fake_out = [{
+                "id": 0, "speaker": "S0", "start": 0.0, "end": 1.0, "text": "Merhaba",
+                "translation": "नमस्ते", "flags": ["tts_failed"],
+            }]
+            with mock.patch.object(pl.tts, "build_refs", lambda *a, **k: {}), \
+                 mock.patch.object(pl.tts, "run_tts", lambda *a, **k: fake_out):
+                with self.assertRaises(RuntimeError) as cm:
+                    p._stage_tts()
+        self.assertIn("no speech was synthesized", str(cm.exception))
+
+    def test_render_refuses_a_timeline_without_dubbed_audio(self):
+        tl = _timeline()
+        for ln in tl["lines"]:
+            ln.pop("audio_path", None)
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(RuntimeError) as cm:
+                render_mod.run_render("in.mp4", {"width": 1920, "height": 1080}, tl,
+                                      Config({"render": {"bed": "none"}}), Path(d) / "out", Path(d))
+        self.assertIn("refusing to write a video", str(cm.exception))
+
+    def test_render_report_carries_qa_summary(self):
+        tl = _timeline()
+        tl["lines"][1]["flags"] = ["tts_failed"]
+        tl["lines"][1].pop("audio_path")
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+
+            def fake_audio(*a, **k):
+                info = k.get("info")
+                if info is not None:
+                    info.update({"bed": "separated", "bed_requested": "separated", "bed_fallback": False,
+                                 "dubbed_lines": 1})
+                return d / "a.wav"
+
+            with mock.patch.object(render_mod, "retime_video", lambda *a, **k: d / "v.mp4"), \
+                 mock.patch.object(render_mod, "build_audio", fake_audio), \
+                 mock.patch.object(render_mod, "mux", lambda v, a, f: Path(f).write_bytes(b"m")), \
+                 mock.patch.object(render_mod, "probe", lambda p: {"duration": 4.0}):
+                out = render_mod.run_render("in.mp4", {"width": 1920, "height": 1080}, tl,
+                                            Config({"subtitles": {"language": "none"}, "render": {"bed": "separated"}}),
+                                            d / "out", d)
+            qa = json.loads((d / "out" / "timing_report.json").read_text(encoding="utf-8"))["qa"]
+        self.assertEqual(qa["lines"], 2)
+        self.assertEqual(qa["dubbed_lines"], 1)
+        self.assertEqual(qa["silent_lines"], 1)
+        self.assertEqual(qa["tts_failed"], 1)
+        self.assertEqual(qa["bed"], "separated")
+        self.assertFalse(qa["ok"])
+        self.assertTrue(any("silent gaps" in w for w in qa["warnings"]))
+        self.assertEqual(out["report"]["qa"], qa)
+
+
 # --------------------------------------------------------------------------- subtitles + render modes
 def _timeline():
     lines = [
         {"id": 0, "speaker": "S0", "start": 0.0, "end": 2.0, "new_start": 0.0, "new_end": 2.0,
-         "text": "Merhaba", "translation": "नमस्ते", "translation_en": "Hello", "flags": []},
+         "text": "Merhaba", "translation": "नमस्ते", "translation_en": "Hello", "flags": [],
+         "audio_path": "line_0000.wav", "audio_dur": 2.0},
         {"id": 1, "speaker": "S1", "start": 2.0, "end": 4.0, "new_start": 2.0, "new_end": 4.0,
-         "text": "Nasilsin", "translation": "कैसे हो", "translation_en": "How are you", "flags": []},
+         "text": "Nasilsin", "translation": "कैसे हो", "translation_en": "How are you", "flags": [],
+         "audio_path": "line_0001.wav", "audio_dur": 2.0},
     ]
     return {"lines": lines, "shots": [{"start": 0.0, "end": 4.0, "speed": 1.0}], "total_orig": 4.0,
             "total_new": 4.0, "summary": {"lines": 2, "needs_review": 0}}

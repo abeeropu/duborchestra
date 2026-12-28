@@ -60,6 +60,28 @@ def build_prompt(batch: list[dict], cfg) -> str:
     return "\n".join(rules) + "\n\nSegments JSON:\n" + json.dumps(items, ensure_ascii=False)
 
 
+def build_line_prompt(text: str, cfg) -> str:
+    """Hy-MT3's native single-segment instruction (the model replies with the plain translated text).
+
+    Hy-MT3 is a translation-specialised model trained on this instruction format, not on JSON output,
+    so this is the fallback whenever the JSON batch prompt is not answered with a parseable array.
+    """
+    tgt = lang_name(cfg.get("target_lang", "hi"))
+    return ("Translate the following text into " + tgt + ". Note that you should only output the "
+            "translated result without any additional explanation:\n\n" + str(text))
+
+
+def clean_reply(text: str) -> str:
+    """Plain-text translation from the model: strip code fences / 'Translation:' / wrapping quotes."""
+    t = (text or "").strip()
+    t = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", t, flags=re.S).strip()
+    if t.lower().startswith("translation:"):
+        t = t.split(":", 1)[1].strip()
+    if len(t) >= 2 and t[0] in "\"'\u201c\u2018" and t[-1] in "\"'\u201d\u2019":
+        t = t[1:-1].strip()
+    return " ".join(t.split())
+
+
 def parse_json_array(text: str) -> list[dict]:
     text = (text or "").strip()
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S)
@@ -82,6 +104,7 @@ class LlamaCppTranslator:
         from llama_cpp import Llama
 
         self.cfg = cfg
+        self._raw = False                         # True once chat completions proved unusable -> plain prompt
         kw = dict(
             n_ctx=int(cfg.get("translate.n_ctx", 8192)),
             n_gpu_layers=int(cfg.get("translate.n_gpu_layers", -1)),
@@ -99,15 +122,23 @@ class LlamaCppTranslator:
 
     def chat(self, prompt: str) -> str:
         c = self.cfg
-        res = self.llm.create_chat_completion(
-            messages=[{"role": "user", "content": prompt}],
+        params = dict(
             temperature=float(c.get("translate.temperature", 0.3)),
             top_p=float(c.get("translate.top_p", 0.6)),
             top_k=int(c.get("translate.top_k", 20)),
             repeat_penalty=float(c.get("translate.repeat_penalty", 1.05)),
             max_tokens=2048,
         )
-        return res["choices"][0]["message"]["content"]
+        if not self._raw:
+            try:
+                res = self.llm.create_chat_completion(messages=[{"role": "user", "content": prompt}], **params)
+                return res["choices"][0]["message"]["content"]
+            except Exception as exc:  # noqa: BLE001 - e.g. the GGUF has no chat template for llama-cpp-python
+                print(f"[translate] chat completion unavailable ({type(exc).__name__}: {exc}); "
+                      "sending the prompt as plain text instead")
+                self._raw = True
+        res = self.llm(prompt, **params)
+        return res["choices"][0]["text"]
 
 
 class LlamaServerTranslator:
@@ -165,17 +196,26 @@ def _items_from_output(text: str) -> list[tuple[int, str]]:
     return out
 
 
-def _translate_into(translator, lines: list[dict], cfg, key: str = "translation", flag_prefix: str = "") -> None:
-    """Translate `lines` with `cfg`'s source/target language into lines[i][key] (in place)."""
+def _translate_into(translator, lines: list[dict], cfg, key: str = "translation", flag_prefix: str = "",
+                    strict: bool = False) -> None:
+    """Translate `lines` with `cfg`'s source/target language into lines[i][key] (in place).
+
+    Order per batch: JSON array prompt -> JSON single-line retry -> Hy-MT3's native plain-text prompt.
+    A line that still fails is flagged; with `strict=True` (the dub pass) that is a hard error - the dub
+    must never silently speak the untranslated source text with a cloned voice.
+    """
     batch_size = max(1, int(cfg.get("translate.batch_size", 8)))
+    failed: list[tuple[int, str]] = []
     for i in range(0, len(lines), batch_size):
         batch = lines[i:i + batch_size]
         got: dict[int, str] = {}
+        reason = ""
         try:
             for item_id, item_text in _items_from_output(translator.chat(build_prompt(batch, cfg))):
                 got[item_id] = item_text
         except Exception as exc:  # noqa: BLE001 - retried per line below
-            print(f"[translate] batch {i // batch_size} failed ({exc}); retrying per line")
+            reason = f"{type(exc).__name__}: {exc}"
+            print(f"[translate] batch {i // batch_size} failed ({reason}); retrying per line")
 
         for ln in batch:
             text = got.get(int(ln["id"]), "")
@@ -184,14 +224,29 @@ def _translate_into(translator, lines: list[dict], cfg, key: str = "translation"
                     for item_id, item_text in _items_from_output(translator.chat(build_prompt([ln], cfg))):
                         if item_id == int(ln["id"]):
                             text = item_text
-                except Exception:  # noqa: BLE001
-                    text = ""
+                except Exception as exc:  # noqa: BLE001
+                    reason = f"{type(exc).__name__}: {exc}"
             if not text:
+                try:                                   # plain prompt: no JSON, no chat wrapper
+                    text = clean_reply(translator.chat(build_line_prompt(ln["text"], cfg)))
+                except Exception as exc:  # noqa: BLE001
+                    reason = f"{type(exc).__name__}: {exc}"
+            if not text:
+                print(f"[translate] line {ln['id']} failed: {reason or 'empty reply'}")
+                failed.append((int(ln["id"]), reason or "empty reply"))
                 text = ln["text"]
                 ln["flags"].append(f"{flag_prefix}translate_failed")
             ln[key] = text
             if not flag_prefix and len(text) > ln["max_chars"] * 1.35:
                 ln["flags"].append("over_budget")
+            if not flag_prefix and text.strip().casefold() == str(ln["text"]).strip().casefold():
+                ln["flags"].append("same_as_source")     # translated text equals the source line: suspicious
+    if failed and strict:
+        ids = ", ".join(str(i) for i, _ in failed[:8]) + ("..." if len(failed) > 8 else "")
+        raise RuntimeError(
+            f"translation failed for {len(failed)}/{len(lines)} line(s) (ids {ids}): {failed[0][1]} - "
+            "refusing to dub untranslated text; see the [translate] lines above"
+        )
 
 
 def run_translate(lines: list[dict], cfg, out_path: str | Path) -> list[dict]:
@@ -209,7 +264,7 @@ def run_translate(lines: list[dict], cfg, out_path: str | Path) -> list[dict]:
         return lines
 
     translator = make_translator(cfg)
-    _translate_into(translator, lines, cfg, "translation")
+    _translate_into(translator, lines, cfg, "translation", strict=True)
 
     # English subtitles: the dub translation is the dub language, so English needs its own pass.
     if wants_english_subtitles(cfg):
