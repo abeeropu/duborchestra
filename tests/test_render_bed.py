@@ -267,6 +267,41 @@ class TestRetimeVideo(unittest.TestCase):
                 out = render.retime_video(src, shots, {"fps": 25}, Config({}), d / f"out_{speed}", d)
                 self.assertAlmostEqual(probe(out)["duration"], want, delta=0.15)
 
+    def test_video_is_stretched_to_follow_the_dub_timeline_end_to_end(self):
+        # The video bends to the voice: when dub lines overflow their slots the timeline grows and
+        # the reel itself gets slower/longer (a 36 s reel may become 40 s). Lock the whole
+        # solve -> retime -> mix -> mux path: final.mp4 must be as long as the dub timeline, not
+        # the source duration (the Kaggle run had 36.47 s video vs 42.95 s dub audio).
+        import subprocess
+        from duborchestra.stages.align import solve_timeline
+        from duborchestra.utils import bin_path, mux, probe
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            src = d / "in.mp4"
+            subprocess.run([bin_path("ffmpeg"), "-y", "-v", "error", "-f", "lavfi",
+                            "-i", "testsrc=size=160x120:rate=25:duration=4", "-c:v", "libx264",
+                            "-pix_fmt", "yuv420p", str(src)], check=True, capture_output=True)
+            meta = probe(src)
+            cfg = Config({"render": {"bed": "none"}, "subtitles": {"burn": False}})
+            sr = 24000
+            lines = []
+            for i in range(4):
+                dur = 1.6
+                wav = d / f"line_{i}.wav"
+                write_wav((0.3 * np.sin(2 * np.pi * 220 * np.arange(int(sr * dur)) / sr)).astype(np.float32), sr, wav)
+                lines.append({"id": i, "speaker": "S0", "start": i * 1.0 + 0.05, "end": i * 1.0 + 0.55,
+                              "text": "x", "translation": "x", "audio_path": str(wav), "audio_dur": dur})
+            timeline = solve_timeline(lines, [{"start": 0.0, "end": meta["duration"]}], cfg.get("timing"))
+            self.assertGreater(timeline["total_new"], timeline["total_orig"] * 1.1)   # >10% longer
+            self.assertLess(timeline["shots"][0]["speed"], 1.0)                     # reel slowed down
+            out = d / "render"
+            video = render.retime_video(src, timeline["shots"], meta, cfg, out, d)
+            audio = render.build_audio(src, meta, timeline["lines"], float(timeline["total_new"]),
+                                       cfg, out, d, shots=timeline["shots"])
+            final = out / "final.mp4"
+            mux(video, audio, final)
+            self.assertAlmostEqual(probe(final)["duration"], timeline["total_new"], delta=0.2)
+
 
 def _tone_input(path: Path, sr: int = 48000) -> None:
     """4 s mono: 0-2 s 440 Hz @ 0.5, 2-4 s 440 Hz @ 0.15 (amplitude marks the shot)."""
