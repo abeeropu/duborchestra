@@ -534,6 +534,9 @@ def main(argv=None, log=print) -> int:
     res = provision(cfg, log=log)
     s = res["summary"]
     log(f"[setup] plan: {res['profile']}")
+    if kind == "kaggle" and "no GPU" in str(res["profile"]):
+        log("[setup] tip: this Kaggle session has no GPU - open the right sidebar (Session options) -> "
+            "Accelerator -> GPU T4 x2, restart the session and run the cell again (much faster)")
     if s.get("installed"):
         log(f"[setup] installed: {', '.join(s['installed'])}")
     if s.get("failed"):

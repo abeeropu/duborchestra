@@ -269,6 +269,61 @@ class TestAutoDetect(unittest.TestCase):
             self.assertEqual(logs, ["[1/9] skip extract (cached)"])
 
 
+class TestAsrAudioLoading(unittest.TestCase):
+    """faster-whisper must receive pre-decoded samples, never its own PyAV decoder (breaks on PyAV 19)."""
+
+    def _run(self, decoded=None, boom=False):
+        from duborchestra.stages import asr
+        seen = {}
+
+        class FakeModel:
+            def __init__(self, *a, **kw):
+                pass
+
+            def transcribe(self, audio, **kw):
+                seen["audio"] = audio
+                seen["kw"] = kw
+                seg = types.SimpleNamespace(start=0.0, end=1.2, text=" merhaba", words=[
+                    types.SimpleNamespace(start=0.0, end=0.6, word=" merhaba")])
+                info = types.SimpleNamespace(language="tr", language_probability=0.98, duration=1.2)
+                return iter([seg]), info
+
+        def fake_decode(path, sr=16000):
+            if boom:
+                raise RuntimeError("ffmpeg missing")
+            return decoded
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out = Path(tmp.name) / "03_asr.json"
+        with mock.patch.dict(sys.modules, {"faster_whisper": types.SimpleNamespace(WhisperModel=FakeModel)}), \
+                mock.patch.object(asr, "decode_audio", fake_decode):
+            data = asr.run_asr(Path(tmp.name) / "source_16k.wav", Config(), out)
+        return seen, data, out
+
+    def test_passes_decoded_samples_not_the_path(self):
+        import numpy as np
+        samples = np.linspace(-0.5, 0.5, 32000, dtype=np.float32)
+        seen, data, out = self._run(decoded=samples)
+        self.assertIsInstance(seen["audio"], np.ndarray)
+        self.assertEqual(seen["audio"].dtype, np.float32)
+        self.assertEqual(seen["audio"].shape, (32000,))
+        self.assertIsNone(seen["kw"]["language"])              # auto-detect
+        self.assertTrue(seen["kw"]["word_timestamps"])
+        self.assertEqual(data["language"], "tr")
+        self.assertEqual(data["segments"][0]["text"], "merhaba")
+        self.assertEqual(data["segments"][0]["words"][0]["word"], " merhaba")
+        self.assertTrue(out.exists())
+
+    def test_falls_back_to_path_when_decode_fails_or_is_empty(self):
+        import numpy as np
+        seen, _, _ = self._run(boom=True)
+        self.assertIsInstance(seen["audio"], str)
+        self.assertTrue(seen["audio"].endswith("source_16k.wav"))
+        seen, _, _ = self._run(decoded=np.zeros(0, dtype=np.float32))
+        self.assertIsInstance(seen["audio"], str)
+
+
 class TestSubtitles(unittest.TestCase):
     def test_ass_color_bgr(self):
         from duborchestra.utils.ass import ass_color

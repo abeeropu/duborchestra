@@ -527,6 +527,34 @@ class TestBootstrapMain(unittest.TestCase):
                 m.stop()
         return rc, calls, logs
 
+    def test_kaggle_cpu_session_gets_gpu_tip(self):
+        profile = "device=cpu [no GPU] | asr=cpu/int8 | tts=edge"
+        patches = [
+            mock.patch.object(bootstrap, "load_cloud_secrets", lambda log=None: None),
+            mock.patch.object(bootstrap, "ensure_ffmpeg", lambda home, log=None: None),
+            mock.patch.object(bootstrap, "provision", lambda cfg, log=None: {"summary": {}, "profile": profile}),
+            mock.patch.object(bootstrap.preflight, "heal", lambda *a, **kw: (True, "")),
+            mock.patch.object(bootstrap, "install_shim", lambda home, log=None: None),
+            mock.patch.object(bootstrap.cli, "main", lambda args: 0),
+        ]
+        for m in patches:
+            m.start()
+        try:
+            logs: list[str] = []
+            with mock.patch.dict(os.environ, {"KAGGLE_KERNEL_RUN_TYPE": "Interactive",
+                                              "DUBORCHESTRA_HOME": str(self.base / "h")}, clear=True):
+                rc = bootstrap.main(["doctor"], log=logs.append)
+            self.assertEqual(rc, 0)
+            self.assertTrue(any("GPU T4 x2" in ln for ln in logs))
+            logs = []
+            with mock.patch.dict(os.environ, {"DUBORCHESTRA_HOME": str(self.base / "h")}, clear=True):
+                rc = bootstrap.main(["doctor"], log=logs.append)
+            self.assertEqual(rc, 0)
+            self.assertFalse(any("GPU T4 x2" in ln for ln in logs))     # local machine: no Kaggle tip
+        finally:
+            for m in reversed(patches):
+                m.stop()
+
     def test_kaggle_no_args_opens_ui_with_cloud_workdir(self):
         rc, calls, logs = self._run_main([], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive"})
         self.assertEqual(rc, 0)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..utils import save_json
+from ..utils import decode_audio, save_json
 
 
 def _load_model(cfg):
@@ -34,11 +34,29 @@ def resolve_language(cfg) -> str | None:
     return None if src in AUTO_LANGS else src
 
 
+def load_audio(wav_path: str | Path):
+    """Return the wav as float32 16 kHz mono samples decoded by ffmpeg (never by faster-whisper's PyAV path).
+
+    faster-whisper 1.2 decodes non-array inputs through PyAV: `av.open(..., metadata_errors="ignore")`.
+    PyAV 19.0 dropped that argument -> `TypeError: open() got an unexpected keyword argument
+    'metadata_errors'` on fresh installs (Kaggle, Python 3.13). Handing transcribe() a numpy array
+    skips faster-whisper's decoder completely; if ffmpeg cannot read the file we fall back to the path.
+    """
+    try:
+        samples = decode_audio(wav_path, sr=16000)
+        if samples.size:
+            return samples
+    except Exception as exc:  # noqa: BLE001 - fall back to faster-whisper's own decoder
+        print(f"[asr] ffmpeg pre-decode failed ({exc}); letting faster-whisper read the file")
+    return str(wav_path)
+
+
 def run_asr(wav_path: str | Path, cfg, out_path: str | Path) -> dict:
     model = _load_model(cfg)
     language = resolve_language(cfg)  # None -> faster-whisper auto-detects
+    audio = load_audio(wav_path)
     segments, info = model.transcribe(
-        str(wav_path),
+        audio,
         language=language,
         beam_size=int(cfg.get("asr.beam_size", 5)),
         vad_filter=bool(cfg.get("asr.vad_filter", True)),
