@@ -91,6 +91,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("stages", help="list pipeline stages")
     sub.add_parser("langs", help="show language coverage")
+    sub.add_parser("models", help="list the model registry with licenses (permissive vs non-commercial / student mode)")
     return p
 
 
@@ -295,6 +296,13 @@ def main(argv: list[str] | None = None) -> int:
         if extra:
             print("draft-voice dub languages (no clone):", ", ".join(f"{k}={v}" for k, v in extra.items()))
         print(f"whisper source languages ({len(WHISPER_LANGS)}):", " ".join(WHISPER_LANGS))
+        return 0
+
+    if args.cmd == "models":
+        from .registry import table
+        for line in table(Config()):
+            print(line)
+        print("set models.license: any in config.yaml (student mode) to allow the non-commercial entries")
         return 0
 
     cfg = _load_cfg(args)

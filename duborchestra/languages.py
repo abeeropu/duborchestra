@@ -71,6 +71,34 @@ def clone_supported(code: str) -> bool:
     return str(code or "").strip().lower() in VOXCPM2_LANGS
 
 
+# Coqui XTTS-v2 (CPML, non-commercial): 17 clone languages, our code -> XTTS language code.
+# Used in student mode (`models.license: any`) for small GPUs / CPU where VoxCPM2 does not fit.
+XTTS_LANGS: dict[str, str] = {
+    "ar": "ar", "cs": "cs", "de": "de", "en": "en", "es": "es", "fr": "fr", "hi": "hi", "hu": "hu",
+    "it": "it", "ja": "ja", "ko": "ko", "nl": "nl", "pl": "pl", "pt": "pt", "ru": "ru", "tr": "tr",
+    "zh": "zh-cn",
+}
+
+# Meta MMS-TTS (CC-BY-NC 4.0): one small VITS model per language, no cloning. Student mode uses it as
+# the open, fully-local draft voice for the clone-less dub targets (Urdu, Bengali) instead of Edge.
+MMS_TTS_REPOS: dict[str, str] = {
+    "ur": "facebook/mms-tts-urd-script_arabic",
+    "bn": "facebook/mms-tts-ben",
+    "hi": "facebook/mms-tts-hin",
+    "tr": "facebook/mms-tts-tur",
+}
+
+
+def xtts_supported(code: str) -> bool:
+    """True if XTTS-v2 (non-commercial student-mode clone) covers this dub language."""
+    return str(code or "").strip().lower() in XTTS_LANGS
+
+
+def mms_supported(code: str) -> bool:
+    """True if a built-in MMS-TTS draft voice exists for this dub language."""
+    return str(code or "").strip().lower() in MMS_TTS_REPOS
+
+
 def dub_label(code: str) -> str:
     """Dropdown label: 'hi - Hindi', or 'ur - Urdu (draft voice, no clone)' for draft-only languages."""
     c = str(code or "").strip().lower()

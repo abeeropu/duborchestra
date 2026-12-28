@@ -6,6 +6,10 @@ target_lang: hi            # ISO 639-1 target language (Hy-MT3 + VoxCPM2)
 device: auto               # auto | cuda | xpu | mps | cpu  (auto = chosen from the detected hardware)
 workdir: work
 
+models:
+  license: permissive        # permissive = MIT / Apache-2.0 weights only | any = student mode: also open
+                             # non-commercial weights (XTTS-v2 CPML, MMS-TTS CC-BY-NC); see `duborchestra models`
+
 hardware:
   min_vram_asr_fp16_gb: 4.0  # below this VRAM, GPU ASR uses int8_float16
   min_vram_diarize_gb: 3.0   # below this memory, diarization stays on CPU
@@ -76,9 +80,11 @@ translate:
   budget_tolerance: 0.08    # allow +8% over the duration budget
   glossary: {}              # e.g. {"Kanal": "Kanal", "Beşiktaş": "बेसिक्टाश"}
   keep_latin: "proper nouns, brand names, English tech terms"
+  context_lines: 1          # neighbouring source lines given to the prompt as meaning-only context (0 = off)
+  speaker_genders: {}       # optional, e.g. {S0: female, S1: male}: correct grammatical gender per speaker
 
 tts:
-  backend: auto             # auto -> voxcpm on the GPU (>= 7.5 GB) | chatterbox on 5-7.5 GB cards | voxcpm in RAM | edge; voxcpm | chatterbox | edge
+  backend: auto             # auto -> voxcpm on the GPU (>= 7.5 GB) | chatterbox on 5-7.5 GB cards | voxcpm in RAM | xtts (student mode: small GPU / CPU) | mms (student mode: ur/bn, local) | edge; voxcpm | chatterbox | xtts | mms | edge
   device: auto              # auto -> GPU for the clone; "cpu" -> force the clone into system RAM (slow, keeps the voice)
   cpu_clone: true           # GPU below min_vram_clone_gb but RAM >= min_ram_clone_gb -> clone on CPU instead of edge draft
   fallback_to_edge: true    # if the clone cannot start on the GPU or on the CPU, drop back to edge draft
@@ -92,6 +98,9 @@ tts:
   ref_min_seconds: 8        # auto-extracted speaker reference clip window
   ref_max_seconds: 20
   clean_refs: true          # cut voice-reference clips from Demucs-isolated speech (cleaner clone) when available
+  denoise_refs: auto        # auto = DeepFilterNet3-denoise the clean reference clips when installed | true (auto-install) | off
+  xtts_model: tts_models/multilingual/multi-dataset/xtts_v2   # tts.backend: xtts (CPML, non-commercial; student mode)
+  mms_model: null           # tts.backend: mms (CC-BY-NC; student mode); null -> facebook/mms-tts-* for the target language
   edge_voices: ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"]   # fallback when the target has no built-in locale map
   edge_voices_by_lang: {}   # optional overrides, e.g. {ur: ["ur-PK-UzmaNeural", "ur-PK-AsadNeural"]} (female, male)
 
@@ -114,6 +123,8 @@ render:
   preset: fast
   bed: separated            # separated (Demucs vocal separation: music/SFX only) | original | demucs | none
   bed_model: auto           # auto -> htdemucs_ft on a CUDA GPU, htdemucs on CPU; or a Demucs model name
+  bed_separator: demucs     # demucs | roformer (Mel-Band RoFormer via audio-separator, vocals SDR ~12.9 vs ~8.4) | auto (roformer when installed)
+  roformer_model: model_mel_band_roformer_ep_317_sdr_12.9755.ckpt   # audio-separator model filename for bed_separator: roformer
   bed_device: auto          # auto | cpu | cuda (Demucs)
   bed_volume: 0.45          # music bed gain under the dub
   duck_db: 6.0              # sidechain ducking: the bed dips this many dB under each dub line (0 = off)
@@ -125,7 +136,8 @@ render:
 
 lipsync:
   enabled: false            # re-render the speaker's mouth to the dub audio (off by default; needs a real GPU)
-  command: []               # argv template of your local tool; placeholders {video} {audio} {out} {workdir}
+  command: []               # argv template of your local tool; placeholders {video} {audio} {out} {workdir} {plan}
+                            # {plan} = lipsync_plan.json (shots + dub lines with speaker and new timings)
                             # e.g. ["python", "MuseTalk/scripts/inference.py", "--video", "{video}", "--audio", "{audio}", "--out", "{out}"]
                             # the tool must write the lip-synced mp4 to {out}; failures never fail the job
   timeout: 3600             # seconds before the lip-sync tool is abandoned (the plain video is kept)

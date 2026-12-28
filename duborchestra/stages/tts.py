@@ -14,7 +14,8 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from ..languages import EDGE_VOICES, clone_supported
+from ..languages import (EDGE_VOICES, MMS_TTS_REPOS, XTTS_LANGS, clone_supported, mms_supported,
+                         xtts_supported)
 from ..utils import audio_duration, cut_audio, input_stamp, load_json, save_json
 
 
@@ -51,17 +52,18 @@ def pick_refs(turns: list[dict], lines: list[dict], cfg) -> dict:
 
 
 def _clean_voice_source(audio_src: str | Path, workdir: Path, cfg) -> str | Path:
-    """Audio for the voice-reference clips: Demucs-isolated speech when available, else the raw mix.
+    """Audio for the voice-reference clips: isolated speech when available, else the raw mix.
 
     A reference cut from the raw mix carries the music / room noise, and the clone picks that up.
     The isolated vocal stem (the same Demucs run the render stage reuses from this workdir) gives
-    the cloner a clean voice. Purely an improvement: any failure falls back to the original mix.
+    the cloner a clean voice, and `tts.denoise_refs` runs DeepFilterNet3 over it when installed.
+    Purely an improvement: any failure falls back to the previous source.
     """
     if not bool(cfg.get("tts.clean_refs", True)):
         return audio_src
     backend = str(cfg.get("tts.backend", "auto") or "auto").strip().lower()
     target = str(cfg.get("target_lang", "hi") or "hi").strip().lower()
-    if backend not in ("voxcpm", "auto") or not clone_supported(target):
+    if backend not in ("voxcpm", "chatterbox", "xtts", "auto") or not (clone_supported(target) or xtts_supported(target)):
         return audio_src                     # draft voices do not use reference clips
     try:
         from . import render as render_mod
@@ -71,9 +73,27 @@ def _clean_voice_source(audio_src: str | Path, workdir: Path, cfg) -> str | Path
         return audio_src
     voc = (stems or {}).get("vocals")
     if voc:
-        print("[tts] voice-reference clips cut from the Demucs-isolated speech (cleaner clone reference)", flush=True)
-        return voc
+        print("[tts] voice-reference clips cut from the isolated speech (cleaner clone reference)", flush=True)
+        return _denoise_refs(voc, workdir, cfg)
     return audio_src
+
+
+def _denoise_refs(voc: str | Path, workdir: Path, cfg) -> str | Path:
+    """DeepFilterNet3-denoise the clean reference audio (tts.denoise_refs: auto | true | off)."""
+    mode = str(cfg.get("tts.denoise_refs", "auto") or "auto").strip().lower()
+    if mode in ("off", "false", "0", "no", "none"):
+        return voc
+    try:
+        from ..utils import denoise as denoise_mod
+    except Exception:  # noqa: BLE001
+        return voc
+    if mode == "auto" and not denoise_mod.available():
+        return voc
+    out = denoise_mod.denoise_wav(voc, Path(workdir) / "vocals_denoised.wav")
+    if out:
+        print("[tts] voice-reference clips denoised (DeepFilterNet3)", flush=True)
+        return out
+    return voc
 
 
 def build_refs(turns: list[dict], lines: list[dict], cfg, workdir: Path, audio_src: str | Path) -> dict:
@@ -297,6 +317,94 @@ class ChatterboxBackend:
         sf.write(str(out_path), arr, self.sr)
 
 
+class XttsBackend:
+    """Coqui XTTS-v2 (CPML, non-commercial): the small-GPU / CPU voice clone for student mode.
+
+    17 languages incl. Hindi, Turkish and Arabic, zero-shot from a ~6 s clip, 24 kHz, ~1.9 GB weights.
+    Needs the maintained fork `coqui-tts` (pip, import name TTS) and the CPML accepted on the model
+    card. `models.license: any` is required for the auto plan to pick it; CPML forbids paid use.
+    """
+
+    def __init__(self, cfg):
+        import torch
+        from TTS.api import TTS
+
+        self.cfg = cfg
+        dev = str(cfg.get("tts.device", "auto") or "auto").strip().lower()
+        if dev in ("", "auto"):
+            dev = str(cfg.get("device", "cpu") or "cpu").strip().lower()
+        if dev.startswith("cuda") and torch.cuda.is_available():
+            self.device = "cuda"
+        elif dev == "mps":
+            self.device = "mps"
+        else:
+            self.device = "cpu"
+        model = str(cfg.get("tts.xtts_model", "tts_models/multilingual/multi-dataset/xtts_v2"))
+        self.tts = TTS(model)
+        try:
+            self.tts.to(self.device)
+        except Exception:  # noqa: BLE001 - older builds keep the model on CPU, still works
+            pass
+        self.sr = 24000
+
+    def synth(self, text: str, out_path: Path, ref: dict | None = None) -> None:
+        target = str(self.cfg.get("target_lang", "hi") or "hi").strip().lower()
+        lang = XTTS_LANGS.get(target, target)
+        kw = dict(text=text, language=lang, file_path=str(out_path))
+        if ref and ref.get("audio"):
+            kw["speaker_wav"] = ref["audio"]
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        self.tts.tts_to_file(**kw)
+
+
+class MmsBackend:
+    """Meta MMS-TTS (CC-BY-NC 4.0): open draft voice for languages without a clone (Urdu, Bengali).
+
+    One small VITS model per language (facebook/mms-tts-<code>), CPU-friendly, single voice, no
+    cloning. In student mode it replaces the proprietary Edge cloud voice, so the job stays local.
+    """
+
+    def __init__(self, cfg):
+        from transformers import AutoTokenizer, VitsModel
+
+        self.cfg = cfg
+        target = str(cfg.get("target_lang", "hi") or "hi").strip().lower()
+        repo = str(cfg.get("tts.mms_model") or MMS_TTS_REPOS.get(target) or "")
+        if not repo:
+            raise ValueError(f"no MMS-TTS model for language '{target}'")
+        self.device = "cpu"
+        self.tokenizer = AutoTokenizer.from_pretrained(repo)
+        self.model = VitsModel.from_pretrained(repo).to(self.device).eval()
+        cfg_obj = getattr(self.model, "config", None)
+        self.sr = int(getattr(cfg_obj, "sampling_rate", 16000) or 16000)
+
+    def synth(self, text: str, out_path: Path, ref: dict | None = None) -> None:
+        import numpy as np
+        import soundfile as sf
+
+        inputs = self.tokenizer(text, return_tensors="pt")
+        inputs = {k: (v.to(self.device) if hasattr(v, "to") else v) for k, v in dict(inputs).items()}
+        with _torch_no_grad():
+            wav = self.model(**inputs).waveform
+        if hasattr(wav, "detach"):
+            wav = wav.detach().cpu().numpy()
+        arr = np.asarray(wav, dtype=np.float32).reshape(-1)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(out_path), arr, self.sr)
+
+
+def _torch_no_grad():
+    """torch.no_grad() when torch is importable, else a no-op context manager (keeps tests torch-free)."""
+    try:
+        import torch
+
+        return torch.no_grad()
+    except Exception:  # noqa: BLE001
+        import contextlib
+
+        return contextlib.nullcontext()
+
+
 def _cfg_with(cfg, path: str, value):
     """Shallow copy of cfg with one dot-path changed (works for Config and dict-like test doubles)."""
     import copy
@@ -314,6 +422,10 @@ def make_backend(cfg):
         return VoxCPMBackend(cfg)
     if backend == "chatterbox":
         return ChatterboxBackend(cfg)
+    if backend == "xtts":
+        return XttsBackend(cfg)
+    if backend == "mms":
+        return MmsBackend(cfg)
     if backend == "edge":
         return EdgeBackend(cfg)
     raise ValueError(f"unknown tts backend: {backend}")
@@ -412,14 +524,21 @@ def run_tts(lines: list[dict], refs: dict, cfg, workdir: Path, out_path: str | P
     wav_dir = workdir / "tts"
     wav_dir.mkdir(parents=True, exist_ok=True)
     target = str(cfg.get("target_lang", "hi") or "hi").strip().lower()
-    if str(cfg.get("tts.backend", "auto")).strip().lower() == "voxcpm" and target and not clone_supported(target):
+    backend_name = str(cfg.get("tts.backend", "auto")).strip().lower()
+    if target and backend_name == "voxcpm" and not clone_supported(target):
         print(f"[tts] '{target}' is not a VoxCPM2 clone language - using Edge draft voices for it")
+        cfg = _cfg_with(cfg, "tts.backend", "edge")
+    elif target and backend_name == "xtts" and not xtts_supported(target):
+        print(f"[tts] '{target}' is not an XTTS-v2 language - using Edge draft voices for it")
+        cfg = _cfg_with(cfg, "tts.backend", "edge")
+    elif target and backend_name == "mms" and not mms_supported(target) and not cfg.get("tts.mms_model"):
+        print(f"[tts] no MMS-TTS model for '{target}' - using Edge draft voices for it")
         cfg = _cfg_with(cfg, "tts.backend", "edge")
     try:
         backend = make_backend(cfg)
     except Exception as exc:  # noqa: BLE001 - clone could not start on the chosen device
         backend = None
-        clone = str(cfg.get("tts.backend", "auto")) == "voxcpm"
+        clone = str(cfg.get("tts.backend", "auto")) in ("voxcpm", "chatterbox", "xtts")
         cur_dev = str(cfg.get("tts.device", "") or cfg.get("device", "")).strip().lower()
         if clone and bool(cfg.get("tts.cpu_clone", True)) and cur_dev != "cpu":
             # PyTorch cannot spill VRAM to RAM like llama.cpp: either the model fits on the card or it does

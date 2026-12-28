@@ -267,3 +267,94 @@ Checked before wiring:
 model); Mel-Band RoFormer, DeepFilterNet3 denoise, Maya 2 Native and Hy-MT3-30B tier tests are roadmap;
 translation still has no tone/context prompt (same as HeyGen); Chatterbox output carries the PerTh
 watermark; the shrink pass costs one extra LLM call per over-budget line.
+
+## 14. Blueprint v2 — "student mode" (`models.license: any`)
+
+**Why.** The v1 rule "MIT / Apache-2.0 only" is the right default for a product, but it hides a lot of
+strong open weights whose only restriction is "non-commercial" (XTTS-v2, MMS-TTS, Tower+, NLLB, F5-TTS,
+OpenAudio S1-mini, Wav2Lip/Sonic). Students and hobbyists do not need to leave that quality on the table.
+So the policy is now a **switch**, not a hard wall:
+
+```yaml
+models:
+  license: permissive   # default: MIT / Apache-2.0 / OpenMDW-1.1 only (unchanged behaviour)
+  # license: any        # student mode: also open non-commercial weights
+```
+
+`duborchestra models` prints the whole registry (27 entries, grouped by stage, each with license,
+license class, role, languages, VRAM and notes; non-commercial rows are marked `(!) non-commercial`).
+With `permissive` nothing changes at all; with `any` the auto hardware plan gains the student-mode
+backends below (and still prefers a permissive backend when it is at least as good — VoxCPM2 on ≥ 7.5 GB,
+Chatterbox on 5–7.5 GB, the CPU-RAM VoxCPM2 clone on 4 GB + 16 GB RAM).
+
+**Honest caveat (said once, clearly):** XTTS-v2 weights are under the Coqui Public Model License
+(non-commercial, model *and* outputs), MMS-TTS is CC-BY-NC 4.0. Using them for unpaid learning,
+research, demos and personal projects is what this mode is for. For **paid client work** (e.g. the
+Turkish → Hindi podcast job) turn student mode off (`license: permissive`) or use it only as an internal
+draft, and deliver with the permissive chain. The registry records the class so you can check per model.
+
+### 14.1 What got wired
+
+| Area | Change | Default (permissive) | Student mode (`any`) |
+|---|---|---|---|
+| **Registry** | `duborchestra/registry.py` + `duborchestra models` CLI | lists permissive entries; NC rows hidden from `stage_models` | all 27 entries visible, NC marked |
+| **Clone on small GPU / CPU** | `XttsBackend` (`tts.backend: xtts`, coqui-tts fork, CPML, 17 langs incl. hi/tr/ar, 24 kHz, ~1.9 GB) | not selected | auto after the permissive chain: GPU ≥ 3 GB VRAM or CPU with RAM ≥ 6 GB, for `XTTS_LANGS` (`zh` → `zh-cn`) |
+| **Open draft voice for Urdu / Bengali** | `MmsBackend` (`tts.backend: mms`, VITS, CC-BY-NC, CPU, no cloning) | not selected | auto for `ur`, `bn` (also `hi`, `tr` via `tts.mms_model`), fully local — replaces the proprietary Edge cloud voice |
+| **Reference denoise** | `utils/denoise.py` DeepFilterNet3 (MIT, CPU), `tts.denoise_refs: auto \| true \| off` | `auto` = runs when `deepfilternet` is installed | same; `true` auto-installs it (`df` in `deps`) |
+| **Music bed / clone refs separator** | `_roformer_stems` in `stages/render.py`, Mel-Band RoFormer via `audio-separator` (vocals SDR ~12.9 vs ~8.4 Demucs), `render.bed_separator: demucs \| roformer \| auto` | Demucs | `roformer` or `auto` (uses it when installed, falls back to Demucs on any failure) |
+| **Translation quality** | `translate.context_lines: 1` (neighbouring source lines, meaning-only) + `translate.speaker_genders: {S0: female}` (grammatical gender per speaker) in the prompt; single-line retry also gets context | on (context 1 line) | same |
+| **Lip-sync hand-off** | `{plan}` placeholder → `lipsync_plan.json` written next to the output: shots (orig/new start/end, speed) + lines (id, speaker, new_start, new_end) | same | same |
+
+Notes on the auto chain in student mode (`hardware.resolve`): permissive choices first (VoxCPM2 GPU
+≥ 7.5 GB → Chatterbox 5–7.5 GB → VoxCPM2 CPU-RAM when RAM ≥ 12 GB) → **XTTS-v2** (GPU ≥ 3 GB, or CPU
+with RAM ≥ 6 GB, language in `XTTS_LANGS`) → **MMS-TTS** (ur/bn, CPU) → Edge draft. Explicit
+`tts.backend` always wins; an `xtts` target outside its 17 languages, or `mms` without a repo, falls back
+to Edge with a log line. Clean reference clips are now also cut for `chatterbox` and `xtts` (they clone
+from references too); `edge`/`mms` skip the separator entirely. `profile["license"]` and
+`describe()` report `licenses=any (student mode: non-commercial weights allowed)`.
+
+### 14.2 Candidates (registry only — not wired yet)
+
+- **Maya 2 Native (2.5B, Apache-2.0!)** — 11 Indian languages + English, 20 voices + short-audio clone,
+  #2 on VoiceArena Hindi real-time. It is *permissive*, so it is the best next wiring target for Hindi
+  clone quality on 8–12 GB cards (ahead of XTTS for Hindi when the license matters).
+- **OpenAudio S1-mini (0.5B, CC-BY-NC-SA)**, **F5-TTS** (NC weights, community hi/ur finetunes) — TTS
+  candidates for student mode.
+- **Tower+ 9B / NLLB-200** — translation candidates (benchmark against Hy-MT3-7B before adopting).
+- **InfiniteTalk (Apache-2.0, heavy)** — lip-sync quality frontier; plugs in through `lipsync.command`
+  + `{plan}` today without code changes.
+- **Resemble Enhance (MIT)** — heavier denoise/super-resolution alternative to DeepFilterNet3.
+- **Qwen3-ASR-1.7B (Apache-2.0)** — better Hindi WER than Whisper, blocked on word-level timestamps.
+
+### 14.3 Validation
+
+- New `tests/test_student_mode.py` — 40 tests: registry completeness/policy/table; student-mode hardware
+  plan (permissive unchanged; 4 GB GPU + 8 RAM → `xtts/cuda`; CPU PC → `xtts/cpu`; 12 GB → voxcpm;
+  6 GB → chatterbox; 4 GB + 16 RAM → voxcpm CPU-RAM; ur/bn → `mms/cpu`; ja → xtts; explicit backends
+  honoured; plan/describe text); XTTS backend with fake torch/TTS (`tr`, `speaker_wav`, `.to("cuda")`,
+  `zh → zh-cn`, no ref → no `speaker_wav`, CUDA fallback); MMS backend with fake transformers/soundfile
+  (`facebook/mms-tts-urd-script_arabic`, 16 kHz, shape, override, unknown language raises); `run_tts`
+  guards (xtts bn → edge, mms xx → edge, mms ur stays mms); dependency specs; translation prompt context
+  and speaker gender (neighbour context, `context_lines: 0`); DeepFilterNet3 denoise + caching + failure
+  fallback + `_clean_voice_source` behaviour per backend; RoFormer separation (cache, model filename,
+  vocals-only → mix − vocals, failure → Demucs, `auto` skips when missing, default never calls it);
+  lip-sync `{plan}` placeholder/file + end-to-end `run_render` with real ffmpeg and a fake tool
+  (plan lines/shots match the timeline, QA `lipsync.applied`).
+- Full suite: **511 tests OK** (2 skipped, optional-model tests), `compileall` clean, `cli models` OK,
+  `config.example.yaml` matches `DEFAULTS` key-for-key.
+- Bugs caught during validation: `denoise.available()` failed on faked modules without `__spec__`
+  (now checks `sys.modules` first); the test helper shared one mutable `Config` across `resolve()` calls
+  (each call writes resolved values back into `cfg`).
+
+### 14.4 Known limits of this pass
+
+- Maya 2 Native, OpenAudio S1-mini, F5-TTS, Tower+, InfiniteTalk, Resemble Enhance, Qwen3-ASR are
+  registry entries/candidates only.
+- XTTS-v2 needs `COQUI_TOS_AGREED=1` / the Coqui TOS consent on first run and is slower than realtime on
+  CPU; it is a *student-mode* clone, not a permissive replacement for VoxCPM2.
+- MMS draft voices are single-voice (no cloning) and robotic compared to Edge; they exist to keep the job
+  100% local and license-open.
+- RoFormer/DeepFilterNet3 are not installed in the test env — their code paths are covered with fakes,
+  not a real-model run yet; first real run downloads weights (~1 GB RoFormer, ~2 MB DFN3) once.
+- `speaker_genders` is manual (`{S0: female}`); automatic gender detection from the reference audio is
+  not wired yet.

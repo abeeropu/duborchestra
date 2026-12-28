@@ -13,6 +13,13 @@ DEFAULTS: dict = {
     "target_lang": "hi",
     "device": "auto",        # auto | cuda | xpu | mps | cpu  (auto = picked from the detected hardware)
     "workdir": "work",
+    "models": {
+        # "permissive" (default): MIT / Apache-2.0 weights only.
+        # "any" (student mode): also open weights with non-commercial terms (XTTS-v2 CPML, MMS-TTS CC-BY-NC):
+        #   adds an XTTS clone on small GPUs / CPU and an open MMS draft voice for Urdu / Bengali (local, no Edge cloud).
+        # See docs/BLUEPRINT.md and `duborchestra models`.
+        "license": "permissive",
+    },
     "hardware": {
         "min_vram_asr_fp16_gb": 4.0,  # below this VRAM, GPU ASR uses int8_float16 instead of float16
         "min_vram_diarize_gb": 3.0,   # below this memory, diarization stays on CPU
@@ -87,9 +94,11 @@ DEFAULTS: dict = {
         "budget_tolerance": 0.08,
         "glossary": {},
         "keep_latin": "proper nouns, brand names, English tech terms",
+        "context_lines": 1,      # neighbouring source lines passed to the prompt as context (0 = off)
+        "speaker_genders": {},   # optional, e.g. {"S0": "female", "S1": "male"}: correct grammatical gender per speaker
     },
     "tts": {
-        "backend": "auto",       # auto -> voxcpm (clone) on GPU, or on CPU/RAM when the GPU is too small | voxcpm | chatterbox | edge
+        "backend": "auto",       # auto -> voxcpm (clone) on GPU >= 7.5 GB | chatterbox on 5-7.5 GB | voxcpm CPU-RAM | xtts (student mode) | mms (student mode, ur/bn) | edge draft | voxcpm | chatterbox | xtts | mms | edge
         "device": "auto",        # auto -> the GPU for the clone, "cpu" -> force the clone to run in system RAM (slow)
         "cpu_clone": True,       # GPU below min_vram_clone_gb but RAM >= min_ram_clone_gb -> clone on the CPU instead of edge draft
         "fallback_to_edge": True,  # if the clone cannot start on the GPU or on the CPU, drop back to edge draft
@@ -100,9 +109,12 @@ DEFAULTS: dict = {
         "ref_min_seconds": 8,
         "ref_max_seconds": 20,
         "clean_refs": True,      # cut the voice-reference clips from Demucs-isolated speech (cleaner clone) when available
+        "denoise_refs": "auto",  # auto = DeepFilterNet3-denoise the clean reference clips when the package is installed | true (auto-install) | off
         "chatterbox_model": "ResembleAI/chatterbox",   # tts.backend: chatterbox (MIT, 0.5B, 23 languages incl. Hindi)
         "exaggeration": 0.5,     # chatterbox emotion/intensity control (0.25-2.0; higher = more expressive, faster)
         "cfg_weight": 0.5,       # chatterbox pacing guidance (lower = slower, more deliberate pacing)
+        "xtts_model": "tts_models/multilingual/multi-dataset/xtts_v2",   # tts.backend: xtts (CPML, non-commercial; student mode)
+        "mms_model": None,       # tts.backend: mms (CC-BY-NC; student mode); None -> facebook/mms-tts-* for the target language
         "edge_voices": ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"],   # fallback when the target has no locale map
         "edge_voices_by_lang": {},   # optional per-language override, e.g. {"ur": ["ur-PK-UzmaNeural", "ur-PK-AsadNeural"]}
     },
@@ -121,6 +133,8 @@ DEFAULTS: dict = {
         "preset": "fast",
         "bed": "separated",        # separated = Demucs keeps only the music/SFX under the dub (auto-installed) | original = raw original track | none = dubbed voices only
         "bed_model": "auto",       # auto -> htdemucs_ft on a GPU (best quality), htdemucs on CPU (4x faster) | htdemucs | htdemucs_ft
+        "bed_separator": "demucs", # demucs | roformer (Mel-Band RoFormer via audio-separator, vocals SDR ~12.9 vs ~8.4) | auto (roformer when installed)
+        "roformer_model": "model_mel_band_roformer_ep_317_sdr_12.9755.ckpt",   # audio-separator model filename for bed_separator: roformer
         "bed_device": "auto",      # auto -> CUDA when torch sees a GPU, else CPU
         "bed_volume": 0.45,
         "duck_db": 6.0,            # music/SFX bed is ducked by this much (dB) while a dubbed line is speaking
@@ -132,8 +146,9 @@ DEFAULTS: dict = {
     },
     "lipsync": {
         "enabled": False,          # opt-in: re-render the speaker's mouth to the dubbed audio (GPU >= 8 GB + a local tool)
-        # argv template; placeholders {video} {audio} {out} {workdir}. Example (MuseTalk 1.5):
+        # argv template; placeholders {video} {audio} {out} {workdir} {plan}. Example (MuseTalk 1.5):
         # ["python", "-m", "musetalk.inference", "--video", "{video}", "--audio", "{audio}", "--out", "{out}"]
+        # {plan} = lipsync_plan.json (shots + lines with new_start/new_end/speaker), written next to the video
         "command": [],
         "timeout": 3600,
     },

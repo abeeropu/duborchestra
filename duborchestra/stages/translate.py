@@ -31,20 +31,26 @@ def budget_chars(duration: float, cfg) -> int:
     return max(8, int(round(float(duration) * cps * (1.0 + tol))))
 
 
-def build_prompt(batch: list[dict], cfg) -> str:
+def build_prompt(batch: list[dict], cfg, context: dict | None = None) -> str:
     src = lang_name(cfg.get("source_lang", "tr"))
     tgt = lang_name(cfg.get("target_lang", "hi"))
     keep = cfg.get("translate.keep_latin", "")
     glossary = cfg.get("translate.glossary") or {}
+    genders = cfg.get("translate.speaker_genders") or {}
+    if not isinstance(genders, dict):
+        genders = {}
     items = []
     for ln in batch:
         slot = max(0.1, float(ln["end"]) - float(ln["start"]))
-        items.append({
+        item = {
             "id": int(ln["id"]),
             "seconds": round(slot, 2),
             "max_chars": int(ln.get("max_chars") or budget_chars(slot, cfg)),
             "text": ln["text"],
-        })
+        }
+        if genders and ln.get("speaker"):
+            item["speaker"] = str(ln["speaker"])
+        items.append(item)
     rules = [
         f"You are a professional dubbing translator. Translate each segment from {src} to {tgt}.",
         "Output ONLY a JSON array: [{\"id\": <id>, \"text\": \"<translation>\"}]. No commentary, no markdown.",
@@ -53,10 +59,23 @@ def build_prompt(batch: list[dict], cfg) -> str:
         "The translation will be spoken by a TTS voice: write numbers as words, keep sentences speakable.",
         "Do not merge, split, drop or reorder segments. Keep the speaker's tone and intent.",
     ]
+    if genders:
+        pairs = ", ".join(f"{k} = {v}" for k, v in genders.items())
+        rules.append(f"Speaker genders: {pairs}. Use the correct grammatical gender (verb and adjective forms) "
+                     "for the speaker of each segment.")
     if keep:
         rules.append(f"Keep these in Latin script, untranslated: {keep}.")
     if glossary:
         rules.append("Glossary (use exactly): " + json.dumps(glossary, ensure_ascii=False))
+    if context:
+        before = str(context.get("before") or "").strip()
+        after = str(context.get("after") or "").strip()
+        if before or after:
+            rules.append("Context for meaning only (do NOT translate, do NOT output):")
+            if before:
+                rules.append(f"  before: {before}")
+            if after:
+                rules.append(f"  after: {after}")
     return "\n".join(rules) + "\n\nSegments JSON:\n" + json.dumps(items, ensure_ascii=False)
 
 
@@ -224,13 +243,20 @@ def _translate_into(translator, lines: list[dict], cfg, key: str = "translation"
     must never silently speak the untranslated source text with a cloned voice.
     """
     batch_size = max(1, int(cfg.get("translate.batch_size", 8)))
+    n_ctx = max(0, int(cfg.get("translate.context_lines", 1) or 0))
     failed: list[tuple[int, str]] = []
     for i in range(0, len(lines), batch_size):
         batch = lines[i:i + batch_size]
+        ctx = None
+        if n_ctx:
+            before = " ".join(str(lines[j].get("text", "")) for j in range(max(0, i - n_ctx), i)).strip()
+            after = " ".join(str(lines[j].get("text", "")) for j in range(i + len(batch), min(len(lines), i + len(batch) + n_ctx))).strip()
+            if before or after:
+                ctx = {"before": before, "after": after}
         got: dict[int, str] = {}
         reason = ""
         try:
-            for item_id, item_text in _items_from_output(translator.chat(build_prompt(batch, cfg))):
+            for item_id, item_text in _items_from_output(translator.chat(build_prompt(batch, cfg, ctx))):
                 got[item_id] = item_text
         except Exception as exc:  # noqa: BLE001 - retried per line below
             reason = f"{type(exc).__name__}: {exc}"
@@ -240,7 +266,7 @@ def _translate_into(translator, lines: list[dict], cfg, key: str = "translation"
             text = got.get(int(ln["id"]), "")
             if not text:
                 try:
-                    for item_id, item_text in _items_from_output(translator.chat(build_prompt([ln], cfg))):
+                    for item_id, item_text in _items_from_output(translator.chat(build_prompt([ln], cfg, ctx))):
                         if item_id == int(ln["id"]):
                             text = item_text
                 except Exception as exc:  # noqa: BLE001

@@ -93,6 +93,9 @@ def required(stages, cfg) -> list[tuple[str, str]]:
             bed = str(cfg.get("render.bed", "separated") or "none").strip().lower()
             if bed in ("separated", "demucs"):
                 out.append(("demucs", "demucs>=4.0"))
+                if str(cfg.get("render.bed_separator", "demucs") or "demucs").strip().lower() in (
+                        "roformer", "mel_band_roformer", "auto"):
+                    out.append(("audio_separator", "audio-separator"))
             continue
         out += STAGE_SPECS.get(s, [])
         if s == "translate":
@@ -109,8 +112,16 @@ def required(stages, cfg) -> list[tuple[str, str]]:
             elif backend == "chatterbox":
                 out += [("chatterbox", "chatterbox-tts"), ("soundfile", "soundfile"),
                         ("edge_tts", "edge-tts>=7.0")]
+            elif backend == "xtts":
+                out += [("TTS", "coqui-tts"), ("soundfile", "soundfile"),
+                        ("edge_tts", "edge-tts>=7.0")]
+            elif backend == "mms":
+                out += [("transformers", "transformers>=4.33"), ("soundfile", "soundfile"),
+                        ("edge_tts", "edge-tts>=7.0")]
             else:
                 out.append(("edge_tts", "edge-tts>=7.0"))
+            if str(cfg.get("tts.denoise_refs", "auto") or "auto").strip().lower() in ("true", "1", "yes", "on"):
+                out.append(("df", "deepfilternet"))       # DeepFilterNet3 reference-clip denoise (explicit opt-in)
     seen: set[str] = set()
     uniq: list[tuple[str, str]] = []
     for mod, spec in out:

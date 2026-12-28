@@ -30,7 +30,8 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
-from .languages import clone_supported
+from .languages import clone_supported, mms_supported, xtts_supported
+from .registry import allow_noncommercial
 
 # PyTorch wheel indexes per vendor. Pascal/Volta (compute < 7.0) were dropped from
 # cu128+ wheels, so those cards need the cu126 build; Turing and newer take cu128.
@@ -329,10 +330,17 @@ TIER_PLANS: dict[str, dict] = {
 }
 
 
-def stage_plan(vram_gb: float, vendor: str = "none") -> dict:
-    """Per-stage recommendation for this machine's VRAM tier."""
+def stage_plan(vram_gb: float, vendor: str = "none", noncommercial: bool = False) -> dict:
+    """Per-stage recommendation for this machine's VRAM tier (student mode adds the non-commercial options)."""
     tier = tier_for(vram_gb, vendor)
-    return dict(TIER_PLANS[tier], tier=tier, vram_gb=round(float(vram_gb or 0.0), 1))
+    plan = dict(TIER_PLANS[tier])
+    if noncommercial:
+        plan["tts"] = (plan["tts"]
+                       + "; student mode: + XTTS-v2 clone (CPML) on >= 3 GB GPUs / CPU, MMS-TTS open draft (ur, bn)")
+        plan["bed"] = plan["bed"] + " or Mel-Band RoFormer"
+    plan.update(tier=tier, vram_gb=round(float(vram_gb or 0.0), 1),
+                license="any" if noncommercial else "permissive")
+    return plan
 
 
 def resolve(cfg, info: dict | None = None) -> dict:
@@ -389,6 +397,7 @@ def resolve(cfg, info: dict | None = None) -> dict:
     ram_min = float(cfg.get("hardware.min_ram_clone_gb", 12.0))
     cpu_clone = bool(cfg.get("tts.cpu_clone", True))
     tts_dev_cfg = str(cfg.get("tts.device", "auto") or "auto").strip().lower()
+    nc = allow_noncommercial(cfg)                 # student mode: non-commercial open weights allowed
     tts_device = ""
     gpu_clone = device != "cpu" and mem >= clone_min and clone_supported(target)
     ram_clone = cpu_clone and clone_supported(target) and ram >= ram_min
@@ -401,10 +410,16 @@ def resolve(cfg, info: dict | None = None) -> dict:
             tts, tts_device = "chatterbox", device             # 6 GB class: the 0.5B clone fits the GPU
         elif device != "cpu" and ram_clone:
             tts, tts_device = "voxcpm", "cpu"                  # GPU too small even for chatterbox -> system RAM
+        elif nc and xtts_supported(target) and ((device != "cpu" and mem >= 3.0) or (device == "cpu" and ram >= 6.0)):
+            tts, tts_device = "xtts", (device if device != "cpu" else "cpu")   # student mode: small-GPU / CPU clone (CPML)
+        elif nc and mms_supported(target):
+            tts, tts_device = "mms", "cpu"                     # student mode: open draft voice (CC-BY-NC), fully local
         else:
             tts, tts_device = "edge", ""
-    elif tts in ("voxcpm", "chatterbox"):
+    elif tts in ("voxcpm", "chatterbox", "xtts"):
         tts_device = "cpu" if tts_dev_cfg == "cpu" else device
+    elif tts == "mms":
+        tts_device = "cpu"
     else:
         tts_device = ""
 
@@ -440,8 +455,8 @@ def resolve(cfg, info: dict | None = None) -> dict:
         "cuda_error": str(ti.get("cuda_error", "") or ""),
         "torch": ti, "llama": llama, "needs_gpu_install": needs_gpu_install,
         "ram_gb": float(info.get("ram_gb") or 0.0), "cpu_count": int(info.get("cpu_count") or 1),
-        "fallback": fallback, "info": info,
-        "tier": tier, "plan": dict(TIER_PLANS[tier], tier=tier, vram_gb=round(vram, 1)),
+        "fallback": fallback, "info": info, "license": "any" if nc else "permissive",
+        "tier": tier, "plan": stage_plan(vram if vendor != "none" else 0.0, vendor, noncommercial=nc),
     }
 
 
@@ -467,6 +482,8 @@ def describe(p: dict) -> str:
         s += f" | CUDA torch present but unusable ({p['cuda_error']})"
     if p.get("needs_gpu_install"):
         s += " | GPU idle: run `duborchestra doctor --install-gpu`"
+    if p.get("license") == "any":
+        s += " | licenses=any (student mode: non-commercial weights allowed)"
     return s
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 import subprocess
@@ -104,10 +105,62 @@ def _stems_from_output(separated: dict, mix):
     raise RuntimeError(f"separator returned no non-vocal stem (keys: {sorted(separated)})")
 
 
+def _roformer_stems(input_path: str | Path, workdir: Path, cfg, log=print) -> dict | None:
+    """Mel-Band RoFormer stems via `audio-separator` (vocals SDR ~12.9 vs ~8.4 for htdemucs_ft).
+
+    Cached as <workdir>/bed_roformer.wav + vocals_roformer.wav (stamp bed_roformer.json, keyed to the
+    input and the model file). Returns None on any problem so the caller can fall back to Demucs.
+    """
+    workdir = Path(workdir)
+    out_bed = workdir / "bed_roformer.wav"
+    out_voc = workdir / "vocals_roformer.wav"
+    stamp_path = workdir / "bed_roformer.json"
+    model = str(cfg.get("render.roformer_model", "model_mel_band_roformer_ep_317_sdr_12.9755.ckpt"))
+    base_stamp = input_stamp(input_path)
+    stamp = dict(base_stamp or {}, separator="roformer", model=model)
+    if out_bed.exists() and out_bed.stat().st_size > 1000 and base_stamp and load_json(stamp_path, {}) == stamp:
+        voc_ok = out_voc.exists() and out_voc.stat().st_size > 1000
+        return {"bed": out_bed, "vocals": out_voc if voc_ok else None}
+    try:
+        from audio_separator.separator import Separator
+    except Exception as exc:  # noqa: BLE001 - optional dependency
+        log(f"[render] RoFormer separator unavailable ({type(exc).__name__}: {exc}); using Demucs")
+        return None
+    try:
+        sep_dir = workdir / "roformer"
+        sep_dir.mkdir(parents=True, exist_ok=True)
+        log(f"[render] separating music/background from speech (Mel-Band RoFormer {model}, first run downloads the weights) ...")
+        sep = Separator(output_dir=str(sep_dir), output_format="WAV")
+        sep.load_model(model_filename=model)
+        files = [Path(f) for f in (sep.separate(str(input_path)) or [])]
+        voc = next((f for f in files if "vocals" in f.name.lower() and f.exists()), None)
+        ins = next((f for f in files if ("instrumental" in f.name.lower() or "other" in f.name.lower()) and f.exists()), None)
+        if voc is None:
+            log("[render] RoFormer returned no vocals stem; using Demucs")
+            return None
+        vmono = decode_audio(voc, sr=44100).astype(np.float32)
+        if ins is not None:
+            bmono = decode_audio(ins, sr=44100).astype(np.float32)
+        else:
+            mix = decode_audio(input_path, sr=44100).astype(np.float32)   # vocals-only result -> bed = mix - vocals
+            m = min(len(mix), len(vmono))
+            bmono = mix[:m] - vmono[:m]
+        write_wav(bmono, 44100, out_bed)
+        write_wav(vmono, 44100, out_voc)
+        if base_stamp:
+            save_json(stamp_path, stamp)
+        log(f"[render] vocal separation done -> {out_bed.name} ({len(bmono) / 44100:.1f}s) + {out_voc.name}")
+        return {"bed": out_bed, "vocals": out_voc}
+    except Exception as exc:  # noqa: BLE001 - never fail the render over the bed
+        log(f"[render] RoFormer separation failed ({type(exc).__name__}: {exc}); using Demucs")
+        return None
+
+
 def separate_stems(input_path: str | Path, workdir: Path, cfg, log=print) -> dict:
-    """Run Demucs once for this input: {"bed": wav | None, "vocals": wav | None}.
+    """Run the separator once for this input: {"bed": wav | None, "vocals": wav | None}.
 
     bed    = music / SFX only (every non-vocal stem), cached as <workdir>/bed_demucs.wav
+             (or bed_roformer.wav with render.bed_separator: roformer / auto)
     vocals = the isolated speech, cached as <workdir>/vocals_demucs.wav (used as the clean voice
              reference for cloning when available)
     Both caches are keyed to the input file (bed_demucs.json stamp) and reused on resume and by the
@@ -115,6 +168,13 @@ def separate_stems(input_path: str | Path, workdir: Path, cfg, log=print) -> dic
     the caller renders the dubbed voices only (it never falls back to the original voices).
     """
     workdir = Path(workdir)
+    sep_mode = str(cfg.get("render.bed_separator", "demucs") or "demucs").strip().lower()
+    if sep_mode in ("roformer", "mel_band_roformer", "auto"):
+        # "auto" only tries RoFormer when audio-separator is installed; explicit roformer falls back to Demucs on failure
+        if sep_mode != "auto" or importlib.util.find_spec("audio_separator") is not None:
+            res = _roformer_stems(input_path, workdir, cfg, log=log)
+            if res is not None:
+                return res
     out_bed = workdir / "bed_demucs.wav"
     out_voc = workdir / "vocals_demucs.wav"
     stamp_path = workdir / "bed_demucs.json"
@@ -439,7 +499,15 @@ def run_render(
     # optional lip-sync (re-renders the mouth to the dub audio) runs on the muxed video, before the
     # subtitles are burned in, so captions stay crisp; a failure keeps the non-lip-synced video
     from . import lipsync as lipsync_stage
-    lip = lipsync_stage.run_lipsync(final, audio, out_dir, workdir, cfg)
+    lip_plan = {
+        "total_new": timeline.get("total_new"),
+        "shots": [{"orig_start": s.get("orig_start"), "orig_end": s.get("orig_end"),
+                   "new_start": s.get("new_start"), "new_end": s.get("new_end"), "speed": s.get("speed")}
+                  for s in (timeline.get("shots") or [])],
+        "lines": [{"id": ln.get("id"), "speaker": ln.get("speaker"),
+                   "new_start": ln.get("new_start"), "new_end": ln.get("new_end")} for ln in lines],
+    }
+    lip = lipsync_stage.run_lipsync(final, audio, out_dir, workdir, cfg, plan=lip_plan)
     if lip.get("applied"):
         Path(lip["video"]).replace(final)
     srt_path = out_dir / "dub.srt"

@@ -31,11 +31,13 @@ video.mp4
 | **Translation** | Hy-MT3-7B (Apache-2.0) | **102** (includes Turkish + Hindi) |
 | **Dub voice (clone)** | VoxCPM2 (Apache-2.0) | **30** + 9 Chinese dialects |
 | Draft voice (no clone) | Edge-TTS | per-language locale voices for all 32 dub languages |
+| Clone, student mode | XTTS-v2 (CPML, non-commercial) | **17** incl. Hindi, Turkish, Arabic (`models.license: any`) |
+| Draft voice, student mode | MMS-TTS (CC-BY-NC, local) | Urdu, Bengali (+ Hindi, Turkish via `tts.mms_model`) |
 
 **Matrix: any of 99 source languages → any of 32 dub languages** (30 voice-cloned + Bengali and Urdu as draft voices; every pair inside Hy-MT3's 102-language set).
 
 VoxCPM2 targets: `ar my zh da nl en fi fr de el he hi id it ja km ko lo ms no pl pt ru es sw sv tl th tr vi`
-Draft-only dub targets: `bn` (Bengali) and `ur` (Urdu) — neither VoxCPM2 nor Chatterbox covers them, so they are voiced by Edge-TTS (`bn-IN-TanishaaNeural` / `bn-IN-BashkarNeural`; `ur-PK-UzmaNeural` / `ur-PK-AsadNeural`, female then male; no voice cloning, labelled `(draft voice, no clone)` in the UI, and `tts.backend: auto` picks Edge for them automatically). For burned-in Urdu subtitles set `subtitles.font: "Noto Nastaliq Urdu"` (or `"Noto Sans Arabic"`) — the default `Noto Sans` has no Arabic-script glyphs; the SRT file itself is always fine.
+Draft-only dub targets: `bn` (Bengali) and `ur` (Urdu) — neither VoxCPM2 nor Chatterbox covers them, so they are voiced by Edge-TTS (`bn-IN-TanishaaNeural` / `bn-IN-BashkarNeural`; `ur-PK-UzmaNeural` / `ur-PK-AsadNeural`, female then male; no voice cloning, labelled `(draft voice, no clone)` in the UI, and `tts.backend: auto` picks Edge for them automatically). With student mode (`models.license: any`) Urdu and Bengali are voiced by the local **MMS-TTS** model instead (see "Student mode"). For burned-in Urdu subtitles set `subtitles.font: "Noto Nastaliq Urdu"` (or `"Noto Sans Arabic"`) — the default `Noto Sans` has no Arabic-script glyphs; the SRT file itself is always fine.
 
 Both UI dropdowns (Video language, Dub language) are sorted **alphabetically by language name** and include **Chinese, Bengali and Urdu**.
 
@@ -214,6 +216,7 @@ A stage only takes a GPU path the probe confirms — everything else stays on CP
 - **Partial offload**: `n_gpu_layers = (VRAM − reserve) / block_size`; full `-1` only when all blocks + KV cache fit. On this laptop (MX250 2 GB, CPU torch) the plan is `device=cpu | asr=cpu/int8 | diarize=cpu | translate=cpu layers=0 | tts=edge` — identical to the CPU profile; `duborchestra doctor --install-gpu` installs the cu126 torch build to get the 2 GB row.
 - **Clone fallback chain**: VoxCPM2 on the GPU (≥ 7.5 GB) → **Chatterbox on the GPU on 5–7.5 GB cards** → if the clone cannot start there (e.g. OOM), the clone is retried **on the CPU in system RAM** (`tts.cpu_clone: true`) → if that fails too, Edge draft voices (`tts.fallback_to_edge: true`); the job never dies over TTS.
 - **Small GPUs still get the cloned voice (RAM path)**: PyTorch cannot spill VRAM into RAM the way llama.cpp splits layers (`n_gpu_layers`) — a CUDA tensor is either in VRAM or you get an OOM, and VoxCPM2 is single-device by design (pre-allocated KV caches on its device). Cards with 5–7.5 GB run the 0.5B **Chatterbox Multilingual** clone on the GPU (MIT, 23 languages incl. Hindi, `tts.backend: chatterbox`, style knobs `tts.exaggeration` / `tts.cfg_weight`). A card below that (4/2 GB) runs VoxCPM2 **on the CPU with the weights in system RAM** when the PC has `hardware.min_ram_clone_gb` (12 GB) or more: same cloned voice, much slower (expect roughly 10–30× realtime → a 20-min video can take hours; the log shows `tts=voxcpm(cpu-ram)`). Set `tts.cpu_clone: false` to get Edge draft instead; CPU-only PCs default to Edge draft and can opt in with `tts.device: cpu`.
+- **Student mode (opt-in):** with `models.license: any` the auto chain adds **XTTS-v2** (non-commercial CPML clone, 17 languages incl. Hindi/Turkish/Arabic, ~1.9 GB) on small GPUs (≥ 3 GB) and CPU PCs (RAM ≥ 6 GB), and **MMS-TTS** (CC-BY-NC, CPU, fully local) as the open draft voice for Urdu/Bengali instead of Edge. Permissive choices always stay first (VoxCPM2 ≥ 7.5 GB, Chatterbox 5–7.5 GB, CPU-RAM VoxCPM2 when RAM ≥ 12 GB). See "Student mode" below.
 - **VoxCPM build differences**: pip releases of `voxcpm` differ in what `model.generate()` accepts (some forward `**kwargs` to `_generate()`, which has no `seed`, `reference_wav_path` or `prompt_*`). The backend learns rejected keyword arguments once from the `TypeError`, logs `[tts] this VoxCPM build does not accept '<name>' - retrying without it`, and drops them for the rest of the job; a dropped `seed` is replaced by seeding Python/numpy/torch per line. A rejected `prompt_wav_path`/`prompt_text` pair is retried without the prompt. No build-specific pinning needed.
 - Thresholds live under `hardware:` (`min_vram_asr_fp16_gb`, `min_vram_diarize_gb`, `min_vram_clone_gb`, `min_ram_clone_gb`, `min_vram_gpu_gb`, `llm_layers/llm_layer_gb/llm_reserve_gb/llm_kv_gb/llm_min_layers`). Any explicit value (`device`, `asr.device`, `asr.compute_type`, `diarize.device`, `tts.backend`, `tts.device`, `tts.cpu_clone`, `translate.n_gpu_layers`) always wins over `auto`.
 - `duborchestra doctor` shows vendor, VRAM, compute capability, driver status, torch build, llama.cpp backend, packages, the plan, and the `gpu fix:` line when a PyTorch wheel would unlock the GPU.
@@ -368,10 +371,53 @@ tts:
   backend: edge            # CPU, free, no voice cloning (hi-IN-SwaraNeural / hi-IN-MadhurNeural)
 ```
 
+## Student mode (`models.license: any`)
+
+By default DubOrchestra only uses **permissive** weights (MIT / Apache-2.0 / OpenMDW-1.1). Students and
+hobbyists can flip one switch to also use open weights that carry **non-commercial** terms:
+
+```yaml
+models:
+  license: any        # "permissive" (default) | "any" (student mode)
+```
+
+```bash
+duborchestra models   # the whole registry: stage, license, role, languages, VRAM, notes; (!) marks non-commercial
+```
+
+What student mode turns on (each one still falls back cleanly if the package is not installed):
+
+- **XTTS-v2 clone** (`tts.backend: xtts`, CPML, 17 languages incl. Hindi/Turkish/Arabic, 24 kHz, ~1.9 GB):
+  auto-selected on GPUs with ≥ 3 GB VRAM and on CPU PCs with ≥ 6 GB RAM when the permissive clones do not
+  fit. Zero-shot from the same clean reference clips; first run needs the Coqui TOS consent
+  (`COQUI_TOS_AGREED=1`). Install: `coqui-tts`.
+- **MMS-TTS open draft voice** (`tts.backend: mms`, CC-BY-NC, VITS on CPU, no cloning): auto-selected for
+  Urdu (`facebook/mms-tts-urd-script_arabic`) and Bengali (`facebook/mms-tts-ben`); also Hindi/Turkish
+  via `tts.mms_model`. Keeps the job 100 % local — no Microsoft Edge cloud call. Single voice, robotic
+  compared to Edge, meant as a draft.
+- **DeepFilterNet3 reference denoise** (`tts.denoise_refs: auto | true | off`, MIT, CPU): cleans the
+  voice-reference clips before cloning (`auto` = when `deepfilternet` is installed, `true` = auto-install).
+- **Mel-Band RoFormer separator** (`render.bed_separator: roformer | auto`, via `audio-separator`):
+  vocals SDR ~12.9 vs ~8.4 Demucs → cleaner music bed and cleaner clone references; any failure falls
+  back to Demucs. `auto` uses it when `audio-separator` is installed.
+- **Translation context + speaker gender** (always on): `translate.context_lines: 1` passes the
+  neighbouring source lines to the prompt as meaning-only context; `translate.speaker_genders: {S0: female,
+  S1: male}` makes the translator use the right grammatical gender per speaker.
+- **Lip-sync plan file** (always on): `lipsync.command` gets a new `{plan}` placeholder → path of
+  `lipsync_plan.json` (shots with orig/new times + speed, dub lines with speaker and new times), so a
+  tool like MuseTalk/LatentSync/InfiniteTalk can crop the active speaker per shot.
+
+> **License note:** XTTS-v2 (CPML) and MMS-TTS (CC-BY-NC 4.0) are **non-commercial**. Student mode is
+> meant for learning, research, demos and personal projects. For paid client work keep
+> `license: permissive` (or use student mode only for an internal draft and deliver the permissive chain).
+> Registry candidates not wired yet: Maya 2 Native (Apache-2.0 — good next target), OpenAudio S1-mini,
+> F5-TTS, Tower+, NLLB, InfiniteTalk, Resemble Enhance. Details in `docs/BLUEPRINT.md` §14.
+
 ## Config highlights (`config.example.yaml`)
 
 | Key | Meaning |
 |---|---|
+| `models.license` | `permissive` (default: MIT / Apache-2.0 / OpenMDW-1.1 only) \| `any` (student mode: also non-commercial open weights — XTTS-v2 clone, MMS-TTS draft voice) |
 | `source_lang` / `target_lang` | ISO codes, e.g. `tr` → `hi`; `source_lang: auto` lets Whisper detect the language |
 | `device` | `auto` (default) \| `cuda` \| `xpu` \| `mps` \| `cpu` — auto = the PyTorch device the detected GPU build supports, else CPU |
 | `hardware.min_vram_asr_fp16_gb` / `min_vram_diarize_gb` / `min_vram_clone_gb` | per-stage memory thresholds: ASR float16 (4.0), diarize on GPU (3.0), VoxCPM2 clone on the card (7.5) |
@@ -390,10 +436,13 @@ tts:
 | `asr.device` / `diarize.device` | `auto` (default) — ASR: `cuda` on NVIDIA CUDA else `cpu`; diarize: the PyTorch device when memory allows else `cpu` |
 | `translate.chars_per_sec` | narration pace used for the char budget (15 for Hindi) |
 | `translate.glossary` | names/terms to keep exact |
+| `translate.context_lines` / `speaker_genders` | `1` = neighbouring source lines given to the prompt as meaning-only context (`0` = off); optional per-speaker gender map, e.g. `{S0: female, S1: male}`, for correct grammatical gender in Hindi/Turkish/Arabic |
 | `translate.n_gpu_layers` | `auto` (default) → `-1` if all blocks + KV cache fit, else the number of blocks that fit, else `0` (CPU) |
 | `asr.compute_type` | `auto` (default) → `float16` on CUDA, `int8_float16` below 4 GB VRAM, `int8` on CPU |
-| `tts.backend` / `fallback_to_edge` | `auto` (default: `voxcpm` clone on the GPU when VRAM ≥ 7.5 GB → `chatterbox` on 5–7.5 GB cards → `voxcpm` on the CPU in system RAM when RAM ≥ 12 GB → `edge` draft; Bengali always uses edge) \| `voxcpm` \| `chatterbox` \| `edge`; clone failure on GPU → CPU/RAM retry → edge |
+| `tts.backend` / `fallback_to_edge` | `auto` (default: `voxcpm` clone on the GPU when VRAM ≥ 7.5 GB → `chatterbox` on 5–7.5 GB cards → `voxcpm` on the CPU in system RAM when RAM ≥ 12 GB → `xtts` on small GPUs / CPU and `mms` for ur/bn in student mode → `edge` draft; Bengali uses edge in permissive mode) \| `voxcpm` \| `chatterbox` \| `xtts` \| `mms` \| `edge`; clone failure on GPU → CPU/RAM retry → edge |
 | `tts.chatterbox_model` / `exaggeration` / `cfg_weight` | low-VRAM clone (MIT, 0.5B, 23 languages incl. Hindi, ~2–4 GB): repo id (`ResembleAI/chatterbox`), expressiveness 0.5 (0 = flat, 1 = dramatic), pacing hint 0.5 (lower = slower) |
+| `tts.xtts_model` / `mms_model` | student-mode backends: XTTS-v2 model id (`tts_models/multilingual/multi-dataset/xtts_v2`, CPML) and optional MMS-TTS repo override (`null` → `facebook/mms-tts-*` for ur/bn/hi/tr, CC-BY-NC) |
+| `tts.denoise_refs` | `auto` (default: DeepFilterNet3-denoise the clean reference clips when `deepfilternet` is installed) \| `true` (auto-install it) \| `off` |
 | `tts.device` / `cpu_clone` | `auto` (GPU for the clone) \| `cpu` (force the clone into system RAM, e.g. CPU-only PC with ≥ 12 GB RAM); `cpu_clone: true` = small-GPU RAM fallback on, `false` = Edge draft instead |
 | `tts.edge_voices_by_lang` | optional per-language draft-voice override, e.g. `{ur: ["ur-PK-UzmaNeural", "ur-PK-AsadNeural"]}`; built-in locale voices exist for all 32 dub languages (`tts.edge_voices` is only the fallback) |
 | `timing.max_audio_stretch` | default 0.10 (+10% speech speed-up before the picture bends) |
@@ -401,10 +450,11 @@ tts:
 | `timing.lipsync_min_video_speed` / `lipsync_max_video_speed` | 0.88 / 1.12 — the wider band used when `lipsync.enabled` is true (the mouth is re-rendered) |
 | `render.duck_db` | sidechain ducking of the bed under each dub line, dB (6.0; 0 = off) |
 | `render.loudnorm` / `loudness_lufs` / `true_peak_db` | two-pass EBU R128 loudness normalisation of the final mix (on, −14 LUFS, −1.5 dBTP; −16 podcast, −23 broadcast) |
-| `lipsync.enabled` / `command` / `timeout` | optional lip-sync step (off by default): argv template of a local MuseTalk / LatentSync tool with `{video} {audio} {out} {workdir}` placeholders; the tool writes the lip-synced mp4 to `{out}`; a failure keeps the plain video and is reported in QA (timeout 3600 s) |
+| `lipsync.enabled` / `command` / `timeout` | optional lip-sync step (off by default): argv template of a local MuseTalk / LatentSync / InfiniteTalk tool with `{video} {audio} {out} {workdir} {plan}` placeholders; `{plan}` = `lipsync_plan.json` (shots + dub lines with speaker and new timings); the tool writes the lip-synced mp4 to `{out}`; a failure keeps the plain video and is reported in QA (timeout 3600 s) |
 | `render.bed` | `separated` (default: Demucs vocal separation — music/SFX only, original speech removed, per-shot retimed), `original` (original track as bed), `demucs` (alias of separated), `none` (voices only — the UI's "Remove background sound") |
 | `tts.clean_refs` | default `true` — voice-reference clips for the VoxCPM clone are cut from the Demucs-isolated speech (`vocals_demucs.wav`) instead of the raw mix; any separation problem falls back to the raw audio. The reference transcript only uses the lines of that turn's speaker (no other host's words in the prompt) |
 | `render.bed_model` / `bed_device` | `auto` → `htdemucs_ft` on a CUDA GPU, `htdemucs` on CPU; or a Demucs model name; device `auto` \| `cpu` \| `cuda` |
+| `render.bed_separator` / `roformer_model` | `demucs` (default) \| `roformer` (Mel-Band RoFormer via `audio-separator`, vocals SDR ~12.9 vs ~8.4) \| `auto` (roformer when installed, else Demucs); model filename default `model_mel_band_roformer_ep_317_sdr_12.9755.ckpt` |
 | `render.bed_volume` | bed gain under the dub (0.45) |
 | `chunk.enabled` | default `true` — videos longer than `chunk.max_seconds` are cut after sentences (at pauses), dubbed per piece and stitched (`--no-chunk` disables) |
 | `chunk.min_seconds` / `max_seconds` | the cut window: **5–6 min** — no cut before 300 s into a piece, a cut is placed by 360 s (at a pause); videos up to 360 s run single pass |
@@ -436,7 +486,8 @@ duborchestra/
 │   ├── update.py        guarded auto-update (git fast-forward + self-check + rollback) + job lock
 │   ├── fetch.py         YouTube-only link import via yt-dlp (URL whitelist, quality pick, plain-word errors)
 │   ├── models.py        Word / AsrSegment / DiarTurn / Line
-│   ├── languages.py     language coverage
+│   ├── languages.py     language coverage (VoxCPM2, XTTS-v2, MMS-TTS, Edge voices, draft-only targets)
+│   ├── registry.py      license-tagged model registry: every candidate per stage, permissive vs non-commercial (`duborchestra models`)
 │   ├── pipeline.py      stage runner with caching (9 stages)
 │   ├── universal.py     UniversalDubber: any duration -> single pass or chunked pieces + speaker bank + stitch
 │   ├── chunker.py       pause detection (ffmpeg silencedetect), sentence-aware chunk planning (5-6 min window), piece cutting
@@ -444,9 +495,9 @@ duborchestra/
 │   ├── nemotron_diarize.py  default diarizer: NVIDIA Nemotron 3 Diarization ONNX (token-free, SHA-256-pinned download, numpy mel front-end, streaming speaker cache)
 │   ├── sherpa_diarize.py  token-free fallback diarization backend: sherpa-onnx ONNX models auto-download (GitHub releases) + TitaNet embeddings
 │   ├── hftoken.py       Hugging Face token handling: lookup order (config -> env -> ~/.duborchestra/hf_token), mask, format check, live validation (whoami + pyannote community-1 terms), save/clear
-│   ├── cli.py           no-arg = UI; run [--no-chunk] / ui / update / doctor [--install-gpu] / stages / langs
+│   ├── cli.py           no-arg = UI; run [--no-chunk] / ui / update / doctor [--install-gpu] / stages / langs / models
 │   ├── stages/          extract, shots, asr, diarize, segments, translate, tts, align, render, lipsync
-│   ├── utils/           ffmpeg (incl. stitch_videos), srt, ass (subtitle styling), json
+│   ├── utils/           ffmpeg (incl. stitch_videos), srt, ass (subtitle styling), json, denoise (DeepFilterNet3)
 │   └── ui/
 │       ├── app.py       Gradio UI (HeyGen-style flow + live terminal console, one subprocess per job)
 │       ├── hostenv.py   host detection (local / colab / kaggle / remote) -> exposure plan, SSH/RunPod hint
@@ -464,6 +515,7 @@ duborchestra/
 │   ├── test_blueprint_audio.py  23 tests (ducking gain profile: unity in pauses, −6 dB under the line, 40 ms attack / 280 ms release ramps, overlaps take the deepest dip, lines without audio ignored; two-pass EBU R128 loudnorm on real ffmpeg: quiet tone lifted to the target, loud tone brought down under the −1.5 dBTP ceiling, silent / unreadable files untouched; build_audio: bed ducked only under the dub line, ducking off, loudness applied to the final mix and recorded in `info`; lip-sync adapter: placeholder template, disabled, no command, failing / missing tool, no output, successful output; end-to-end `run_render` QA on a 3 s test pattern: slow-motion shot + needs_rewrite warnings, lip-sync requested without a tool warned, lip-sync tool output replaces final.mp4, failure keeps the plain video)
 │   ├── test_render_bed.py       22 tests (vocal-separated bed: Demucs separation + cache + fallbacks with fake torch/demucs (the bed is the sum of the non-vocal stems drums/bass/other; a ready-made `no_vocals` stem is used directly when a build provides one; a vocals-only result becomes mix − vocals; the vocals stem is also written for clean clone references; a failed separation drops the bed — the original voices are never mixed under the dub), atempo chains, per-shot bed retiming against a real ffmpeg retime vs the drifting global retime, slowed shot really stretches (ffmpeg `-t` before `-i`) and a sped-up shot really shortens; end-to-end solve -> retime -> mix -> mux: the reel is stretched to the dub timeline, final.mp4 as long as total_new)
 │   ├── test_hftoken.py          24 tests (HF token flow: mask/format, save/load/clear in DUBORCHESTRA_HOME, 0600 file permissions, env beats file, live check (whoami + model terms), CLI `duborchestra token`, UI helpers: job env HF_TOKEN injection, status markdown, save_hf_token outcomes)
+│   ├── test_student_mode.py     40 tests (student mode `models.license: any`: license-tagged registry + table, policy modes, student hardware plan (permissive unchanged; 4 GB GPU → xtts/cuda, CPU PC → xtts/cpu, 12 GB → voxcpm, 6 GB → chatterbox, 4 GB+16 RAM → voxcpm CPU-RAM, ur/bn → mms/cpu, ja → xtts), XTTS-v2 backend with fake torch/TTS (language code, zh→zh-cn, speaker_wav, device fallback), MMS-TTS backend with fake transformers/soundfile (repo per language, 16 kHz, override, unknown raises), run_tts guards (xtts/mms unsupported → edge), dependency specs, translation context lines + speaker gender prompt, DeepFilterNet3 reference denoise (cache, failure fallback, clean-refs wiring per backend), Mel-Band RoFormer separation (cache, vocals-only → mix−vocals, failure → Demucs, auto/demucs selection), lip-sync `{plan}` placeholder + `lipsync_plan.json` end-to-end in `run_render`)
 │   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed; burns subtitles, then SRT-file mode)
 ├── .github/workflows/tests.yml   GitHub Actions: test suite + smoke render on every push (no GPU, no models)
 ├── quickstart.py              the one-liner bootstrapper (stdlib only: clone/update, private venv, editable install, hand-over)
@@ -480,7 +532,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 471 tests, no GPU
+python -m unittest discover -s tests -v     # 511 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 
@@ -491,8 +543,10 @@ The same two commands run in GitHub Actions on every push (`.github/workflows/te
 - **v0.2** glossary editor + per-speaker voice map persisted in `speakers.json` (reuse across episodes).
 - **v0.3** SRT burn-in presets, batch mode (one config, many episodes), Nemotron fp16/int8 ONNX variants.
 - **v0.3** Hugging Face Space (Colab runner and UI auto-exposure on Kaggle/Colab/headless are done).
+- **v0.4** wire Maya 2 Native (Apache-2.0, 11 Indic languages, short-audio clone) as a permissive Hindi clone option; automatic speaker-gender detection; optional OpenAudio S1-mini / F5-TTS backends in student mode.
 
 ## Ethics & licenses
 
 - Voice cloning needs **written consent** from the speaker; label AI-dubbed content where the platform requires it.
-- Code: **MIT**. Models are downloaded separately by the user and keep their own licenses (faster-whisper MIT, NVIDIA Nemotron 3 Diarization OpenMDW-1.1, pyannote MIT, sherpa-onnx Apache-2.0, Hy-MT3-7B Apache-2.0, VoxCPM2 Apache-2.0, Demucs MIT). No weights are redistributed in this repo.
+- Code: **MIT**. Models are downloaded separately by the user and keep their own licenses (faster-whisper MIT, NVIDIA Nemotron 3 Diarization OpenMDW-1.1, pyannote MIT, sherpa-onnx Apache-2.0, Hy-MT3-7B Apache-2.0, VoxCPM2 Apache-2.0, Chatterbox MIT, Demucs MIT, DeepFilterNet3 MIT, Mel-Band RoFormer MIT). No weights are redistributed in this repo.
+- **Student mode (`models.license: any`)** adds non-commercial open weights: XTTS-v2 (Coqui Public Model License — non-commercial, model and outputs) and MMS-TTS (CC-BY-NC 4.0). The default `permissive` policy never selects them. Use student mode for learning, research and personal projects; for paid client work keep `license: permissive` or deliver with the permissive chain. `duborchestra models` shows each model's license class.
