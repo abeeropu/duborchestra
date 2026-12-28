@@ -796,23 +796,59 @@ def _tunnel_banner(url: str) -> str:
     ])
 
 
-def _keep_alive(note: str = "") -> None:
-    """Block the current cell/terminal while the UI server thread is running."""
+def _keep_alive(note: str = "", watch=None) -> None:
+    """Block the current cell/terminal while the UI server thread is running.
+
+    `watch` is called about once a second (used to notice that the tunnel process died).
+    """
     if note:
         print(note, flush=True)
     try:
         while True:
             time.sleep(1.0)
+            if watch is not None:
+                try:
+                    watch()
+                except Exception:  # noqa: BLE001 - never let a watcher stop the server
+                    pass
     except KeyboardInterrupt:
         print("\n[ui] stopped.", flush=True)
 
 
-def _start_tunnel(port: int, workdir) -> str | None:
+TUNNEL_RESTARTS = 3
+
+
+def _start_tunnel(port: int, workdir, state: dict | None = None) -> str | None:
     print("[ui] starting a public tunnel (cloudflared quick tunnel, no account needed)...", flush=True)
-    url, _proc = tunnel.start_quick_tunnel(port, workdir, log=print)
+    url, proc = tunnel.start_quick_tunnel(port, workdir, log=print)
+    if state is not None:
+        state["proc"] = proc
+        state["url"] = url
     if url:
         _tunnel_banner(url)
     return url
+
+
+def _tunnel_watch(port: int, workdir, state: dict, max_restarts: int = TUNNEL_RESTARTS):
+    """Keep-alive hook: cloudflared died (killed / network drop) -> open a fresh link and print its banner."""
+    def watch() -> None:
+        proc = state.get("proc")
+        if proc is None or proc.poll() is None:
+            return
+        used = int(state.get("restarts", 0))
+        if used >= max_restarts:
+            if not state.get("gave_up"):
+                state["gave_up"] = True
+                print(f"[ui] the public tunnel stopped for good (code {proc.returncode}); "
+                      "restart the cell to get a new link.", flush=True)
+            return
+        state["restarts"] = used + 1
+        print(f"[ui] the tunnel process stopped (code {proc.returncode}) - opening a new public link "
+              f"({state['restarts']}/{max_restarts})...", flush=True)
+        _start_tunnel(port, workdir, state)
+        if state.get("proc") is None:
+            print("[ui] could not reopen the tunnel; the UI is still running on this host only.", flush=True)
+    return watch
 
 
 def _share_fallback(demo, launch_kw: dict) -> bool:
@@ -886,8 +922,10 @@ def _serve(demo, cfg, launch_kw: dict) -> None:
             except Exception as exc:  # noqa: BLE001
                 print(f"[ui] Colab proxy unavailable ({exc}) - trying a public tunnel instead", flush=True)
 
-    if _start_tunnel(port, workdir):
-        _keep_alive("[ui] keep this cell / terminal running while you use the UI (Ctrl+C to stop).")
+    tunnel_state: dict = {}
+    if _start_tunnel(port, workdir, tunnel_state):
+        _keep_alive("[ui] keep this cell / terminal running while you use the UI (Ctrl+C to stop).",
+                    watch=_tunnel_watch(port, workdir, tunnel_state))
         return
 
     print("[ui] tunnel failed - falling back to a Gradio share link...", flush=True)

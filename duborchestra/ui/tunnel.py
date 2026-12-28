@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -109,9 +110,70 @@ def ensure_cloudflared(workdir: str | os.PathLike, log=print) -> str | None:
         return None
 
 
+def probe_tunnel(url: str, timeout: float = 8.0) -> tuple[bool, str]:
+    """Request the public URL through Cloudflare's edge.
+
+    Returns (True, "HTTP <code>") when the tunnel actually forwards to the local UI. Cloudflare answers
+    "Error 1033 / Argo Tunnel error" with HTTP 530 while the connector is not registered, so a printed URL
+    alone does not mean the link works.
+    """
+    req = urllib.request.Request(url.rstrip("/") + "/", headers={"User-Agent": "duborchestra-tunnel-check"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            code = int(getattr(r, "status", 200) or 200)
+            try:
+                r.read(256)
+            except Exception:  # noqa: BLE001
+                pass
+        return (200 <= code < 400, f"HTTP {code}")
+    except urllib.error.HTTPError as exc:
+        return (200 <= int(exc.code) < 400, f"HTTP {exc.code}")
+    except Exception as exc:  # noqa: BLE001 - DNS failure, timeout, TLS error, ...
+        return (False, f"{type(exc).__name__}: {exc}")
+
+
+def _wait_until_reachable(url: str, proc: subprocess.Popen, timeout: float, probe) -> tuple[bool, str]:
+    """Poll the public URL until it answers or cloudflared exits / timeout expires."""
+    deadline = time.time() + max(0.0, timeout)
+    why = "not checked"
+    while True:
+        if proc.poll() is not None:
+            return False, f"cloudflared exited with code {proc.returncode}"
+        ok, why = probe(url)
+        if ok:
+            return True, why
+        if time.time() >= deadline:
+            return False, why
+        time.sleep(1.0)
+
+
+def _log_tail(tail: list[str], log, limit: int = 4) -> None:
+    for line in [ln for ln in tail if ln.strip()][-limit:]:
+        log(f"[ui] cloudflared: {line[:200]}")
+
+
+def _terminate(proc: subprocess.Popen) -> None:
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if proc.stdout is not None:
+            proc.stdout.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def start_quick_tunnel(port: int, workdir: str | os.PathLike, log=print,
-                       timeout: float = 45.0) -> tuple[str | None, subprocess.Popen | None]:
-    """Start `cloudflared tunnel --url http://127.0.0.1:<port>` and return (public_url, proc)."""
+                       timeout: float = 45.0, verify_timeout: float = 40.0,
+                       probe=probe_tunnel) -> tuple[str | None, subprocess.Popen | None]:
+    """Start `cloudflared tunnel --url http://127.0.0.1:<port>` and return (public_url, proc).
+
+    The URL is only returned once it has been fetched through Cloudflare's edge (so it really opens the
+    local UI). If cloudflared prints a URL but the link stays on "Error 1033" or the process dies, the
+    cloudflared log tail is printed and (None, None) is returned so the caller can fall back.
+    """
     exe = ensure_cloudflared(workdir, log)
     if not exe:
         return None, None
@@ -146,11 +208,19 @@ def start_quick_tunnel(port: int, workdir: str | os.PathLike, log=print,
     while time.time() < deadline and found["url"] is None and proc.poll() is None:
         time.sleep(0.2)
     if found["url"]:
-        atexit.register(lambda: proc.poll() is None and proc.terminate())
-        return found["url"], proc
+        url = found["url"]
+        log(f"[ui] cloudflared printed {url} - checking that it opens the UI...")
+        ok, why = _wait_until_reachable(url, proc, verify_timeout, probe)
+        if ok:
+            log(f"[ui] tunnel is reachable ({why})")
+            atexit.register(lambda: proc.poll() is None and proc.terminate())
+            return url, proc
+        log(f"[ui] tunnel URL {url} does not open the UI ({why})"
+            + (" - cloudflared is still running" if proc.poll() is None else ""))
+        _log_tail(tail, log)
+        _terminate(proc)
+        return None, None
     log("[ui] cloudflared did not return a public URL" + (f" ({tail[-1][:160]})" if tail else ""))
-    try:
-        proc.terminate()
-    except Exception:  # noqa: BLE001
-        pass
+    _log_tail(tail, log, limit=2)
+    _terminate(proc)
     return None, None

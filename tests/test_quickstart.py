@@ -793,6 +793,66 @@ class TestBootstrapMain(unittest.TestCase):
         self.assertEqual(seen[-1]["allowed_paths"], kaggle)
         self.assertTrue(all(kw.get("allowed_paths") == kaggle for kw in seen))
 
+    def test_tunnel_watch_reopens_a_dead_tunnel_and_gives_up_after_three_tries(self):
+        from duborchestra.ui import app as ui_app
+
+        class Proc:
+            def __init__(self, rc):
+                self.returncode = rc
+                self.alive = rc is None
+
+            def poll(self):
+                return None if self.alive else self.returncode
+
+        state = {"proc": Proc(1), "url": None}
+        started = []
+
+        def fake_start(port, workdir, state=None):
+            started.append(port)
+            state["proc"] = Proc(None)   # the fresh tunnel starts alive
+            state["url"] = f"https://t{len(started)}.trycloudflare.com"
+            return state["url"]
+
+        watch = ui_app._tunnel_watch(7860, "work", state, max_restarts=3)
+        with mock.patch.object(ui_app, "_start_tunnel", side_effect=fake_start), \
+                mock.patch("builtins.print") as p:
+            watch()                      # dead -> restart 1
+            watch()                      # alive -> nothing
+            self.assertEqual(len(started), 1)
+            state["proc"] = Proc(2)
+            watch()                      # restart 2
+            state["proc"] = Proc(3)
+            watch()                      # restart 3
+            state["proc"] = Proc(4)
+            watch()                      # budget used up -> gives up
+            state["proc"] = Proc(4)
+            watch()                      # stays quiet afterwards
+        self.assertEqual(started, [7860, 7860, 7860])
+        msgs = " ".join(str(c.args[0]) for c in p.call_args_list if c.args)
+        self.assertIn("opening a new public link (1/3)", msgs)
+        self.assertIn("opening a new public link (3/3)", msgs)
+        self.assertEqual(msgs.count("stopped for good"), 1)
+        # a restart that cannot open a new link says so instead of looping silently
+        state2 = {"proc": Proc(1)}
+        with mock.patch.object(ui_app, "_start_tunnel",
+                               side_effect=lambda port, workdir, state=None: state.update(proc=None) or None), \
+                mock.patch("builtins.print") as p2:
+            ui_app._tunnel_watch(7860, "work", state2, max_restarts=3)()
+        msgs2 = " ".join(str(c.args[0]) for c in p2.call_args_list if c.args)
+        self.assertIn("could not reopen the tunnel", msgs2)
+
+    def test_keep_alive_calls_the_watch_hook(self):
+        from duborchestra.ui import app as ui_app
+        calls = []
+
+        def watch():
+            calls.append(1)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(ui_app.time, "sleep", lambda s: None):
+            ui_app._keep_alive("", watch=watch)
+        self.assertEqual(len(calls), 1)
+
     def test_downloads_root_per_host_and_env_override(self):
         from duborchestra.ui import app as ui_app
         with mock.patch.dict(os.environ, {}, clear=False):

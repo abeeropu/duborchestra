@@ -265,13 +265,17 @@ running** (`ui/hostenv.py` decides, `ui/tunnel.py` opens the tunnel):
 |---|---|
 | Windows / macOS / Linux desktop | opens `http://127.0.0.1:7860` in your default browser (`ui.inbrowser: true`) |
 | **Google Colab** | starts the server and opens a **Colab port-proxy tab** (`google.colab.output.serve_kernel_port_as_window`) — private, no tunnel, no public URL |
-| **Kaggle notebook** | downloads `cloudflared` once (~40 MB) into `<workdir>/tools/`, opens a **quick tunnel** (free, no account) and prints a banner with `https://<random-words>.trycloudflare.com` — open it in any browser; the same full UI |
+| **Kaggle notebook** | downloads `cloudflared` once (~40 MB) into `<workdir>/tools/`, opens a **quick tunnel** (free, no account), **verifies that the public URL really opens the UI through Cloudflare** and only then prints the banner with `https://<random-words>.trycloudflare.com` — open it in any browser; the same full UI |
 | Headless server / SSH / RunPod | prints the `ssh -L 7860:127.0.0.1:7860 <user>@<host>` command, the RunPod proxy URL if `RUNPOD_POD_ID` is set, and `duborchestra ui --tunnel cloudflared` |
 | Docker | same as a desktop inside the container — publish `7860:7860` |
 
-- **Fallbacks on Kaggle/Colab:** if the tunnel cannot be opened (download blocked, timeout) DubOrchestra closes
-  the non-blocking server and relaunches with a **Gradio share link**; if that fails too it prints the headless
-  hint. The UI keeps running on the host either way.
+- **Fallbacks on Kaggle/Colab:** if the tunnel cannot be opened (download blocked, timeout) **or the
+  `trycloudflare.com` URL stays on Cloudflare "Error 1033 / Argo Tunnel error"** (cloudflared printed a link but
+  the connector never registered), DubOrchestra prints the last `cloudflared:` log lines, closes the non-blocking
+  server and relaunches with a **Gradio share link**; if that fails too it prints the headless hint. The UI keeps
+  running on the host either way.
+- **The tunnel is watched while the cell runs:** if cloudflared dies (killed, network drop), DubOrchestra starts
+  it again and prints a **new** link banner (up to 3 times), instead of leaving a dead link on screen.
 - **Keep the cell/terminal running** while you use a tunnel or Colab-proxy UI — the link is a child process and
   dies when you stop it. The quick-tunnel URL is random per run and **public**: anyone with the link can open the
   UI until you stop it.
@@ -414,11 +418,11 @@ duborchestra/
 │       └── tunnel.py    cloudflared quick tunnel: download once, start, parse the public https URL
 ├── tests/
 │   ├── test_core.py     31 unit tests (timing solver, segments, prompt, srt, ass subtitles, routing, config defaults, malformed translation items, per-stage GPU memory release, ASR audio pre-decoded with ffmpeg so faster-whisper never hits PyAV)
-│   ├── test_update_hardware.py  65 tests (per-stage hardware plans, torch version.py parsing for old `cuda = '…'` and new `cuda: Optional[str] = '…'` builds, runtime CUDA probe (a CUDA torch that cannot init the GPU falls back to CPU without reinstalling in a loop), CUDA-lib path/preload for the llama.cpp CUDA wheel probe, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel)
+│   ├── test_update_hardware.py  68 tests (per-stage hardware plans, torch version.py parsing for old `cuda = '…'` and new `cuda: Optional[str] = '…'` builds, runtime CUDA probe (a CUDA torch that cannot init the GPU falls back to CPU without reinstalling in a loop), CUDA-lib path/preload for the llama.cpp CUDA wheel probe, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel (URL parsed, verified through Cloudflare's edge, Cloudflare Error 1033 / dead cloudflared rejected with the log tail))
 │   ├── test_fetch_format.py     19 tests (YouTube-only whitelist, yt-dlp command + retry, error mapping, rotation-aware probe, subtitle scale, UI import stream)
 │   ├── test_languages_subtitles.py  36 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, SRT-file vs burn render modes, UI subtitle options, finished UI jobs copied to Downloads)
 │   ├── test_universal.py        36 tests (5-6 min sentence-pause planning: longest pause wins, short breaths skipped, hard max, stub tail absorbed, hard-cut fallback; silence detection; real cut + stitch; SpeakerBank identity + degradation; speaker bank in segments/tts; UniversalDubber chunk/stitch/merged SRT/resume/force/partial-stage run; force or new input re-cuts pieces; --no-chunk)
-│   ├── test_quickstart.py       93 tests (one-line setup: quickstart env/app-dir/zip fallback + reuse/venv/install skip/old-python guard, cwd-shadow-proof hand-over; bootstrap argv mapping, ffmpeg bootstrap (Windows zip + Linux tar.xz, exe names and machine follow the requested platform so it passes on Linux CI), cloud secrets, Kaggle/Colab no-GPU tips + UI GPU banner, UI launch passes the job workdir in Gradio allowed_paths so results outside cwd/tmp are servable, results copied to Downloads per host (Kaggle working dir / Colab / ~/Downloads, env override) + browser auto-download JS, persistent cloud cache (Kaggle working dir / Colab Drive, symlink guard, legacy-cache move incl. plain files across filesystems, user env wins, pip-cache cap, prune), provisioning stages, workdir/export per host, shim launcher only in a venv; fresh-interpreter restart whenever pip installed/upgraded a package in-process; import preflight + clean self-heal of a broken numpy/pandas/gradio on notebook hosts + private-venv fallback; prebuilt llama.cpp wheel matrix + fallback, load-probe self-heal of a broken CUDA wheel (logs the real import error), CPU wheel on small GPUs, minimum-version checks for preinstalled packages, cwd-safe child commands; DUBORCHESTRA_WORKDIR precedence)
+│   ├── test_quickstart.py       95 tests (one-line setup: quickstart env/app-dir/zip fallback + reuse/venv/install skip/old-python guard, cwd-shadow-proof hand-over; bootstrap argv mapping, ffmpeg bootstrap (Windows zip + Linux tar.xz, exe names and machine follow the requested platform so it passes on Linux CI), cloud secrets, Kaggle/Colab no-GPU tips + UI GPU banner, UI launch passes the job workdir in Gradio allowed_paths so results outside cwd/tmp are servable, results copied to Downloads per host (Kaggle working dir / Colab / ~/Downloads, env override) + browser auto-download JS, persistent cloud cache (Kaggle working dir / Colab Drive, symlink guard, legacy-cache move incl. plain files across filesystems, user env wins, pip-cache cap, prune), provisioning stages, workdir/export per host, shim launcher only in a venv; fresh-interpreter restart whenever pip installed/upgraded a package in-process; import preflight + clean self-heal of a broken numpy/pandas/gradio on notebook hosts + private-venv fallback; prebuilt llama.cpp wheel matrix + fallback, load-probe self-heal of a broken CUDA wheel (logs the real import error), CPU wheel on small GPUs, minimum-version checks for preinstalled packages, cwd-safe child commands; DUBORCHESTRA_WORKDIR precedence)
 │   ├── test_sherpa_diarize.py   33 tests (fallback sherpa-onnx diarization: backend resolution auto->nemotron / sherpa / pyannote, dependency specs, model download/extract/cache from GitHub releases with local overrides, diarize turn mapping + config wiring, TitaNet embedding normalisation, nemotron -> pyannote -> sherpa fallback chain in the diarize stage and in SpeakerBank embeddings)
 │   ├── test_nemotron_diarize.py 32 tests (default Nemotron 3 backend: golden mel filterbank/logmel values, decode + speaker numbering, speaker cache, chunked inference contract, SHA-256-pinned model download, diarize() wiring, optional real-model test)
 │   ├── test_render_bed.py       14 tests (vocal-separated bed: Demucs separation + cache + fallbacks with fake torch/demucs, atempo chains, per-shot bed retiming against a real ffmpeg retime vs the drifting global retime)
@@ -439,7 +443,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 383 tests, no GPU
+python -m unittest discover -s tests -v     # 388 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 

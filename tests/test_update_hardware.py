@@ -789,6 +789,7 @@ class TestTunnel(unittest.TestCase):
 
     def test_start_quick_tunnel_reads_url(self):
         from duborchestra.ui import tunnel
+        seen = []
         with tempfile.TemporaryDirectory() as td:
             exe = self._fake_cloudflared(
                 td,
@@ -796,10 +797,13 @@ class TestTunnel(unittest.TestCase):
                 + ("ping -n 30 127.0.0.1 >nul\n" if sys.platform == "win32" else "sleep 30\n"),
             )
             with mock.patch.object(tunnel, "ensure_cloudflared", lambda workdir, log=print: exe):
-                url, proc = tunnel.start_quick_tunnel(7860, td, log=lambda m: None, timeout=15)
+                url, proc = tunnel.start_quick_tunnel(
+                    7860, td, log=lambda m: None, timeout=15,
+                    probe=lambda u: (seen.append(u) or (True, "HTTP 200")))
             try:
                 self.assertEqual(url, "https://fake-tunnel-test.trycloudflare.com")
                 self.assertIsNotNone(proc)
+                self.assertEqual(seen, ["https://fake-tunnel-test.trycloudflare.com"])  # probed before returning
             finally:
                 if proc is not None:
                     proc.terminate()
@@ -807,6 +811,75 @@ class TestTunnel(unittest.TestCase):
                         proc.wait(timeout=10)
                     except Exception:  # noqa: BLE001
                         proc.kill()
+
+    def test_start_quick_tunnel_rejects_url_that_stays_on_error_1033(self):
+        from duborchestra.ui import tunnel
+        logs = []
+        with tempfile.TemporaryDirectory() as td:
+            exe = self._fake_cloudflared(
+                td,
+                "echo 2026-01-01T00:00:00Z INF https://dead-tunnel-test.trycloudflare.com\n"
+                "echo 2026-01-01T00:00:00Z ERR failed to run quick tunnel\n"
+                + ("ping -n 30 127.0.0.1 >nul\n" if sys.platform == "win32" else "sleep 30\n"),
+            )
+            with mock.patch.object(tunnel, "ensure_cloudflared", lambda workdir, log=print: exe):
+                url, proc = tunnel.start_quick_tunnel(
+                    7860, td, log=logs.append, timeout=15, verify_timeout=1.5,
+                    probe=lambda u: (False, "HTTP 530"))
+            self.assertIsNone(url)
+            self.assertIsNone(proc)
+        self.assertTrue(any("does not open the UI (HTTP 530)" in m for m in logs), logs)
+        self.assertTrue(any("cloudflared: " in m and "failed to run quick tunnel" in m for m in logs), logs)
+
+    def test_start_quick_tunnel_rejects_url_when_cloudflared_exits(self):
+        from duborchestra.ui import tunnel
+        logs = []
+        with tempfile.TemporaryDirectory() as td:
+            exe = self._fake_cloudflared(
+                td,
+                "echo 2026-01-01T00:00:00Z INF https://gone-tunnel.trycloudflare.com\n"
+                + ("ping -n 3 127.0.0.1 >nul\n" if sys.platform == "win32" else "sleep 2\n"),
+            )
+            with mock.patch.object(tunnel, "ensure_cloudflared", lambda workdir, log=print: exe):
+                url, proc = tunnel.start_quick_tunnel(
+                    7860, td, log=logs.append, timeout=15, verify_timeout=20,
+                    probe=lambda u: (False, "Connection refused"))
+            self.assertIsNone(url)
+            self.assertIsNone(proc)
+        self.assertTrue(any("does not open the UI" in m for m in logs), logs)
+
+    def test_probe_tunnel_accepts_http_and_rejects_cloudflare_error_page(self):
+        from duborchestra.ui import tunnel
+
+        class _Resp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n=-1):
+                return b"<html>DubOrchestra</html>"
+
+        with mock.patch.object(tunnel.urllib.request, "urlopen", lambda req, timeout=0: _Resp()):
+            ok, why = tunnel.probe_tunnel("https://ok.trycloudflare.com")
+        self.assertTrue(ok)
+        self.assertEqual(why, "HTTP 200")
+
+        def _err(code):
+            raise tunnel.urllib.error.HTTPError("https://x.trycloudflare.com/", code, "err", {}, None)
+
+        with mock.patch.object(tunnel.urllib.request, "urlopen", lambda req, timeout=0: _err(530)):
+            ok, why = tunnel.probe_tunnel("https://dead.trycloudflare.com")
+        self.assertFalse(ok)
+        self.assertEqual(why, "HTTP 530")
+        with mock.patch.object(tunnel.urllib.request, "urlopen",
+                               side_effect=tunnel.urllib.error.URLError("Name or service not known")):
+            ok, why = tunnel.probe_tunnel("https://nx.trycloudflare.com")
+        self.assertFalse(ok)
+        self.assertIn("URLError", why)
 
     def test_start_quick_tunnel_timeout_returns_none(self):
         from duborchestra.ui import tunnel
