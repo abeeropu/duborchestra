@@ -610,6 +610,16 @@ def _share_fallback(demo, launch_kw: dict) -> bool:
         return False
 
 
+def _in_notebook_kernel() -> bool:
+    """True only inside a live IPython kernel. Colab's port proxy (serve_kernel_port_as_window) needs the
+    kernel process itself - from a subprocess (the one-line launcher, `!` shell) it would do nothing."""
+    try:
+        from IPython import get_ipython  # type: ignore
+        return get_ipython() is not None
+    except Exception:  # noqa: BLE001 - IPython not installed (private venv) -> not a kernel
+        return False
+
+
 def _serve(demo, cfg, launch_kw: dict) -> None:
     env_kind, plan, port = exposure(cfg)
     workdir = cfg.get("workdir", "work") or "work"
@@ -642,14 +652,17 @@ def _serve(demo, cfg, launch_kw: dict) -> None:
     demo.launch(**kw)
 
     if plan == "colab-window":
-        try:
-            from google.colab import output as colab_output  # type: ignore
-            colab_output.serve_kernel_port_as_window(port)
-            print(f"[ui] Colab proxy window opened - the UI is in the new browser tab ({local_url}).", flush=True)
-            _keep_alive("[ui] keep this cell running while you use the UI (Ctrl+C to stop).")
-            return
-        except Exception as exc:  # noqa: BLE001
-            print(f"[ui] Colab proxy unavailable ({exc}) - trying a public tunnel instead", flush=True)
+        if not _in_notebook_kernel():
+            print("[ui] not inside the notebook kernel - opening a public tunnel link instead", flush=True)
+        else:
+            try:
+                from google.colab import output as colab_output  # type: ignore
+                colab_output.serve_kernel_port_as_window(port)
+                print(f"[ui] Colab proxy window opened - the UI is in the new browser tab ({local_url}).", flush=True)
+                _keep_alive("[ui] keep this cell running while you use the UI (Ctrl+C to stop).")
+                return
+            except Exception as exc:  # noqa: BLE001
+                print(f"[ui] Colab proxy unavailable ({exc}) - trying a public tunnel instead", flush=True)
 
     if _start_tunnel(port, workdir):
         _keep_alive("[ui] keep this cell / terminal running while you use the UI (Ctrl+C to stop).")

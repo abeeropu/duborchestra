@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import quickstart  # noqa: E402
-from duborchestra import bootstrap, cli, deps, hardware  # noqa: E402
+from duborchestra import bootstrap, cli, deps, hardware, preflight  # noqa: E402
 from duborchestra.config import Config  # noqa: E402
 from duborchestra.pipeline import STAGES  # noqa: E402
 
@@ -58,6 +58,8 @@ class TestQuickstart(unittest.TestCase):
         self.assertEqual(quickstart.env_kind({"KAGGLE_KERNEL_RUN_TYPE": "Interactive"}), "kaggle")
         self.assertEqual(quickstart.env_kind({"COLAB_GPU": "1"}), "colab")
         self.assertEqual(quickstart.env_kind({}), "local")
+        # if a host ever exposes both, the Kaggle notebook is the real machine
+        self.assertEqual(quickstart.env_kind({"KAGGLE_KERNEL_RUN_TYPE": "x", "COLAB_GPU": "1"}), "kaggle")
 
     def test_app_dir_per_machine(self):
         home = self.base / "home"
@@ -197,6 +199,43 @@ class TestQuickstart(unittest.TestCase):
         self.assertIn("sys.path[:]", quickstart._BOOT)          # cwd dropped -> a `duborchestra` folder in cwd cannot shadow
         self.assertEqual(captured["env"]["DUBORCHESTRA_HOME"], str(self.base / "h"))
         self.assertEqual(captured["env"]["PYTHONSAFEPATH"], "1")
+
+    def test_main_cloud_runs_clean_preflight_before_handover(self):
+        logs, calls = [], []
+
+        def fake_call(cmd, env=None):
+            calls.append(([str(c) for c in cmd], dict(env or {})))
+            return 0
+
+        env = {"KAGGLE_KERNEL_RUN_TYPE": "Interactive", "DUBORCHESTRA_HOME": str(self.base / "h")}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(quickstart, "fetch_source", lambda app, log=None, **kw: "git"), \
+                mock.patch.object(quickstart, "ensure_env", lambda kind, home, log=None: Path(sys.executable)), \
+                mock.patch.object(quickstart, "install", lambda *a, **kw: None), \
+                mock.patch.object(quickstart.subprocess, "call", fake_call):
+            rc = quickstart.main([], log=logs.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0][2], quickstart._PREFLIGHT)
+        self.assertEqual(calls[1][0][2], quickstart._BOOT)
+        self.assertEqual(calls[0][1]["PYTHONSAFEPATH"], "1")
+        self.assertEqual(calls[0][1]["DUBORCHESTRA_HOME"], str(self.base / "h"))
+
+    def test_main_local_skips_the_cloud_preflight(self):
+        calls = []
+
+        def fake_call(cmd, env=None):
+            calls.append([str(c) for c in cmd])
+            return 0
+
+        with mock.patch.dict(os.environ, {"DUBORCHESTRA_HOME": str(self.base / "h")}, clear=True), \
+                mock.patch.object(quickstart, "fetch_source", lambda app, log=None, **kw: "git"), \
+                mock.patch.object(quickstart, "ensure_env", lambda kind, home, log=None: Path(sys.executable)), \
+                mock.patch.object(quickstart, "install", lambda *a, **kw: None), \
+                mock.patch.object(quickstart.subprocess, "call", fake_call):
+            quickstart.main([], log=lambda *_: None)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][2], quickstart._BOOT)
 
     def test_main_rejects_old_python(self):
         logs: list[str] = []
@@ -382,10 +421,12 @@ class TestBootstrapMain(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _run_main(self, argv, env, cli_rc=0, fetch_result=None, venv=True):
+    def _run_main(self, argv, env, cli_rc=0, fetch_result=None, venv=True, heal_result=(True, ""), fallback=None,
+                  healed=(), reexec_rc=None):
         env = dict(env)
         env.setdefault("DUBORCHESTRA_HOME", str(self.base / "h"))
-        calls = {"cli": None, "shim": 0, "export": [], "ffmpeg": 0, "workdir": None, "hf_token": None}
+        calls = {"cli": None, "shim": 0, "export": [], "ffmpeg": 0, "workdir": None, "hf_token": None,
+                 "heal": [], "fallback": [], "reexec": []}
 
         def fake_cli(args):
             calls["cli"] = list(args)
@@ -397,6 +438,22 @@ class TestBootstrapMain(unittest.TestCase):
             calls["export"].append((Path(workdir), Path(dest)))
             return [Path(dest) / "final.mp4"]
 
+        def fake_heal(py, modules, log=None, healed=None):
+            calls["heal"].append((str(py), tuple(modules)))
+            if healed is not None and heal_result[0]:
+                healed.extend(healed_dists)
+            return heal_result
+
+        healed_dists = list(healed)
+
+        def fake_call(cmd, env=None):
+            calls["reexec"].append(([str(c) for c in cmd], dict(env or {})))
+            return reexec_rc if reexec_rc is not None else 0
+
+        def fake_fallback(home, args, log=None):
+            calls["fallback"].append((Path(home), list(args)))
+            return 7
+
         logs: list[str] = []
         mods = [
             mock.patch.dict(os.environ, env, clear=True),
@@ -404,6 +461,9 @@ class TestBootstrapMain(unittest.TestCase):
             mock.patch.object(bootstrap, "ensure_ffmpeg", lambda home, log=None: calls.__setitem__("ffmpeg", calls["ffmpeg"] + 1)),
             mock.patch.object(bootstrap, "provision",
                               lambda cfg, log=None: {"summary": {"installed": ["x"], "failed": []}, "profile": "p"}),
+            mock.patch.object(bootstrap.preflight, "heal", fake_heal),
+            mock.patch.object(bootstrap.subprocess, "call", fake_call),
+            mock.patch.object(bootstrap, "fallback_venv", fake_fallback),
             mock.patch.object(bootstrap.cli, "main", fake_cli),
             mock.patch.object(bootstrap, "install_shim",
                               lambda home, log=None: calls.__setitem__("shim", calls["shim"] + 1)),
@@ -489,10 +549,212 @@ class TestBootstrapMain(unittest.TestCase):
                 mock.patch.object(bootstrap, "load_cloud_secrets", fake_secrets), \
                 mock.patch.object(bootstrap, "ensure_ffmpeg", lambda home, log=None: None), \
                 mock.patch.object(bootstrap, "provision", lambda cfg, log=None: {"summary": {}, "profile": "p"}), \
+                mock.patch.object(bootstrap.preflight, "heal", lambda *a, **kw: (True, "")), \
                 mock.patch.object(bootstrap.cli, "main", fake_cli):
             rc = bootstrap.main(["doctor"], log=lambda *_: None)
         self.assertEqual(rc, 0)
         self.assertEqual(calls["token"], "hf_secret")
+
+    def test_preflight_checks_gradio_for_ui_only(self):
+        rc, calls, _ = self._run_main([], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls["heal"], [(sys.executable, ("numpy", "numpy.ma", "pandas", "gradio"))])
+        rc, calls, _ = self._run_main(["doctor"], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive"})
+        self.assertEqual(calls["heal"], [(sys.executable, ("numpy", "numpy.ma"))])
+
+    def test_heal_repair_restarts_in_a_fresh_interpreter(self):
+        rc, calls, logs = self._run_main([], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive"},
+                                         healed=["numpy"], reexec_rc=3)
+        self.assertEqual(rc, 3)
+        self.assertIsNone(calls["cli"])                       # the stale-import process must not run the app
+        self.assertEqual(len(calls["reexec"]), 1)
+        cmd, env = calls["reexec"][0]
+        self.assertEqual(cmd[:3], [sys.executable, "-c", bootstrap._BOOT_CHILD])
+        self.assertEqual(cmd[3:], [])
+        self.assertEqual(env["DUBORCHESTRA_HEAL_ROUND"], "1")
+        self.assertEqual(env["PYTHONSAFEPATH"], "1")
+        self.assertTrue(any("fresh interpreter" in ln for ln in logs))
+
+    def test_heal_repair_reexec_is_capped(self):
+        rc, calls, _ = self._run_main([], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive", "DUBORCHESTRA_HEAL_ROUND": "3"},
+                                      healed=["numpy"])
+        self.assertEqual(calls["reexec"], [])
+        self.assertEqual(calls["cli"], ["ui"])
+
+    def test_cloud_heal_failure_falls_back_to_private_venv(self):
+        rc, calls, logs = self._run_main([], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive"},
+                                         heal_result=(False, "AttributeError: 'numpy.ufunc' object has no attribute '__qualname__'"))
+        self.assertEqual(rc, 7)
+        self.assertIsNone(calls["cli"])
+        self.assertEqual(len(calls["fallback"]), 1)
+        self.assertEqual(calls["fallback"][0][1], [])
+        self.assertTrue(any("broken in this Python environment" in ln for ln in logs))
+        self.assertTrue(any("private environment" in ln for ln in logs))
+
+    def test_cloud_inside_fallback_venv_does_not_recurse(self):
+        rc, calls, _ = self._run_main([], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive", "DUBORCHESTRA_IN_VENV": "1"},
+                                      heal_result=(False, "boom"))
+        self.assertEqual(calls["fallback"], [])
+        self.assertEqual(rc, 0)                               # CLI still gets its chance (e.g. `doctor`)
+
+    def test_local_heal_failure_warns_but_runs_the_cli(self):
+        rc, calls, logs = self._run_main([], {"DUBORCHESTRA_HOME": str(self.base / "h")}, heal_result=(False, "boom"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls["fallback"], [])
+        self.assertEqual(calls["cli"], ["ui"])
+        self.assertTrue(any("WARNING" in ln for ln in logs))
+
+
+# --------------------------------------------------------------------------- preflight / self-heal helpers
+_NUMPY_TB = '''Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+  File "/usr/local/lib/python3.13/dist-packages/gradio/__init__.py", line 3, in <module>
+    import gradio._simple_templates
+  File "/usr/local/lib/python3.13/dist-packages/gradio/caching.py", line 18, in <module>
+    import pandas as pd
+  File "/usr/local/lib/python3.13/dist-packages/pandas/core/construction.py", line 20, in <module>
+    from numpy import ma
+  File "/usr/local/lib/python3.13/dist-packages/numpy/ma/core.py", line 1259, in <module>
+    exp = _MaskedUnaryOperation(umath.exp)
+  File "/usr/local/lib/python3.13/dist-packages/numpy/ma/core.py", line 957, in __init__
+    self.__qualname__ = ufunc.__qualname__
+AttributeError: 'numpy.ufunc' object has no attribute '__qualname__'
+'''
+
+
+class TestBootstrapHeal(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_candidate_packages_prefers_deepest_frame(self):
+        self.assertEqual(preflight.candidate_packages(_NUMPY_TB)[0], "numpy")
+        self.assertEqual(preflight.candidate_packages(_NUMPY_TB)[:3], ["numpy", "pandas", "gradio"])
+
+    def test_candidate_packages_missing_module_first(self):
+        tb = ('  File "/x/site-packages/gradio/__init__.py", line 3, in <module>\n'
+              '  File "/x/site-packages/gradio/blocks.py", line 10, in <module>\n'
+              "ModuleNotFoundError: No module named 'pydantic_core'\n")
+        self.assertEqual(preflight.candidate_packages(tb)[0], "pydantic_core")
+
+    def test_probe_imports_real_interpreter(self):
+        ok, err = preflight.probe(sys.executable, ("json", "sys"))
+        self.assertTrue(ok)
+        self.assertEqual(err, "")
+        ok, err = preflight.probe(sys.executable, ("no_such_module_duborchestra_xyz",))
+        self.assertFalse(ok)
+        self.assertIn("No module named 'no_such_module_duborchestra_xyz'", err)
+
+    def test_preflight_modules(self):
+        self.assertEqual(preflight.modules_for([]), ("numpy", "numpy.ma", "pandas", "gradio"))
+        self.assertEqual(preflight.modules_for(["ui", "--port", "8080"]), ("numpy", "numpy.ma", "pandas", "gradio"))
+        self.assertEqual(preflight.modules_for(["run", "--input", "a.mp4"]), ("numpy", "numpy.ma"))
+        self.assertEqual(preflight.modules_for(["doctor"]), ("numpy", "numpy.ma"))
+
+    def test_heal_imports_reinstalls_the_culprit_cleanly(self):
+        results = [(False, _NUMPY_TB), (True, "")]
+        removed, installed, logs = [], [], []
+        healed: list[str] = []
+        with mock.patch.object(preflight, "dist_for", lambda py, top: "numpy" if top == "numpy" else None), \
+                mock.patch.object(preflight, "remove_package_files",
+                                  lambda py, dist, top=None: removed.append((dist, top)) or []):
+            ok, err = preflight.heal(sys.executable, ("numpy", "pandas", "gradio"), log=logs.append,
+                                     probe_fn=lambda py, mods: results.pop(0), installer=installed.append, healed=healed)
+        self.assertTrue(ok)
+        self.assertEqual(err, "")
+        self.assertEqual(removed, [("numpy", "numpy")])
+        self.assertEqual(installed, ["numpy"])
+        self.assertEqual(healed, ["numpy"])
+        self.assertTrue(any("cleanly reinstalling numpy" in ln for ln in logs))
+        self.assertTrue(any("fixed by reinstalling numpy" in ln for ln in logs))
+
+    def test_heal_imports_moves_to_the_next_candidate(self):
+        tb_pandas = _NUMPY_TB.replace("numpy/ma/core.py", "pandas/core/frame.py")
+        results = [(False, _NUMPY_TB), (False, tb_pandas), (True, "")]
+        installed = []
+        with mock.patch.object(preflight, "dist_for", lambda py, top: {"numpy": "numpy", "pandas": "pandas"}.get(top)), \
+                mock.patch.object(preflight, "remove_package_files", lambda *a, **kw: []):
+            ok, _ = preflight.heal(sys.executable, ("numpy", "pandas"), log=lambda *_: None,
+                                   probe_fn=lambda py, mods: results.pop(0), installer=installed.append)
+        self.assertTrue(ok)
+        self.assertEqual(installed, ["numpy", "pandas"])
+
+    def test_heal_imports_gives_up_after_trying_each_candidate_once(self):
+        tb = ('  File "/x/site-packages/numpy/ma/core.py", line 957, in __init__\n'
+              "AttributeError: 'numpy.ufunc' object has no attribute '__qualname__'\n")
+        installed = []
+        with mock.patch.object(preflight, "dist_for", lambda py, top: "numpy"), \
+                mock.patch.object(preflight, "remove_package_files", lambda *a, **kw: []):
+            ok, err = preflight.heal(sys.executable, ("numpy",), log=lambda *_: None,
+                                     probe_fn=lambda py, mods: (False, tb), installer=installed.append)
+        self.assertFalse(ok)
+        self.assertEqual(installed, ["numpy"])                # not reinstalled over and over
+        self.assertIn("__qualname__", err)
+
+    def test_remove_package_files_deletes_dirs_and_dist_info(self):
+        site = self.base / "site-packages"
+        (site / "numpy" / "ma").mkdir(parents=True)
+        (site / "numpy" / "ma" / "core.py").write_text("x", encoding="utf-8")
+        (site / "numpy.libs").mkdir()
+        (site / "numpy.libs" / "libopenblas.so").write_text("x", encoding="utf-8")
+        (site / "numpy-2.5.5.dist-info").mkdir()
+        (site / "numpy-2.5.5.dist-info" / "METADATA").write_text("Name: numpy", encoding="utf-8")
+        (site / "other").mkdir()
+        (site / "other" / "keep.py").write_text("keep", encoding="utf-8")
+        removed = preflight.remove_package_files(None, "numpy", "numpy", site_dirs_override=[site],
+                                                  files=["numpy/ma/core.py", "numpy.libs/libopenblas.so",
+                                                         "numpy-2.5.5.dist-info/METADATA", "../../../bin/f2py"])
+        self.assertFalse((site / "numpy").exists())
+        self.assertFalse((site / "numpy.libs").exists())
+        self.assertFalse((site / "numpy-2.5.5.dist-info").exists())
+        self.assertTrue((site / "other" / "keep.py").exists())
+        self.assertTrue(any("numpy" in p for p in removed))
+
+    def test_fallback_venv_reuses_existing_venv_and_reexecs_with_env(self):
+        home = self.base / "h"
+        vpy = bootstrap._venv_python(home / "venv")
+        vpy.parent.mkdir(parents=True)
+        vpy.write_text("", encoding="utf-8")
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen["run"] = [str(c) for c in cmd]
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def fake_call(cmd, env=None):
+            seen["call"] = [str(c) for c in cmd]
+            seen["env"] = dict(env or {})
+            return 5
+
+        with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_x"}, clear=True), \
+                mock.patch.object(bootstrap.subprocess, "run", fake_run), \
+                mock.patch.object(bootstrap.subprocess, "call", fake_call):
+            rc = bootstrap.fallback_venv(home, ["run", "ep.mp4"], log=lambda *_: None)
+        self.assertEqual(rc, 5)
+        self.assertEqual(seen["run"][:4], [str(vpy), "-m", "pip", "install"])
+        self.assertIn("-e", seen["run"])
+        self.assertEqual(seen["call"][:3], [str(vpy), "-c", bootstrap._BOOT_CHILD])
+        self.assertEqual(seen["call"][3:], ["run", "ep.mp4"])
+        self.assertEqual(seen["env"]["DUBORCHESTRA_IN_VENV"], "1")
+        self.assertEqual(seen["env"]["DUBORCHESTRA_HOME"], str(home))
+        self.assertEqual(seen["env"]["HF_TOKEN"], "hf_x")
+
+    def test_fallback_venv_reports_venv_creation_failure(self):
+        home = self.base / "h"
+        with mock.patch.object(bootstrap.subprocess, "run",
+                               lambda cmd, **kw: SimpleNamespace(returncode=1, stdout="", stderr="ensurepip missing")):
+            rc = bootstrap.fallback_venv(home, [], log=lambda *_: None)
+        self.assertEqual(rc, 1)
+
+    def test_bootstrap_env_kind_kaggle_wins_and_hostenv_agrees(self):
+        from duborchestra.ui import hostenv
+        both = {"KAGGLE_KERNEL_RUN_TYPE": "Interactive", "COLAB_GPU": "1"}
+        self.assertEqual(bootstrap.env_kind(both), "kaggle")
+        self.assertEqual(hostenv.detect_env(both, "linux"), "kaggle")
+        self.assertEqual(bootstrap.env_kind({"COLAB_GPU": "1"}), "colab")
 
 
 # --------------------------------------------------------------------------- prebuilt llama.cpp wheel + cli workdir env
@@ -653,6 +915,27 @@ class TestLlamaWheelAndCliEnv(unittest.TestCase):
     def test_required_tts_voxcpm_also_gets_edge_draft(self):
         vox = deps.required(["tts"], Config({"tts": {"backend": "voxcpm"}}))
         self.assertIn(("edge_tts", "edge-tts>=7.0"), vox)
+
+    def test_spec_satisfied_checks_minimum_version(self):
+        self.assertEqual(deps._parse_spec("gradio>=5.0"), ("gradio", ">=", "5.0"))
+        self.assertEqual(deps._parse_spec("voxcpm"), ("voxcpm", None, None))
+        self.assertTrue(deps._version_ok("6.34.0", ">=", "5.0"))
+        self.assertFalse(deps._version_ok("4.44.1", ">=", "5.0"))
+        self.assertTrue(deps._version_ok("0.3.4", "==", "0.3.4"))
+        self.assertTrue(deps._version_ok("2.5.5", ">=", "2.0"))
+        with mock.patch.object(deps.importlib.metadata, "packages_distributions",
+                               lambda: {"pyannote": ["pyannote-core", "pyannote.audio"]}):
+            self.assertEqual(deps._dist_for_module("pyannote.audio", "pyannote.audio"), "pyannote.audio")
+        with mock.patch.object(deps, "is_installed", lambda m: True), \
+                mock.patch.object(deps, "_dist_for_module", lambda m, n=None: "gradio"), \
+                mock.patch.object(deps, "_installed_version", lambda d: "4.44.1"):
+            self.assertFalse(deps.spec_satisfied("gradio", "gradio>=5.0"))      # old preinstalled gradio -> upgrade
+            self.assertEqual(deps.missing([("gradio", "gradio>=5.0"), ("numpy", "numpy>=1.24")]),
+                             [("gradio", "gradio>=5.0")])
+        with mock.patch.object(deps, "is_installed", lambda m: True), \
+                mock.patch.object(deps, "_dist_for_module", lambda m, n=None: "gradio"), \
+                mock.patch.object(deps, "_installed_version", lambda d: "6.34.0"):
+            self.assertTrue(deps.spec_satisfied("gradio", "gradio>=5.0"))
 
     def test_cli_workdir_env_default_and_precedence(self):
         env_wd = str(self.base / "env_wd")

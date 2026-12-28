@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -29,7 +30,7 @@ import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import cli, deps, fetch, hardware, update
+from . import cli, deps, fetch, hardware, preflight, update
 from .config import Config
 from .pipeline import STAGES
 
@@ -54,7 +55,7 @@ EXPORT_DIRS = {"kaggle": "/kaggle/working/out", "colab": "/content/out"}
 def env_kind(env=None) -> str:
     """'kaggle' | 'colab' | 'local' - where are we running?"""
     env = os.environ if env is None else env
-    for kind in ("colab", "kaggle"):
+    for kind in ("kaggle", "colab"):            # Kaggle first: if both ever appear, the notebook host is Kaggle
         if any(k in env for k in CLOUD_KEYS[kind]):
             return kind
     return "local"
@@ -325,6 +326,56 @@ def provision(cfg=None, log=print, runner=None, info=None, stages=None) -> dict:
     return {"summary": res, "profile": prof}
 
 
+# ------------------------------------------------------------------ preflight / self-heal
+# Import verification + clean self-heal lives in duborchestra.preflight (stdlib only) so it can
+# also run in a clean process before the app process imports numpy (see quickstart.py).
+
+_BOOT_CHILD = ("import os, sys; c = os.getcwd(); "
+               "sys.path[:] = [p for p in sys.path if p not in ('', '.', c)]; "
+               "from duborchestra.bootstrap import main; raise SystemExit(main(sys.argv[1:]))")
+
+
+def _venv_python(venv: Path) -> Path:
+    return Path(venv) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def fallback_venv(home, argv, log=print) -> int:
+    """The notebook's system Python packages are broken beyond repair: run from a private venv."""
+    venv = Path(home) / "venv"
+    vpy = _venv_python(venv)
+    app = Path(__file__).resolve().parents[1]
+    if not (app / "pyproject.toml").exists():
+        log(f"[setup] cannot locate the source folder to install from ({app})")
+        return 1
+    if not vpy.exists():
+        log(f"[setup] creating a private environment: {venv}")
+        try:
+            r = subprocess.run([sys.executable, "-m", "venv", str(venv)], capture_output=True, text=True, timeout=600)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[setup] could not create a virtualenv: {exc}")
+            return 1
+        if r.returncode != 0 or not vpy.exists():
+            tail = ((r.stderr or "") + "\n" + (r.stdout or "")).strip().splitlines()
+            log("[setup] could not create a virtualenv: " + (tail[-1][:200] if tail else "unknown error"))
+            return 1
+    log("[setup] installing DubOrchestra into the private environment ...")
+    try:
+        r = subprocess.run([str(vpy), "-m", "pip", "install", "-q", "-e", str(app)],
+                           capture_output=True, text=True, timeout=1800)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[setup] install into the private environment failed: {exc}")
+        return 1
+    if r.returncode != 0:
+        tail = ((r.stderr or "") + "\n" + (r.stdout or "")).strip().splitlines()
+        log("[setup] install into the private environment failed: " + (tail[-1][:240] if tail else "unknown error"))
+        return 1
+    env = os.environ.copy()
+    env["DUBORCHESTRA_HOME"] = str(home)
+    env["DUBORCHESTRA_IN_VENV"] = "1"
+    env["PYTHONSAFEPATH"] = "1"
+    return subprocess.call([str(vpy), "-c", _BOOT_CHILD, *argv], env=env)
+
+
 # ------------------------------------------------------------------ argv mapping
 def _looks_like_input(s: str, cwd: str | None = None) -> bool:
     if re.match(r"^https?://", s or "", flags=re.I):
@@ -439,13 +490,30 @@ def main(argv=None, log=print) -> int:
     if s.get("failed"):
         log(f"[setup] WARNING: could not install {', '.join(s['failed'])} - the job will retry before it starts")
 
+    argv2 = resolve_argv(argv)
+    healed: list[str] = []
+    ok, err = preflight.heal(sys.executable, preflight.modules_for(argv2), log=log, healed=healed)
+    round_no = int(os.environ.get("DUBORCHESTRA_HEAL_ROUND", "0") or 0)
+    if ok and healed and round_no < 3:
+        # a library was replaced on disk; this process already imported the old numpy -> start clean
+        log(f"[setup] restarting in a fresh interpreter (repaired: {', '.join(healed)})")
+        env = os.environ.copy()
+        env["DUBORCHESTRA_HEAL_ROUND"] = str(round_no + 1)
+        env["PYTHONSAFEPATH"] = "1"
+        return subprocess.call([sys.executable, "-c", _BOOT_CHILD, *argv], env=env)
+    if not ok:
+        tail = ((err or "").strip().splitlines() or ["unknown error"])[-1][:240]
+        log(f"[setup] WARNING: a package is broken in this Python environment ({tail}) and could not be repaired")
+        if kind in ("kaggle", "colab") and not os.environ.get("DUBORCHESTRA_IN_VENV"):
+            log("[setup] switching to a private environment (isolated from the preinstalled packages) ...")
+            return fallback_venv(home, argv, log=log)
+
     if kind == "local" and sys.prefix != getattr(sys, "base_prefix", sys.prefix):
         try:
             install_shim(home, log)
         except Exception as exc:  # noqa: BLE001
             log(f"[setup] could not create the `duborchestra` command ({exc})")
 
-    argv2 = resolve_argv(argv)
     inp = _input_of(argv2)
     if inp and re.match(r"^https?://", inp, flags=re.I):
         log(f"[setup] importing {inp} ...")

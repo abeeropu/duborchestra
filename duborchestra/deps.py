@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import copy
 import importlib
+import importlib.metadata
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import time
@@ -119,8 +121,70 @@ def is_installed(module: str) -> bool:
     return True
 
 
+def _parse_spec(spec: str) -> tuple[str, str | None, str | None]:
+    """('name', 'op', 'version') from a simple pip spec like 'gradio>=5.0' (op/version are None without a pin)."""
+    m = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:(==|>=|<=|>|<)\s*([0-9][0-9A-Za-z.]*))?", spec or "")
+    if not m:
+        return spec, None, None
+    return m.group(1), m.group(2), m.group(3)
+
+
+def _version_tuple(v: str) -> tuple[int, ...]:
+    out: list[int] = []
+    for part in re.split(r"[.+-]", str(v)):
+        digits = re.match(r"\d+", part)
+        out.append(int(digits.group(0)) if digits else 0)
+    return tuple(out)
+
+
+def _version_ok(installed: str, op: str | None, wanted: str | None) -> bool:
+    if not op or not wanted:
+        return True
+    a, b = _version_tuple(installed), _version_tuple(wanted)
+    n = max(len(a), len(b))
+    a, b = a + (0,) * (n - len(a)), b + (0,) * (n - len(b))
+    return {"==": a == b, ">=": a >= b, "<=": a <= b, ">": a > b, "<": a < b}.get(op, True)
+
+
+def _dist_for_module(module: str, spec_name: str | None = None) -> str | None:
+    """The distribution that provides `module` (preferring the one whose name matches the spec)."""
+    try:
+        dists = list(importlib.metadata.packages_distributions().get(module.split(".")[0]) or [])
+    except Exception:  # noqa: BLE001
+        return None
+    if not dists:
+        return None
+    if spec_name:
+        want = re.sub(r"[-_.]+", "-", spec_name).lower()
+        for d in dists:
+            if re.sub(r"[-_.]+", "-", d).lower() == want:
+                return d
+    return dists[0]
+
+
+def _installed_version(dist: str) -> str | None:
+    try:
+        return importlib.metadata.version(dist)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def spec_satisfied(module: str, spec: str) -> bool:
+    """Is `module` importable AND does its distribution meet the minimum version in `spec`? (e.g. old preinstalled gradio)"""
+    if not is_installed(module):
+        return False
+    name, op, wanted = _parse_spec(spec)
+    if not op or not wanted:
+        return True
+    dist = _dist_for_module(module, name)
+    ver = _installed_version(dist) if dist else None
+    if not ver:
+        return True                       # cannot tell which distribution/version -> do not force a reinstall
+    return _version_ok(ver, op, wanted)
+
+
 def missing(specs) -> list[tuple[str, str]]:
-    return [(m, s) for m, s in specs if not is_installed(m)]
+    return [(m, s) for m, s in specs if not spec_satisfied(m, s)]
 
 
 def _run_pip(spec: str, index_url: str | None = None, log=print, runner=None,

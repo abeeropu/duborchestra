@@ -20,10 +20,10 @@ def detect_env(env: dict | None = None, platform_name: str | None = None) -> str
     """Classify the host from environment variables (testable: pass env + platform_name)."""
     env = dict(os.environ) if env is None else dict(env)
     plat = (platform_name or sys.platform).lower()
-    if any(k in env for k in ("COLAB_RELEASE_TAG", "COLAB_GPU", "COLAB_TPU_ADDR", "COLAB_JUPYTER_IP")):
-        return "colab"
     if any(k in env for k in ("KAGGLE_KERNEL_RUN_TYPE", "KAGGLE_URL_BASE", "KAGGLE_NOTEBOOK_ID", "KAGGLE_DATA_PROXY_URL")):
         return "kaggle"
+    if any(k in env for k in ("COLAB_RELEASE_TAG", "COLAB_GPU", "COLAB_TPU_ADDR", "COLAB_JUPYTER_IP")):
+        return "colab"
     if env.get("SSH_CONNECTION") or env.get("SSH_CLIENT") or env.get("SSH_TTY"):
         return "remote"
     if plat.startswith("win") or plat == "darwin":

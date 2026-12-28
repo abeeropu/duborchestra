@@ -44,6 +44,9 @@ MIN_PY = (3, 10)
 _NO_CWD = ("import os, sys; c = os.getcwd(); "
            "sys.path[:] = [p for p in sys.path if p not in ('', '.', c)]; ")
 _BOOT = _NO_CWD + "from duborchestra.bootstrap import main; raise SystemExit(main(sys.argv[1:]))"
+# clean-process import check + repair (runs before the app process imports numpy, so even a numpy that
+# cannot be imported at all is repaired instead of crashing the hand-over)
+_PREFLIGHT = _NO_CWD + "from duborchestra.preflight import cli; raise SystemExit(cli(sys.argv[1:]))"
 
 
 def say(msg: str) -> None:
@@ -52,10 +55,11 @@ def say(msg: str) -> None:
 
 def env_kind(env=None) -> str:
     env = os.environ if env is None else env
-    if any(k in env for k in ("COLAB_RELEASE_TAG", "COLAB_GPU", "COLAB_TPU_ADDR", "COLAB_JUPYTER_IP")):
-        return "colab"
+    # Kaggle first: if both ever appear, the notebook host is Kaggle
     if any(k in env for k in ("KAGGLE_KERNEL_RUN_TYPE", "KAGGLE_URL_BASE", "KAGGLE_NOTEBOOK_ID", "KAGGLE_DATA_PROXY_URL")):
         return "kaggle"
+    if any(k in env for k in ("COLAB_RELEASE_TAG", "COLAB_GPU", "COLAB_TPU_ADDR", "COLAB_JUPYTER_IP")):
+        return "colab"
     return "local"
 
 
@@ -219,6 +223,13 @@ def main(argv=None, log=say) -> int:
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env["PYTHONSAFEPATH"] = "1"                  # children too (UI jobs, update re-exec) stay immune to cwd shadowing
+    if kind in ("kaggle", "colab"):
+        # notebook hosts ship a preinstalled Python stack that pip can leave half-upgraded (e.g. a mixed
+        # numpy -> "AttributeError: 'numpy.ufunc' object has no attribute '__qualname__'"). Check the
+        # imports in a clean process and cleanly reinstall a broken library before starting the app.
+        rc = subprocess.call([str(py), "-c", _PREFLIGHT, *argv], env=env)
+        if rc != 0:
+            log("note: some preinstalled packages look broken - the setup will try to repair or isolate them")
     return subprocess.call([str(py), "-c", _BOOT, *argv], env=env)
 
 
