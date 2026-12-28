@@ -1016,8 +1016,9 @@ class TestSubtitleSelection(unittest.TestCase):
 
 
 class TestRenderSubtitleModes(unittest.TestCase):
-    def _render(self, cfg, tl=None):
+    def _render(self, cfg, tl=None, meta=None):
         tl = tl or _timeline()
+        meta = meta or {"width": 1920, "height": 1080}
         calls = {"burn": 0}
 
         def fake_mux(_v, _a, final):
@@ -1035,11 +1036,18 @@ class TestRenderSubtitleModes(unittest.TestCase):
                  mock.patch.object(render_mod, "mux", fake_mux), \
                  mock.patch.object(render_mod, "burn_subtitles", fake_burn), \
                  mock.patch.object(render_mod, "probe", lambda p: {"duration": 4.0}):
-                out = render_mod.run_render("in.mp4", {"width": 1920, "height": 1080}, tl, cfg, d / "out", d)
+                out = render_mod.run_render("in.mp4", meta, tl, cfg, d / "out", d)
             srt = Path(out["srt"]).read_text(encoding="utf-8")
             final = Path(out["final"]).read_bytes()
             ass_exists = (d / "out" / "dub.ass").exists()
         return out["report"]["subtitles"], srt, final, calls, ass_exists
+
+    @staticmethod
+    def _style(ass_text):
+        for row in ass_text.splitlines():
+            if row.startswith("Style: "):
+                return row[len("Style: "):].split(",")
+        raise AssertionError("no Style line in ASS")
 
     def test_srt_file_mode_does_not_burn(self):
         cfg = Config({"subtitles": {"language": "english", "burn": False}})
@@ -1075,6 +1083,82 @@ class TestRenderSubtitleModes(unittest.TestCase):
         cfg = Config({"subtitles": {"language": "off", "burn": True}})
         info, _srt, _final, _calls, _ass = self._render(cfg)
         self.assertEqual((info["language"], info["mode"]), ("none", "off"))
+
+    def test_burn_places_subtitles_at_three_quarter_by_default(self):
+        cfg = Config({"subtitles": {"language": "english", "burn": True}})
+        _info, _srt, _final, calls, _ass = self._render(cfg, meta={"width": 1080, "height": 1920})
+        f = self._style(calls["ass"])
+        self.assertIn("PlayResY: 1920", calls["ass"])
+        self.assertEqual(f[18], "2")                     # bottom-centre anchor
+        self.assertEqual(f[21], "480")                   # 25% of 1920 from the bottom -> 3/4 line (y = 1440)
+
+    def test_burn_three_quarter_on_landscape(self):
+        cfg = Config({"subtitles": {"language": "english", "burn": True}})
+        _info, _srt, _final, calls, _ass = self._render(cfg)
+        f = self._style(calls["ass"])
+        self.assertEqual(f[18], "2")
+        self.assertEqual(f[21], "270")                   # 1080 - 270 = 810 = 3/4 of 1080
+
+    def test_burn_position_bottom_keeps_margin_v(self):
+        cfg = Config({"subtitles": {"language": "english", "burn": True, "position": "bottom", "margin_v": 60}})
+        _info, _srt, _final, calls, _ass = self._render(cfg)
+        f = self._style(calls["ass"])
+        self.assertEqual((f[18], f[21]), ("2", "60"))
+
+    def test_burn_position_middle_and_top(self):
+        cfg = Config({"subtitles": {"language": "english", "burn": True, "position": "middle"}})
+        _info, _srt, _final, calls, _ass = self._render(cfg)
+        f = self._style(calls["ass"])
+        self.assertEqual((f[18], f[21]), ("5", "0"))
+        cfg = Config({"subtitles": {"language": "english", "burn": True, "position": "top", "margin_v": 40}})
+        _info, _srt, _final, calls, _ass = self._render(cfg)
+        f = self._style(calls["ass"])
+        self.assertEqual((f[18], f[21]), ("8", "40"))
+
+    def test_burn_position_fraction(self):
+        cfg = Config({"subtitles": {"language": "english", "burn": True, "position": 0.6}})
+        _info, _srt, _final, calls, _ass = self._render(cfg, meta={"width": 1080, "height": 1920})
+        f = self._style(calls["ass"])
+        self.assertEqual((f[18], f[21]), ("2", "768"))   # 1920 * (1 - 0.6)
+
+
+class TestSubtitlePlacement(unittest.TestCase):
+    def test_three_quarter_is_default_on_vertical_reels(self):
+        from duborchestra.utils.ass import subtitle_placement
+        align, mv = subtitle_placement("three_quarter", width=1080, height=1920)
+        self.assertEqual((align, mv), (2, 480))
+        self.assertEqual(1920 - mv, int(round(1920 * 0.75)))   # text block bottom edge on the 3/4 line
+
+    def test_three_quarter_on_landscape_and_720p(self):
+        from duborchestra.utils.ass import subtitle_placement
+        self.assertEqual(subtitle_placement("three_quarter", width=1920, height=1080), (2, 270))
+        self.assertEqual(subtitle_placement("three_quarter", width=720, height=1280), (2, 320))
+        self.assertEqual(subtitle_placement(None, width=1080, height=1920), (2, 480))   # None -> default
+
+    def test_named_positions(self):
+        from duborchestra.utils.ass import subtitle_placement
+        self.assertEqual(subtitle_placement("bottom", width=1920, height=1080, margin_v=48, scale=1.0), (2, 48))
+        self.assertEqual(subtitle_placement("bottom", width=1280, height=720, margin_v=48, scale=720 / 1080), (2, 32))
+        self.assertEqual(subtitle_placement("top", width=1080, height=1920, margin_v=48, scale=1.0), (8, 48))
+        self.assertEqual(subtitle_placement("middle", width=1080, height=1920), (5, 0))
+
+    def test_aliases_and_fractions(self):
+        from duborchestra.utils.ass import subtitle_placement
+        for alias in ("3/4", "lower", "three-quarter", "REEL"):
+            self.assertEqual(subtitle_placement(alias, width=1080, height=1920), (2, 480))
+        self.assertEqual(subtitle_placement("0.6", width=1080, height=1920), (2, 768))
+        self.assertEqual(subtitle_placement(0.75, width=1080, height=1920), (2, 480))
+        self.assertEqual(subtitle_placement("75%", width=1080, height=1920), (2, 480))
+        self.assertEqual(subtitle_placement("90", width=1080, height=1920), (2, 192))   # bare 90 -> 90%
+        self.assertEqual(subtitle_placement("nonsense", width=1080, height=1920), (2, 480))  # typo -> default
+
+    def test_write_ass_alignment_param(self):
+        from duborchestra.utils.ass import write_ass
+        with tempfile.TemporaryDirectory() as d:
+            p = write_ass([{"start": 0.0, "end": 1.0, "text": "hi"}], Path(d) / "m.ass",
+                          width=1080, height=1920, margin_v=480, alignment=5)
+            style = [r for r in p.read_text(encoding="utf-8").splitlines() if r.startswith("Style: ")][0]
+            self.assertIn(",1,3.0,2.0,5,40,40,480,1", style)
 
 
 # --------------------------------------------------------------------------- UI wiring
@@ -1151,6 +1235,16 @@ class TestUiSubtitleOptions(unittest.TestCase):
         _frames, job_cfg = self._job({"subs_lang": "klingon", "srt_file": True})
         self.assertEqual(job_cfg["subtitles"]["language"], "none")
         self.assertIs(job_cfg["subtitles"]["burn"], False)
+
+    def test_job_stream_maps_subtitle_position(self):
+        self.assertEqual(list(ui_app.SUB_POSITIONS.values()), ["three_quarter", "bottom", "middle", "top"])
+        self.assertEqual(ui_app.SUB_POSITIONS["3/4 height (reels)"], "three_quarter")
+        _frames, job_cfg = self._job({})
+        self.assertEqual(job_cfg["subtitles"]["position"], "three_quarter")   # default: 3/4 height
+        _frames, job_cfg = self._job({"subs_position": "middle"})
+        self.assertEqual(job_cfg["subtitles"]["position"], "middle")
+        _frames, job_cfg = self._job({"subs_position": "bogus"})
+        self.assertEqual(job_cfg["subtitles"]["position"], "three_quarter")
 
     def test_job_stream_sets_dub_language_from_label(self):
         # Bengali and Urdu are valid dub targets (draft voices) and must reach the job config.

@@ -178,7 +178,8 @@ DEFAULTS: dict = {
         "outline": 3.0,
         "shadow": 2.0,
         "bold": True,
-        "margin_v": 48,
+        "position": "three_quarter",   # three_quarter (default: text bottom edge at 75% of frame height, clear of reel UI) | bottom | middle | top | fraction 0..1 from top
+        "margin_v": 48,                # px at 1080p: distance from the bottom edge (position: bottom) or top edge (position: top)
     },
     "import": {
         "max_height": 0,         # YouTube import: 0 = highest resolution YouTube offers (no downscale); e.g. 1080 to cap

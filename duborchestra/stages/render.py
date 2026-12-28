@@ -22,6 +22,7 @@ from ..utils import (
     run,
     bin_path,
     subtitle_lines,
+    subtitle_placement,
     write_ass,
     write_wav,
     save_json,
@@ -531,6 +532,14 @@ def run_render(
             width = int(meta.get("width") or 1920)
             height = int(meta.get("height") or 1080)
             scale = subtitle_scale(width, height)   # style sizes are authored at 1080p (short side)
+            # placement: default 3/4 line (text bottom edge at 75% of the frame height, clear of the
+            # TikTok/Reels/Shorts bottom UI); `subtitles.position` can say bottom | middle | top | 0.72
+            alignment, margin_v = subtitle_placement(
+                cfg.get("subtitles.position", "three_quarter"),
+                width=width, height=height,
+                margin_v=float(cfg.get("subtitles.margin_v", 48)),
+                scale=scale,
+            )
             ass_path = write_ass(
                 subs, out_dir / "dub.ass",
                 width=width, height=height,
@@ -541,7 +550,8 @@ def run_render(
                 outline=float(cfg.get("subtitles.outline", 3.0)),
                 shadow=float(cfg.get("subtitles.shadow", 2.0)),
                 bold=bool(cfg.get("subtitles.bold", True)),
-                margin_v=int(round(float(cfg.get("subtitles.margin_v", 48)) * scale)),
+                margin_v=margin_v,
+                alignment=alignment,
             )
             burned = out_dir / "final_subs.mp4"
             burn_subtitles(final, ass_path.name, burned, cwd=out_dir,

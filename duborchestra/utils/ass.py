@@ -1,12 +1,79 @@
 """ASS (Advanced SubStation Alpha) subtitles: full control over font, colour, outline, shadow.
 
-Netflix-style burn-in = bold white text, black outline, soft drop shadow, bottom centre.
+Netflix-style burn-in = bold white text, black outline, soft drop shadow.
+Placement is configurable (`subtitles.position`): the default is the **3/4 line** - the text
+block's bottom edge sits three-quarters of the way down the frame, so on vertical reels it
+clears the TikTok / Reels / Shorts bottom UI instead of hiding under it. `bottom` restores the
+classic bottom-centre spot, `middle` and `top` are also available, or any fraction of the height
+(e.g. `0.72`).
 `write_ass` produces a .ass file that ffmpeg's libass filter renders pixel-accurately.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+
+# Default placement: text block bottom edge at 75% of the frame height (three-quarters down from top).
+THREE_QUARTER = 0.75
+
+# `subtitles.position` names -> canonical placement
+SUBTITLE_POSITION_ALIASES = {
+    "three_quarter": "three_quarter", "three-quarter": "three_quarter", "threequarter": "three_quarter",
+    "3/4": "three_quarter", "3-4": "three_quarter", "lower": "three_quarter", "reel": "three_quarter",
+    "bottom": "bottom",
+    "middle": "middle", "center": "middle", "centre": "middle",
+    "top": "top",
+}
+
+
+def subtitle_placement(
+    position="three_quarter",
+    *,
+    width: int = 1920,
+    height: int = 1080,
+    margin_v: float = 48.0,
+    scale: float = 1.0,
+) -> tuple[int, int]:
+    """Map `subtitles.position` to ASS (alignment, MarginV) for a width x height frame.
+
+    - ``three_quarter`` (default): bottom-centre (alignment 2); the text block's bottom edge sits on
+      the 3/4 line of the frame (75% down from the top). The margin is a share of the real frame
+      height, so vertical 1080x1920 reels get 480 px from the bottom and 1920x1080 gets 270 px.
+    - ``bottom``: classic bottom-centre, `margin_v` px above the bottom edge (scaled by `scale`).
+    - ``middle``: centred vertically (alignment 5).
+    - ``top``: top-centre (alignment 8), `margin_v` px below the top edge (scaled by `scale`).
+    - a number (``0.72``, ``"0.72"``, ``"72%"``): fraction of the frame height from the top
+      (0 = top, 1 = bottom) for the text block's bottom edge.
+    Unknown values fall back to ``three_quarter`` so a typo never breaks a render.
+    """
+    h = max(1, int(height or 1080))
+    m = max(0, int(round(float(margin_v or 0) * float(scale or 1.0))))
+    raw = str(position if position is not None else "three_quarter").strip().lower()
+    name = SUBTITLE_POSITION_ALIASES.get(raw)
+    if name is None:
+        frac = None
+        try:
+            frac = float(raw[:-1]) / 100.0 if raw.endswith("%") else float(raw)
+        except (TypeError, ValueError):
+            frac = None
+        if frac is not None:
+            if frac > 1.0:                      # "75" without the % sign -> percent
+                frac /= 100.0
+            if frac <= 0.02:
+                name = "top"
+            elif frac >= 0.98:
+                name = "bottom"
+            else:
+                return 2, max(0, int(round(h * (1.0 - frac))))
+        else:
+            name = "three_quarter"
+    if name == "bottom":
+        return 2, m
+    if name == "top":
+        return 8, m
+    if name == "middle":
+        return 5, 0
+    return 2, max(0, int(round(h * (1.0 - THREE_QUARTER))))
 
 
 def ass_color(hex_color: str, alpha: int = 0) -> str:
@@ -74,8 +141,10 @@ def write_ass(
     shadow: float = 2.0,
     bold: bool = True,
     margin_v: int = 48,
+    alignment: int = 2,
 ) -> Path:
-    """Write a one-style ASS file (bottom-centre, outline + drop shadow)."""
+    """Write a one-style ASS file (outline + drop shadow). `alignment` is the ASS numpad code:
+    2 = bottom-centre (default), 5 = middle-centre, 8 = top-centre; see `subtitle_placement`."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     style = ",".join([
@@ -84,7 +153,7 @@ def write_ass(
         ass_color("#000000", alpha=0x80),          # soft semi-transparent shadow
         "-1" if bold else "0", "0", "0", "0",       # bold, italic, underline, strikeout
         "100", "100", "0", "0",                     # scale x/y, spacing, angle
-        "1", f"{float(outline):.1f}", f"{float(shadow):.1f}", "2",   # border style, outline, shadow, bottom-centre
+        "1", f"{float(outline):.1f}", f"{float(shadow):.1f}", str(int(alignment)),  # border style, outline, shadow, alignment
         "40", "40", str(int(margin_v)), "1",        # margin L, R, V, encoding
     ])
     rows = [

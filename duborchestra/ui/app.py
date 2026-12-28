@@ -45,6 +45,16 @@ SUB_PRESETS: dict[str, dict] = {
 }
 SUB_FONTS = ["Noto Sans", "Noto Sans Devanagari", "Arial", "Segoe UI", "Roboto", "DejaVu Sans"]
 
+# Subtitle placement dropdown label -> `subtitles.position` value
+# Default: 3/4 height (text block bottom edge at 75% of the frame, clear of the TikTok/Reels/Shorts bottom UI)
+SUB_POSITIONS = {
+    "3/4 height (reels)": "three_quarter",
+    "Bottom": "bottom",
+    "Middle": "middle",
+    "Top": "top",
+}
+SUB_POSITION_REVERSE = {v: k for k, v in SUB_POSITIONS.items()}
+
 CSS = """
 .gradio-container { max-width: 1100px !important; margin: 0 auto !important; }
 #hero h1 { font-size: 32px; font-weight: 800; letter-spacing: -0.5px; margin-bottom: 2px; }
@@ -361,6 +371,11 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
     # "SRT file" toggle: ON -> subtitles delivered as a separate .srt file (not burned in);
     # OFF -> subtitles burned into the video.
     c.set("subtitles.burn", not bool(opts.get("srt_file")))
+    # Placement of burned-in subtitles: three_quarter (default, 3/4 of the frame height) | bottom | middle | top
+    sub_pos = str(opts.get("subs_position") or cfg.get("subtitles.position", "three_quarter") or "three_quarter").strip().lower()
+    if sub_pos not in SUB_POSITION_REVERSE:
+        sub_pos = "three_quarter"
+    c.set("subtitles.position", sub_pos)
     if opts.get("subs_font"):
         c.set("subtitles.font", str(opts["subs_font"]))
     for key, okey in (("subtitles.primary_color", "subs_color"),
@@ -630,14 +645,15 @@ def launch(cfg) -> None:
         # Subtitles = None -> SRT toggle + every subtitle style control stay visible but greyed out
         # and unclickable. Any other subtitle choice enables them.
         enabled = subtitle_options_enabled(value)
-        return [gr.update(interactive=enabled) for _ in range(8)]
+        return [gr.update(interactive=enabled) for _ in range(9)]
 
-    def run_job(video, src, tgt, remove_bg, subs, srt_file, sub_font, sub_color, sub_ocolor,
+    def run_job(video, src, tgt, remove_bg, subs, srt_file, sub_position, sub_font, sub_color, sub_ocolor,
                 sub_size, sub_outline, sub_shadow):
         opts = {
             "remove_bg": bool(remove_bg),
             "subs_lang": SUB_LANG_MAP.get(str(subs), "none"),
             "srt_file": bool(srt_file),
+            "subs_position": SUB_POSITIONS.get(str(sub_position), "three_quarter"),
             "subs_font": sub_font,
             "subs_color": sub_color,
             "subs_outline_color": sub_ocolor,
@@ -665,6 +681,8 @@ def launch(cfg) -> None:
     sub_font_default = str(cfg.get("subtitles.font", "Noto Sans"))
     if sub_font_default not in SUB_FONTS:
         SUB_FONTS.append(sub_font_default)
+    sub_pos_default = SUB_POSITION_REVERSE.get(str(cfg.get("subtitles.position", "three_quarter") or "").lower(),
+                                                "3/4 height (reels)")
 
     # update banner (result of the guarded auto-update that ran before the UI started)
     last = update.get_last_result() or {}
@@ -732,6 +750,11 @@ def launch(cfg) -> None:
                     info="ON = subtitles come as a separate .srt file (not burned in) · OFF = subtitles burned into the video",
                     elem_classes="switch", interactive=subs_on,
                 )
+                sub_position = gr.Dropdown(
+                    choices=list(SUB_POSITIONS), value=sub_pos_default, label="Subtitle position",
+                    info="3/4 height = three-quarters down the frame, clear of the reel / Shorts bottom UI",
+                    interactive=subs_on,
+                )
                 with gr.Group():
                     sub_preset = gr.Dropdown(choices=list(SUB_PRESETS), value="Netflix", label="Subtitle style",
                                              interactive=subs_on)
@@ -767,7 +790,8 @@ def launch(cfg) -> None:
 
         subs.change(
             toggle_subs, inputs=subs,
-            outputs=[srt_file, sub_preset, sub_font, sub_color, sub_ocolor, sub_size, sub_outline, sub_shadow],
+            outputs=[srt_file, sub_position, sub_preset, sub_font, sub_color, sub_ocolor, sub_size,
+                     sub_outline, sub_shadow],
         )
         hf_save.click(save_hf_token, inputs=hf_token_in, outputs=[hf_status, hf_token_in])
         hf_token_in.submit(save_hf_token, inputs=hf_token_in, outputs=[hf_status, hf_token_in])
@@ -777,8 +801,8 @@ def launch(cfg) -> None:
                           outputs=[sub_color, sub_ocolor, sub_size, sub_outline, sub_shadow])
         job_event = btn.click(
             run_job,
-            inputs=[video_in, src, tgt, remove_bg, subs, srt_file, sub_font, sub_color, sub_ocolor,
-                    sub_size, sub_outline, sub_shadow],
+            inputs=[video_in, src, tgt, remove_bg, subs, srt_file, sub_position, sub_font, sub_color,
+                    sub_ocolor, sub_size, sub_outline, sub_shadow],
             outputs=[term, status, video_out, srt_out, report_out, result_row],
         )
         if hostenv.detect_env() != "local":

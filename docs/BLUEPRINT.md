@@ -536,3 +536,27 @@ Locked by `test_client_pairs_*` in `tests/test_languages_subtitles.py`.
   the fail-closed check honours that override.
 - Edge voice names were checked live (Dec 2026); Microsoft can retire voices — `duborchestra langs`
   and the fail-closed error make a missing voice visible immediately.
+
+### 16.6 Subtitle burn placement (3/4 line default)
+
+Burned-in subtitles now sit on the **3/4 line** instead of the bottom edge: the text block's bottom
+edge is at 75% of the frame height (1080x1920 reel → 480 px from the bottom, y = 1440; 1920x1080 →
+270 px from the bottom, y = 810). On vertical reels the bottom 15–25% is covered by the TikTok /
+Reels / Shorts caption + button UI, so bottom-anchored text was hidden or looked detached.
+
+- `subtitles.position`: `three_quarter` (default; aliases `3/4`, `lower`, `reel`), `bottom` (classic
+  bottom-centre using `margin_v`), `middle` (ASS alignment 5), `top` (alignment 8, `margin_v` from
+  the top), or a fraction of the frame height from the top (`0.72`, `"72%"`). Unknown values fall
+  back to `three_quarter`.
+- `duborchestra/utils/ass.py`: new `subtitle_placement()` maps the position to ASS
+  (alignment, MarginV); `write_ass()` takes an `alignment` argument. The 3/4 margin is a share of
+  the real frame height (not the short-side scale), so landscape and vertical frames both land on
+  the 3/4 line; font/outline sizes still scale by the short side as before.
+- `render.py` passes the placement into `write_ass`; the UI has a **Subtitle position** dropdown
+  (default "3/4 height (reels)") wired through `job_config.yaml` → `subtitles.position`.
+- Locked by `TestSubtitlePlacement`, `TestRenderSubtitleModes.test_burn_*` and
+  `TestUiSubtitleOptions.test_job_stream_maps_subtitle_position` in `tests/test_languages_subtitles.py`.
+- `tests/test_languages_subtitles.py`: 72 → **83 tests**; full suite **549 tests OK** (2 skipped),
+  `compileall` clean, `smoke_render` OK, `config.example.yaml` == `DEFAULTS`. Real libass burn on a
+  1080x1920 frame measured with ffmpeg: `three_quarter` text rows 1393–1429 (≈73–74% of height) vs
+  `bottom` 1825–1861, `middle` 941–977, `top` 57–93.

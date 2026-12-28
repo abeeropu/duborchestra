@@ -168,7 +168,9 @@ subtitles:
   outline: 3.0
   shadow: 2.0
   bold: true
-  margin_v: 48              # distance from the bottom edge (at 1080p)
+  position: three_quarter   # three_quarter = text bottom edge at 75% of frame height (default, clear of reel UI)
+                            # bottom | middle | top | any fraction of the height from the top (e.g. 0.72 or 72%)
+  margin_v: 48              # distance from the bottom edge (position: bottom) or top edge (position: top), at 1080p
 
 import:
   max_height: 0              # YouTube link import: 0 = highest resolution YouTube serves (never downscaled/upscaled)
