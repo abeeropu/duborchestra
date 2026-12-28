@@ -468,8 +468,9 @@ def main(argv=None, log=print) -> int:
 
     load_cloud_secrets(log)
     if not os.environ.get("HF_TOKEN"):
-        log("[setup] note: HF_TOKEN is not set - speaker diarization needs a free Hugging Face token "
-            "(README: 'Hugging Face token'); everything else works without it")
+        log("[setup] note: HF_TOKEN is not set - speaker diarization will use the token-free sherpa-onnx "
+            "backend (no account needed). Set HF_TOKEN only for the more accurate pyannote community-1 "
+            "diarizer (README: 'Hugging Face token')")
 
     if not os.environ.get("DUBORCHESTRA_WORKDIR"):
         os.environ["DUBORCHESTRA_WORKDIR"] = str(default_workdir(kind, home))

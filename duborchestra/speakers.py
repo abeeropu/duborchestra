@@ -1,7 +1,8 @@
 """Cross-chunk speaker identity: one voice per person for the whole video.
 
 Each piece is diarized on its own, so local labels (S0, S1...) restart every piece. The bank
-embeds each speaker's reference clip (pyannote/embedding), matches it against the speakers it
+embeds each speaker's reference clip (pyannote/embedding with a HF token, or the token-free
+sherpa-onnx TitaNet embedding otherwise), matches it against the speakers it
 already knows (cosine similarity) and keeps ONE reference clip per global speaker (G0, G1...).
 Every piece's TTS clones from that bank clip, so a person sounds the same from start to end, and
 the Edge draft voices map to the same slot too (G1 always gets voice slot 1).
@@ -48,6 +49,20 @@ def _default_embed(wav_path: str) -> list[float]:
     return [float(t) for t in (v / n)]
 
 
+def _pick_embed(wav_path: str, cfg) -> list[float]:
+    """Speaker embedding: pyannote/embedding when the pyannote backend is active (HF token), else the
+    token-free sherpa-onnx TitaNet embedding. If the pyannote embedding cannot load (gated/offline),
+    fall back to TitaNet so speaker identity still works without any Hugging Face token."""
+    from . import deps, sherpa_diarize
+
+    if deps.diarize_backend(cfg) == "sherpa":
+        return sherpa_diarize.embed_clip(wav_path, cfg)
+    try:
+        return _default_embed(wav_path)
+    except Exception:  # noqa: BLE001 - gated / offline / pyannote missing -> token-free embedding
+        return sherpa_diarize.embed_clip(wav_path, cfg)
+
+
 class SpeakerBank:
     """Global speaker registry: embedding match + one growing reference clip per speaker."""
 
@@ -92,7 +107,7 @@ class SpeakerBank:
     # ------------------------------------------------------------ embedding
     def embed(self, wav_path: str | Path) -> list[float] | None:
         try:
-            return (self._embed_fn or _default_embed)(str(wav_path))
+            return (self._embed_fn or (lambda p: _pick_embed(p, self.cfg)))(str(wav_path))
         except Exception as exc:  # noqa: BLE001 - degrade to per-piece voices
             if not self._embed_warned:
                 self._embed_warned = True

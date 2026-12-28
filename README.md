@@ -13,7 +13,7 @@ video.mp4
    ├─ 1  extract     probe + 16 kHz wav
    ├─ 2  shots       camera-cut detection (per-speaker shots)
    ├─ 3  asr         faster-whisper large-v3-turbo      (MIT)         99 languages
-   ├─ 4  diarize     pyannote.audio community-1          (MIT)         who spoke when
+   ├─ 4  diarize     pyannote community-1 (HF token, optional) or sherpa-onnx (token-free)   who spoke when
    ├─ 5  segments    speaker-attributed lines + merge
    ├─ 6  translate   Hy-MT3-7B GGUF via llama.cpp        (Apache-2.0)  102 languages, duration-aware
    ├─ 7  tts         VoxCPM2 zero-shot cloning           (Apache-2.0)  30 languages (+ Bengali draft voice)
@@ -78,13 +78,13 @@ There is no length limit. `UniversalDubber` wraps the 9-stage pipeline:
 - **Short videos** (≤ `chunk.max_seconds`, default 360 s = 6 min) run the normal pipeline in one pass — nothing changes.
 - **Long videos** are planned in `chunker.py`: ffmpeg `silencedetect` finds quiet pauses (`chunk.silence_db`, `chunk.silence_seconds`). Every cut must fall inside a pause, and every cut lives in the **5–6 minute window** (`chunk.min_seconds` 300 s → `chunk.max_seconds` 360 s). Inside that window the **longest pause wins** — a long pause is what follows a finished sentence, while a short mid-sentence breath is passed over when a real pause exists (ties go to the pause closest to `chunk.target_seconds`, 330 s); the cut is placed at the pause midpoint. A pause of at least `chunk.sentence_pause_seconds` (0.6 s) counts as a sentence boundary: if the 5–6 min window only holds short breaths, the planner keeps looking for a real sentence pause up to `chunk.hard_max_seconds` (480 s = 8 min) before settling. If nothing at all is found it cuts at the longest pause in the window, and only an audio track with no pause anywhere gets a hard cut at 6 min. A leftover tail shorter than `chunk.min_tail_seconds` (45 s) is never split off as a stub piece — it stays inside the last piece.
 - **Per piece**: `chunk_XXXX.mp4` is cut (`chunk.cut_crf`) and the full 9-stage pipeline runs in `work/chunks/chunk_XXXX/` — each piece has its own cache, so finished pieces are skipped on re-run (`[chunk 2/5] cached … skipping`) and an interrupted job resumes where it stopped. The manifest is `work/chunks.json` (reset automatically when the input file or its duration changes, or with `--force`).
-- **One voice per person across pieces** (`speakers.py`, `SpeakerBank`): each local diarized speaker is matched to a global identity `G0, G1, …` by voice embedding (`pyannote/embedding`, cosine ≥ `chunk.speaker_match_threshold`, default 0.70; running-average update). Reference clips for cloning are accumulated per global speaker up to `tts.ref_max_seconds` in `work/speakers/`. Lines are relabelled to global ids (`05b_speakers.json`), so piece 4 gives the same person the same cloned voice as piece 1. Edge draft voices use the same global slot, so they are stable too. If the embedding model is unavailable the bank logs once and degrades to per-piece speaker ids (cloning still works inside each piece).
+- **One voice per person across pieces** (`speakers.py`, `SpeakerBank`): each local diarized speaker is matched to a global identity `G0, G1, …` by voice embedding (`pyannote/embedding` with a HF token, else the token-free sherpa-onnx TitaNet embedding; cosine ≥ `chunk.speaker_match_threshold`, default 0.70; running-average update). Reference clips for cloning are accumulated per global speaker up to `tts.ref_max_seconds` in `work/speakers/`. Lines are relabelled to global ids (`05b_speakers.json`), so piece 4 gives the same person the same cloned voice as piece 1. Edge draft voices use the same global slot, so they are stable too. If the embedding model is unavailable the bank logs once and degrades to per-piece speaker ids (cloning still works inside each piece).
 - **Detected language is locked**: with `source_lang: auto`, the language detected on the first piece is reused for every later piece so the language cannot flip mid-video.
 - **Stitch**: pieces are joined with ffmpeg concat (`-c copy`; automatic re-encode fallback if the streams do not line up), and `09_render/` gets one `final.mp4`, one `dub.srt` (subtitle lines offset by each piece's real output duration; chosen subtitle language, or dub language by default) and one `timing_report.json` with `chunked: true` and a `pieces` list (source range, output start/duration, subtitle mode). Summary counters are summed over the pieces.
 
 Disable with `--no-chunk` or `chunk.enabled: false`.
 
-Honest limits: cuts are placed by an audio-only rule (longest pause in the 5–6 min window), which in normal speech is a sentence boundary, but it does not read punctuation — a speaker who pauses mid-sentence for longer than they pause between sentences can still get cut there; a very long unbroken stretch with no pause at all still gets a hard cut at 6 min; translation is done per piece, so a sentence split across a boundary loses a little context; audio joins can carry a few ms of AAC priming discontinuity. `pyannote/embedding` is downloaded on first chunked job (or pre-fetch it with `python scripts/download_models.py --only embedding`).
+Honest limits: cuts are placed by an audio-only rule (longest pause in the 5–6 min window), which in normal speech is a sentence boundary, but it does not read punctuation — a speaker who pauses mid-sentence for longer than they pause between sentences can still get cut there; a very long unbroken stretch with no pause at all still gets a hard cut at 6 min; translation is done per piece, so a sentence split across a boundary loses a little context; audio joins can carry a few ms of AAC priming discontinuity. Speaker embeddings come from `pyannote/embedding` with a HF token, else the token-free TitaNet ONNX (auto-downloaded); diarization quality: `pyannote/speaker-diarization-community-1` (needs a HF token) is the most accurate open diarizer (VoxConverse 11.2 % / AMI 17.0 % DER, collar 0); the token-free sherpa-onnx backend (pyannote segmentation-3.0 ONNX + TitaNet + agglomerative clustering) is a notch below — published/independent tests put it ~3–6 DER points behind on broadcast/meeting audio and its default threshold can over-split speakers on hard far-field audio (a clean 2-speaker test here: right speaker on every turn, 2/2 speakers detected, DER 13.9 % after `min_duration_off: 1.0`). Set `diarize.num_speakers: 2` (or 3) if auto speaker count is wrong.
 
 ## One line. Any machine.
 
@@ -105,7 +105,7 @@ Run the same line again any time: it updates the code, skips what is already ins
 
 **Where things live:** app + virtualenv in `~/.duborchestra/` (`app/`, `venv/`, `work/`); results in `~/.duborchestra/work/09_render/final.mp4` (+ `dub.srt`, `timing_report.json`). On Kaggle work files live in `/kaggle/temp/work` and finished files are copied to `/kaggle/working/out/`; on Colab to `/content/out/`. Nothing is installed into your system Python.
 
-**Hugging Face token (one-time, free):** speaker diarization uses the gated `pyannote/speaker-diarization-community-1` model. Accept its terms at https://huggingface.co/pyannote/speaker-diarization-community-1, create a **Read** token at https://huggingface.co/settings/tokens, then either `export HF_TOKEN=hf_xxx` (PowerShell: `$env:HF_TOKEN = "hf_xxx"`) or save it as a Kaggle / Colab secret named `HF_TOKEN` — the one-liner picks it up automatically.
+**Speaker diarization — no token or account needed (optional HF token for the most accurate model):** the diarizer picks itself. With no `HF_TOKEN` it uses the **token-free sherpa-onnx** backend (ONNX Runtime, no PyTorch: pyannote segmentation-3.0 + NeMo TitaNet embeddings + clustering; ~46 MB downloaded once from the k2-fsa/sherpa-onnx GitHub releases into `~/.duborchestra/models/sherpa` — plain file downloads, no gate, no login). If you want the most accurate open diarizer (`pyannote/speaker-diarization-community-1`, gated on Hugging Face), accept its terms at https://huggingface.co/pyannote/speaker-diarization-community-1, create a **Read** token at https://huggingface.co/settings/tokens, then either `export HF_TOKEN=hf_xxx` (PowerShell: `$env:HF_TOKEN = "hf_xxx"`) or save it as a Kaggle / Colab secret named `HF_TOKEN` — the launcher picks it up and switches to pyannote automatically. Force one backend with `diarize.backend: sherpa|pyannote`. If the pyannote backend fails for any reason (no token, gated, download error) the stage falls back to sherpa, so a job never dies on the diarizer. Honest difference: community-1 is ~3–6 DER points better on hard benchmarks; on clean 2–3 host audio both assign the right speaker per turn (see the diarization note in "Honest limits").
 
 ## Plug and play
 
@@ -329,7 +329,11 @@ tts:
 | `hardware.llm_layers` / `llm_layer_gb` / `llm_reserve_gb` / `llm_kv_gb` / `llm_min_layers` | partial translator offload: 28 blocks × 0.185 GB, 1.5 GB reserve, 1.2 GB KV cache for full fit, min 4 blocks |
 | `deps.auto_install` / `auto_gpu_torch` | auto pip-install missing stage packages / the vendor PyTorch wheel before a job (both `true`; opt out with `DUBORCHESTRA_NO_INSTALL=1`) |
 | `update.mode` / `channel` / `interval_hours` | guarded auto-update before every job: `auto` (default) \| `notify` \| `off`; `stable` \| `main`; throttle (24 h); never while a job runs |
+| `diarize.backend` | `auto` (default) → pyannote community-1 when `HF_TOKEN` is set, else **sherpa-onnx** (token-free ONNX, models auto-downloaded from GitHub releases); `pyannote` \| `sherpa` forces one; a failing pyannote backend falls back to sherpa |
 | `diarize.num_speakers` | always auto-detected (`null`); set 2 or 3 only if auto gets it wrong |
+| `diarize.sherpa_embedding` / `sherpa_threshold` | token-free backend: embedding model `nemo_en_titanet_small` (default) or `3dspeaker_eres2net_zh_en`; clustering distance threshold 0.5 (lower → more speakers) |
+| `diarize.sherpa_min_duration_on` / `sherpa_min_duration_off` / `sherpa_threads` | speech segment cleanup: drop segments < 0.3 s, merge gaps < 1.0 s (sentence pauses), ONNX threads (4) |
+| `diarize.sherpa_model_dir` / `sherpa_seg_model` / `sherpa_embed_model` | model cache dir (`~/.duborchestra/models/sherpa`) and optional local ONNX path overrides |
 | `asr.device` / `diarize.device` | `auto` (default) — ASR: `cuda` on NVIDIA CUDA else `cpu`; diarize: the PyTorch device when memory allows else `cpu` |
 | `translate.chars_per_sec` | narration pace used for the char budget (15 for Hindi) |
 | `translate.glossary` | names/terms to keep exact |
@@ -348,7 +352,7 @@ tts:
 | `chunk.min_tail_seconds` | a leftover shorter than 45 s is absorbed into the last piece instead of becoming a stub piece |
 | `chunk.silence_db` / `silence_seconds` | a pause = quieter than −35 dB for at least 0.35 s (ffmpeg silencedetect) |
 | `chunk.cut_crf` | x264 quality of the cut piece files (14) |
-| `chunk.speaker_bank` / `speaker_match_threshold` | `true` — same person = same voice across pieces (pyannote/embedding cosine ≥ 0.70) |
+| `chunk.speaker_bank` / `speaker_match_threshold` | `true` — same person = same voice across pieces (speaker-embedding cosine ≥ 0.70: pyannote/embedding with a HF token, else the token-free sherpa-onnx TitaNet embedding; TitaNet measured: same voice 0.82–0.93, different voices 0.13–0.26) |
 | `import.max_height` | YouTube import resolution cap: `0` (default) = highest YouTube serves, never downscaled; e.g. `1080` caps 4K sources. Orientation / aspect ratio / fps are always kept as-is |
 | `ui.port` / `inbrowser` | local UI port (7860) and whether to open the browser tab on a desktop |
 | `ui.tunnel` | how the UI is exposed: `auto` (default: browser locally, Colab proxy, cloudflared tunnel on Kaggle, SSH hint on headless) \| `off` \| `cloudflared` \| `share`; env `DUBORCHESTRA_TUNNEL` overrides |
@@ -374,7 +378,8 @@ duborchestra/
 │   ├── pipeline.py      stage runner with caching (9 stages)
 │   ├── universal.py     UniversalDubber: any duration -> single pass or chunked pieces + speaker bank + stitch
 │   ├── chunker.py       pause detection (ffmpeg silencedetect), sentence-aware chunk planning (5-6 min window), piece cutting
-│   ├── speakers.py      SpeakerBank: cross-piece speaker identity (pyannote/embedding) + reference clips
+│   ├── speakers.py      SpeakerBank: cross-piece speaker identity (pyannote/embedding or token-free TitaNet) + reference clips
+│   ├── sherpa_diarize.py  token-free diarization backend: sherpa-onnx ONNX models auto-download (GitHub releases) + TitaNet embeddings
 │   ├── cli.py           no-arg = UI; run [--no-chunk] / ui / update / doctor [--install-gpu] / stages / langs
 │   ├── stages/          extract, shots, asr, diarize, segments, translate, tts, align, render
 │   ├── utils/           ffmpeg (incl. stitch_videos), srt, ass (subtitle styling), json
@@ -389,6 +394,7 @@ duborchestra/
 │   ├── test_languages_subtitles.py  35 tests (Bengali/Chinese + alphabetical lists, Edge voices per dub language, Bengali -> edge fallback, English subtitle second pass, SRT-file vs burn render modes, UI subtitle options)
 │   ├── test_universal.py        36 tests (5-6 min sentence-pause planning: longest pause wins, short breaths skipped, hard max, stub tail absorbed, hard-cut fallback; silence detection; real cut + stitch; SpeakerBank identity + degradation; speaker bank in segments/tts; UniversalDubber chunk/stitch/merged SRT/resume/force/partial-stage run; force or new input re-cuts pieces; --no-chunk)
 │   ├── test_quickstart.py       67 tests (one-line setup: quickstart env/app-dir/zip fallback + reuse/venv/install skip/old-python guard, cwd-shadow-proof hand-over; bootstrap argv mapping, ffmpeg bootstrap, cloud secrets, provisioning stages, workdir/export per host, shim launcher only in a venv; fresh-interpreter restart whenever pip installed/upgraded a package in-process; import preflight + clean self-heal of a broken numpy/pandas/gradio on notebook hosts + private-venv fallback; prebuilt llama.cpp wheel matrix + fallback, load-probe self-heal of a broken CUDA wheel, CPU wheel on small GPUs, minimum-version checks for preinstalled packages, cwd-safe child commands; DUBORCHESTRA_WORKDIR precedence)
+│   ├── test_sherpa_diarize.py   26 tests (token-free sherpa-onnx diarization: backend resolution auto/sherpa/pyannote, conditional dependency specs, model download/extract/cache from GitHub releases with local overrides, diarize turn mapping + config wiring, TitaNet embedding normalisation, pyannote -> sherpa fallback in the diarize stage and in SpeakerBank embeddings)
 │   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed; burns subtitles, then SRT-file mode)
 ├── .github/workflows/tests.yml   GitHub Actions: test suite + smoke render on every push (no GPU, no models)
 ├── quickstart.py              the one-liner bootstrapper (stdlib only: clone/update, private venv, editable install, hand-over)
@@ -405,7 +411,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 239 tests, no GPU
+python -m unittest discover -s tests -v     # 265 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 
@@ -420,4 +426,4 @@ The same two commands run in GitHub Actions on every push (`.github/workflows/te
 ## Ethics & licenses
 
 - Voice cloning needs **written consent** from the speaker; label AI-dubbed content where the platform requires it.
-- Code: **MIT**. Models are downloaded separately by the user and keep their own licenses (faster-whisper MIT, pyannote MIT, Hy-MT3-7B Apache-2.0, VoxCPM2 Apache-2.0, Demucs MIT). No weights are redistributed in this repo.
+- Code: **MIT**. Models are downloaded separately by the user and keep their own licenses (faster-whisper MIT, pyannote MIT, sherpa-onnx Apache-2.0, Hy-MT3-7B Apache-2.0, VoxCPM2 Apache-2.0, Demucs MIT). No weights are redistributed in this repo.

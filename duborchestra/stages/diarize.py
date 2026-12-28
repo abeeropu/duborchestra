@@ -1,10 +1,23 @@
-"""Stage 3: diarize — pyannote.audio speaker diarization (who spoke when)."""
+"""Stage 3: diarize - who spoke when.
+
+Two backends:
+  * pyannote (default when a Hugging Face token is available): pyannote/speaker-diarization-community-1,
+    the most accurate open diarizer. The weights are gated on Hugging Face, so it needs HF_TOKEN
+    (free account + accept the license) - see README 'Hugging Face token'.
+  * sherpa (token-free): sherpa-onnx ONNX diarization (pyannote segmentation-3.0 + NeMo TitaNet
+    embeddings + agglomerative clustering). Models come from GitHub releases - no account, no token,
+    downloaded once into <home>/models/sherpa. Used automatically when no HF_TOKEN is set, or with
+    `diarize.backend: sherpa`.
+If the pyannote backend fails for any reason (no token, gated model, download error) the stage
+falls back to sherpa, so a job never dies on the diarizer.
+"""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
 
+from .. import deps, sherpa_diarize
 from ..utils import save_json
 
 
@@ -25,7 +38,7 @@ def _torch_device_name(cfg) -> str:
     return want if want in ("cuda", "xpu", "mps") else "cpu"
 
 
-def run_diarize(wav_path: str | Path, cfg, out_path: str | Path) -> dict:
+def _run_pyannote(wav_path: str | Path, cfg) -> list[dict]:
     pipe = _load_pipeline(cfg)
     want = _torch_device_name(cfg)
     if want != "cpu":
@@ -52,6 +65,24 @@ def run_diarize(wav_path: str | Path, cfg, out_path: str | Path) -> dict:
     for turn, _track, label in ann.itertracks(yield_label=True):
         turns.append({"start": float(turn.start), "end": float(turn.end), "speaker": str(label)})
     turns.sort(key=lambda t: (t["start"], t["end"]))
-    data = {"turns": turns}
+    return turns
+
+
+def run_diarize(wav_path: str | Path, cfg, out_path: str | Path, log=print) -> dict:
+    backend = deps.diarize_backend(cfg)
+    used = backend
+    turns = None
+    if backend == "pyannote":
+        try:
+            turns = _run_pyannote(wav_path, cfg)
+        except Exception as exc:  # noqa: BLE001 - never let the diarizer kill the job
+            first = (str(exc).strip().splitlines() or [type(exc).__name__])[0][:160]
+            log(f"[diarize] pyannote backend unavailable ({type(exc).__name__}: {first}) - "
+                f"using the token-free sherpa-onnx backend instead")
+            turns = None
+    if turns is None:
+        used = "sherpa"
+        turns = sherpa_diarize.diarize(wav_path, cfg, log=log)
+    data = {"turns": turns, "backend": used}
     save_json(out_path, data)
     return data

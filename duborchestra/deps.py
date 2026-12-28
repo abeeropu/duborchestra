@@ -52,10 +52,32 @@ def _env_disabled() -> bool:
     return bool(os.environ.get("DUBORCHESTRA_NO_INSTALL"))
 
 
+def diarize_backend(cfg) -> str:
+    """Which diarizer a job will use: 'pyannote' (gated HF model, best quality) or 'sherpa' (token-free ONNX).
+
+    `diarize.backend`: auto (default) -> pyannote when a Hugging Face token is available (cfg or HF_TOKEN),
+    else sherpa; 'pyannote' / 'sherpa' force one. The diarize stage still falls back to sherpa if the
+    pyannote backend fails (no token, gated model, download error), so a job never dies on the diarizer.
+    """
+    b = str(cfg.get("diarize.backend", "auto") or "auto").strip().lower()
+    if b in ("sherpa", "sherpa_onnx", "sherpa-onnx"):
+        return "sherpa"
+    if b == "pyannote":
+        return "pyannote"
+    return "pyannote" if (cfg.get("diarize.hf_token") or os.environ.get("HF_TOKEN")) else "sherpa"
+
+
 def required(stages, cfg) -> list[tuple[str, str]]:
     """(module, pip spec) pairs needed by the selected stages under this config."""
     out: list[tuple[str, str]] = []
     for s in stages:
+        if s == "diarize":
+            # token-free ONNX diarizer (sherpa-onnx, models from GitHub releases) unless pyannote is chosen
+            if diarize_backend(cfg) == "sherpa":
+                out.append(("sherpa_onnx", "sherpa-onnx>=1.12"))
+            else:
+                out += STAGE_SPECS.get(s, [])
+            continue
         out += STAGE_SPECS.get(s, [])
         if s == "translate":
             backend = str(cfg.get("translate.backend", "llama_cpp"))

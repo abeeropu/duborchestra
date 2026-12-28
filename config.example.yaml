@@ -37,11 +37,17 @@ asr:
   beam_size: 5
 
 diarize:
-  backend: pyannote
+  backend: auto            # auto -> pyannote when HF_TOKEN is set (best), else sherpa (token-free ONNX)
   model: pyannote/speaker-diarization-community-1
-  device: auto             # auto -> PyTorch device (cuda/xpu/mps) when memory allows, else cpu
+  device: auto             # auto -> PyTorch device (cuda/xpu/mps) when memory allows, else cpu (pyannote only)
   num_speakers: null       # null = auto-detect (recommended); set 2/3 only if auto gets it wrong
-  hf_token: null           # or export HF_TOKEN
+  hf_token: null           # or export HF_TOKEN - only for the pyannote backend (gated model)
+  sherpa_model_dir: null   # token-free backend models dir (null -> <home>/models/sherpa; auto-downloaded)
+  sherpa_embedding: nemo_en_titanet_small   # or 3dspeaker_eres2net_zh_en
+  sherpa_threshold: 0.5    # clustering distance threshold (lower -> more speakers)
+  sherpa_min_duration_on: 0.3
+  sherpa_min_duration_off: 1.0   # merge speech gaps shorter than this (sentence pauses)
+  sherpa_threads: 4
 
 segments:
   min_line_seconds: 0.5

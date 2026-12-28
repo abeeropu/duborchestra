@@ -44,11 +44,21 @@ DEFAULTS: dict = {
         "beam_size": 5,
     },
     "diarize": {
-        "backend": "pyannote",
+        "backend": "auto",          # auto -> pyannote when HF_TOKEN is set (best quality), else sherpa (token-free ONNX)
         "model": "pyannote/speaker-diarization-community-1",
         "device": "auto",           # auto -> the PyTorch device (cuda/xpu/mps) when memory allows, else cpu
         "num_speakers": None,   # None = auto-detect; set 2/3 only if auto gets it wrong
         "hf_token": None,
+        # token-free sherpa-onnx backend (diarize.backend: sherpa / auto without HF_TOKEN):
+        # models come from k2-fsa/sherpa-onnx GitHub releases - no account, no token, downloaded once
+        "sherpa_model_dir": None,                 # None -> <duborchestra home>/models/sherpa
+        "sherpa_embedding": "nemo_en_titanet_small",   # or "3dspeaker_eres2net_zh_en"
+        "sherpa_threshold": 0.5,                  # clustering distance threshold (lower -> more speakers)
+        "sherpa_min_duration_on": 0.3,
+        "sherpa_min_duration_off": 1.0,           # merge speech gaps shorter than this (sentence pauses)
+        "sherpa_threads": 4,
+        "sherpa_seg_model": None,                 # override: local pyannote-segmentation ONNX path
+        "sherpa_embed_model": None,               # override: local speaker-embedding ONNX path
     },
     "segments": {
         "min_line_seconds": 0.5,

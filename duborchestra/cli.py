@@ -180,7 +180,8 @@ def doctor(cfg, install_gpu: bool = False, yes: bool = False) -> int:
     else:
         print("ffmpeg : NOT FOUND - install ffmpeg and put it on PATH")
     print("packages:")
-    for mod, role in (("faster_whisper", "asr"), ("pyannote.audio", "diarize"), ("llama_cpp", "translate (GGUF)"),
+    for mod, role in (("faster_whisper", "asr"), ("pyannote.audio", "diarize (pyannote, HF token)"),
+                      ("sherpa_onnx", "diarize (token-free)"), ("llama_cpp", "translate (GGUF)"),
                       ("voxcpm", "tts voice clone"), ("edge_tts", "tts draft"), ("scenedetect", "shot detection"),
                       ("gradio", "web ui"), ("huggingface_hub", "model downloads")):
         print(f"  [{'x' if deps.is_installed(mod) else ' '}] {mod:<16} {role}")
