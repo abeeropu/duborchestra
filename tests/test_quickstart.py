@@ -547,13 +547,30 @@ class TestBootstrapMain(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(any("GPU T4 x2" in ln for ln in logs))
             logs = []
+            with mock.patch.dict(os.environ, {"COLAB_GPU": "1", "DUBORCHESTRA_HOME": str(self.base / "h")}, clear=True):
+                rc = bootstrap.main(["doctor"], log=logs.append)
+            self.assertEqual(rc, 0)
+            self.assertTrue(any("Change runtime type" in ln for ln in logs))
+            logs = []
             with mock.patch.dict(os.environ, {"DUBORCHESTRA_HOME": str(self.base / "h")}, clear=True):
                 rc = bootstrap.main(["doctor"], log=logs.append)
             self.assertEqual(rc, 0)
-            self.assertFalse(any("GPU T4 x2" in ln for ln in logs))     # local machine: no Kaggle tip
+            self.assertFalse(any("GPU T4 x2" in ln or "Change runtime type" in ln for ln in logs))   # local: no cloud tip
         finally:
             for m in reversed(patches):
                 m.stop()
+
+    def test_gpu_banner_only_on_cloud_without_gpu(self):
+        from duborchestra.ui import app as ui_app
+        self.assertEqual(ui_app.gpu_banner_markdown("local", "device=cpu [no GPU] | tts=edge"), "")
+        self.assertEqual(ui_app.gpu_banner_markdown("kaggle", "device=cuda | asr=cuda/float16"), "")
+        self.assertEqual(ui_app.gpu_banner_markdown("colab", "device=cuda"), "")
+        k = ui_app.gpu_banner_markdown("kaggle", "device=cpu [no GPU] | asr=cpu/int8 | tts=edge")
+        self.assertIn("Session options", k)
+        self.assertIn("GPU T4 x2", k)
+        c = ui_app.gpu_banner_markdown("colab", "device=cpu [no GPU]")
+        self.assertIn("Change runtime type", c)
+        self.assertIn("T4 GPU", c)
 
     def test_kaggle_no_args_opens_ui_with_cloud_workdir(self):
         rc, calls, logs = self._run_main([], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive"})

@@ -119,6 +119,34 @@ def token_markdown(cfg) -> str:
             "`HF_TOKEN` Kaggle/Colab secret).")
 
 
+def gpu_banner_markdown(env_kind: str | None = None, profile: str | None = None) -> str:
+    """Warning banner for a Kaggle/Colab session that was started without a GPU.
+
+    The accelerator is a host-side notebook setting - a running kernel cannot switch it on itself - so the
+    best we can do is detect the CPU-only session and show exactly where to turn the GPU on.
+    """
+    kind = hostenv.detect_env() if env_kind is None else env_kind
+    if kind not in ("kaggle", "colab"):
+        return ""
+    if profile is None:
+        try:
+            from .. import hardware
+            from ..config import Config
+
+            profile = hardware.describe(hardware.resolve(Config.load(None)))
+        except Exception:  # noqa: BLE001 - a banner must never stop the UI from starting
+            return ""
+    if "no GPU" not in str(profile):
+        return ""
+    if kind == "kaggle":
+        how = ("open the right sidebar **Session options → Accelerator → GPU T4 x2**, restart the session "
+               "and run the cell again")
+    else:
+        how = "open **Runtime → Change runtime type → Hardware accelerator → T4 GPU** and run the cell again"
+    return (f"**No GPU in this {kind.capitalize()} session** — it runs on CPU, which is much slower. "
+            f"To use the free GPU: {how}.")
+
+
 def save_hf_token(raw) -> tuple[str, str | None]:
     """Validate + save the token pasted in the UI. Returns (status markdown, textbox value or None=unchanged)."""
     tok = str(raw or "").strip()
@@ -484,6 +512,7 @@ def launch(cfg) -> None:
         banner_md = f"**Updated** — {last.get('message', '')}"
     elif last.get("status") in ("needs_manual", "update_available"):
         banner_md = f"**Update available** — {last.get('message', '')}"
+    gpu_banner_md = gpu_banner_markdown()
 
     # YouTube link import: YouTube only; on Kaggle the file upload is the advised route
     link_info = "YouTube links only - Facebook, Instagram, TikTok and other sites are rejected."
@@ -498,6 +527,8 @@ def launch(cfg) -> None:
             )
             if banner_md:
                 gr.Markdown(banner_md, elem_id="update-banner")
+            if gpu_banner_md:
+                gr.Markdown(gpu_banner_md, elem_id="gpu-banner")
 
         with gr.Row(elem_id="dub-card"):
             with gr.Column(scale=6, min_width=320):
