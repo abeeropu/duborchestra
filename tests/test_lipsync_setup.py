@@ -84,11 +84,16 @@ class _Downloads:
 
 
 class TestMuseTalkSetup(unittest.TestCase):
-    def _setup(self, tmp, runner=None, downloader=None, cfg=None):
+    def _setup(self, tmp, runner=None, downloader=None, cfg=None, uv=True):
         logs: list[str] = []
         runner = runner or _Runner()
         downloader = downloader or _Downloads()
-        res = ls.setup_musetalk(cfg or Config(), target_dir=tmp, log=logs.append, runner=runner, downloader=downloader)
+        # CI has no uv / python3.10 on PATH: pretend uv is installed unless the test says otherwise
+        patch = mock.patch.object(ls, "_find_uv", lambda r: ["uv"]) if uv else mock.patch.object(
+            ls, "_find_uv", ls._find_uv)
+        with patch:
+            res = ls.setup_musetalk(cfg or Config(), target_dir=tmp, log=logs.append, runner=runner,
+                                    downloader=downloader)
         return res, runner, downloader, logs
 
     def test_fresh_install_clones_installs_weights_and_verifies(self):
@@ -214,7 +219,8 @@ class TestMuseTalkSetup(unittest.TestCase):
              mock.patch.object(ls.shutil, "which",
                                lambda n, *a, **k: None if str(n) in ("uv", "uv.exe", "python3.10", "python3.10.exe")
                                else real_which(n)):
-            res, _runner, _dl, _logs = self._setup(Path(td), runner=_Runner(fail_on="pip install --quiet uv"))
+            res, _runner, _dl, _logs = self._setup(Path(td), runner=_Runner(fail_on="pip install --quiet uv"),
+                                                   uv=False)
             self.assertFalse(res["ok"])
             self.assertIn("no uv and no python3.10", res["reason"])
 
@@ -238,7 +244,7 @@ class TestMuseTalkSetup(unittest.TestCase):
                 return orig(cmd, cwd=cwd)
 
             runner.calls = []
-            res, runner2, _dl, _logs = self._setup(Path(td), runner=call)
+            res, runner2, _dl, _logs = self._setup(Path(td), runner=call, uv=False)
             self.assertTrue(res["ok"], res["reason"])
             flat = [" ".join(c) for c in runner.calls]
             self.assertTrue(any("/usr/bin/python3.10 -m venv" in f for f in flat))
