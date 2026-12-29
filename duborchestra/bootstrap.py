@@ -42,7 +42,7 @@ FFMPEG_BUILDS = {
     ("linux", "aarch64"): "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linuxarm64-gpl.tar.xz",
     ("linux", "arm64"): "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linuxarm64-gpl.tar.xz",
 }
-COMMANDS = ("ui", "run", "fetch", "update", "doctor", "stages", "langs")
+COMMANDS = ("ui", "run", "fetch", "update", "doctor", "lipsync-setup", "stages", "langs")
 CLOUD_KEYS = {
     "colab": ("COLAB_RELEASE_TAG", "COLAB_GPU", "COLAB_TPU_ADDR", "COLAB_JUPYTER_IP"),
     "kaggle": ("KAGGLE_KERNEL_RUN_TYPE", "KAGGLE_URL_BASE", "KAGGLE_NOTEBOOK_ID", "KAGGLE_DATA_PROXY_URL"),

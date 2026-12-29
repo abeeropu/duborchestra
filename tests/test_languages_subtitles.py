@@ -702,7 +702,7 @@ class TestEnglishSubtitlesTranslate(unittest.TestCase):
     def test_english_subtitles_add_a_second_pass(self):
         fake = _FakeTranslator()
         cfg = Config({"source_lang": "tr", "target_lang": "hi", "subtitles": {"language": "english"},
-                      "translate": {"backend": "llama_cpp"}})
+                      "translate": {"backend": "llama_cpp", "style": "literal"}})
         out, saved = self._run(cfg, fake)
         self.assertEqual(len(fake.prompts), 2)
         self.assertIn("Turkish to Hindi.", fake.prompts[0])
@@ -716,7 +716,7 @@ class TestEnglishSubtitlesTranslate(unittest.TestCase):
     def test_no_english_pass_unless_requested(self):
         fake = _FakeTranslator()
         cfg = Config({"source_lang": "tr", "target_lang": "hi", "subtitles": {"language": "target"},
-                      "translate": {"backend": "llama_cpp"}})
+                      "translate": {"backend": "llama_cpp", "style": "literal"}})
         out, _saved = self._run(cfg, fake)
         self.assertEqual(len(fake.prompts), 1)
         self.assertNotIn("translation_en", out[0])
@@ -724,7 +724,7 @@ class TestEnglishSubtitlesTranslate(unittest.TestCase):
     def test_english_source_is_reused_without_extra_pass(self):
         fake = _FakeTranslator()
         cfg = Config({"source_lang": "en", "target_lang": "hi", "subtitles": {"language": "english"},
-                      "translate": {"backend": "llama_cpp"}})
+                      "translate": {"backend": "llama_cpp", "style": "literal"}})
         out, _saved = self._run(cfg, fake)
         self.assertEqual(len(fake.prompts), 1)
         self.assertEqual(out[0]["translation_en"], "Merhaba")
@@ -733,7 +733,7 @@ class TestEnglishSubtitlesTranslate(unittest.TestCase):
     def test_english_dub_reuses_translation(self):
         fake = _FakeTranslator()
         cfg = Config({"source_lang": "tr", "target_lang": "en", "subtitles": {"language": "english"},
-                      "translate": {"backend": "llama_cpp"}})
+                      "translate": {"backend": "llama_cpp", "style": "literal"}})
         out, _saved = self._run(cfg, fake)
         self.assertEqual(len(fake.prompts), 1)
         self.assertEqual(out[0]["translation_en"], out[0]["translation"])
@@ -748,7 +748,7 @@ class TestEnglishSubtitlesTranslate(unittest.TestCase):
     def test_failed_english_pass_falls_back_to_source_text_and_flags(self):
         fake = _FakeTranslator(fail_english=True)
         cfg = Config({"source_lang": "tr", "target_lang": "hi", "subtitles": {"language": "english"},
-                      "translate": {"backend": "llama_cpp"}})
+                      "translate": {"backend": "llama_cpp", "style": "literal"}})
         buf = io.StringIO()
         out, _saved = self._run(cfg, fake, sink=buf)
         self.assertEqual(out[0]["translation_en"], "Merhaba")
@@ -777,7 +777,7 @@ class TestTranslateRobustness(unittest.TestCase):
     def test_plain_text_fallback_when_model_does_not_answer_json(self):
         fake = _PlainOnlyTranslator("नमस्ते दोस्त")
         cfg = Config({"source_lang": "tr", "target_lang": "hi", "subtitles": {"language": "none"},
-                      "translate": {"backend": "llama_cpp"}})
+                      "translate": {"backend": "llama_cpp", "style": "literal"}})
         with tempfile.TemporaryDirectory() as d, \
              mock.patch.object(tr_mod, "make_translator", lambda c: fake), \
              contextlib.redirect_stdout(io.StringIO()):
@@ -815,7 +815,8 @@ class TestTranslateRobustness(unittest.TestCase):
             def chat(self, prompt: str) -> str:
                 return json.dumps([{"id": it["id"], "text": it["text"]} for it in _items_from(prompt)])
 
-        cfg = Config({"source_lang": "tr", "target_lang": "hi", "translate": {"backend": "llama_cpp"}})
+        cfg = Config({"source_lang": "tr", "target_lang": "hi",
+                      "translate": {"backend": "llama_cpp", "style": "literal"}})
         with tempfile.TemporaryDirectory() as d, mock.patch.object(tr_mod, "make_translator", lambda c: Echo()):
             out = tr_mod.run_translate(_tlines(), cfg, Path(d) / "06_translate.json")
         self.assertEqual([ln["flags"] for ln in out], [["same_as_source"], ["same_as_source"]])
@@ -1258,6 +1259,16 @@ class TestUiSubtitleOptions(unittest.TestCase):
         frames, job_cfg = self._job({"lipsync": True})
         self.assertIs(job_cfg["lipsync"]["enabled"], True)
         self.assertIn("--lipsync", frames[0][0]["value"])
+
+    def test_job_stream_maps_translation_style_and_brief(self):
+        self.assertEqual(list(ui_app.TR_STYLES.values()), ["natural", "literal"])
+        _frames, job_cfg = self._job({})
+        self.assertEqual(job_cfg["translate"]["style"], "natural")     # default: dubbing adaptation pass
+        _frames, job_cfg = self._job({"tr_style": "literal", "tr_brief": "tech podcast, casual Hinglish"})
+        self.assertEqual(job_cfg["translate"]["style"], "literal")
+        self.assertEqual(job_cfg["translate"]["brief"], "tech podcast, casual Hinglish")
+        _frames, job_cfg = self._job({"tr_style": "bogus"})
+        self.assertEqual(job_cfg["translate"]["style"], "natural")
 
     def test_job_stream_sets_dub_language_from_label(self):
         # Bengali and Urdu are valid dub targets (draft voices) and must reach the job config.

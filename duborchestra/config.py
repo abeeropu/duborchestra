@@ -96,6 +96,9 @@ DEFAULTS: dict = {
         "keep_latin": "proper nouns, brand names, English tech terms",
         "context_lines": 1,      # neighbouring source lines passed to the prompt as context (0 = off)
         "speaker_genders": {},   # optional, e.g. {"S0": "female", "S1": "male"}: correct grammatical gender per speaker
+        "style": "natural",      # natural = draft + dubbing adaptation pass (sounds originally said in the dub language, not like a translation) | literal = draft only
+        "brief": "",             # optional context for tone/vocabulary: show, hosts, audience, vibe ("tech podcast, two friends, casual Hinglish, funny")
+        "speaker_style": {},     # optional per-speaker style notes, e.g. {"S0": "female host, warm, playful, uses 'yaar'", "S1": "male guest, polite, uses 'aap'"}
     },
     "tts": {
         "backend": "auto",       # auto -> the voice fleet by target language: voxcpm (clone) on GPU >= 7.5 GB | chatterbox on 5-7.5 GB | voxcpm CPU-RAM | maya (clone) for bn/as/gu/kn/ml/mr/or/pa/ta/te on 12 GB+ NVIDIA | xtts (student mode) | mms (student mode: ur + Indic draft) | edge draft | explicit: voxcpm | chatterbox | maya | xtts | mms | edge

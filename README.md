@@ -408,6 +408,34 @@ job falls back to Edge draft (`tts.fallback_to_edge`). Assamese, Odia and Punjab
 without Maya (or MMS in student mode) the TTS stage fails with a clear message instead of speaking
 the wrong language.
 
+## Translation — meaning + feel, not word-for-word (dubbing style)
+
+`translate.style: natural` (default) translates in **two passes** with the local Hy-MT3 model:
+
+1. **Draft** — a faithful translation that fits each line's time slot, written for speech (numbers as
+   words, no symbols), told to translate the *meaning, feeling and intent* — idioms to the closest
+   target-language equivalent, everyday spoken language of podcasts/reels, not textbook phrasing.
+2. **Dubbing adaptation** — a native-scriptwriter pass: every draft is rewritten with its source line,
+   neighbouring context and speaker info in the prompt, so it sounds like the speaker originally said
+   it in the dub language while keeping the exact meaning, tone, humour and emphasis (no added or
+   dropped facts). Over-budget lines then get one "say it shorter" pass.
+
+`translate.style: literal` skips pass 2 (old single-pass behaviour). Shape the tone with:
+
+```yaml
+translate:
+  style: natural
+  brief: "tech podcast, two friends, casual Hinglish, funny and fast; audience: Indian students"
+  speaker_style:
+    S0: "female host, warm and playful, uses 'yaar' and 'toh'"
+    S1: "male guest, polite, uses 'aap'"
+  speaker_genders: {S0: female, S1: male}   # correct verb/adjective gender per speaker
+  glossary: {"Beşiktaş": "बेसिक्टाश"}       # names/terms kept exact in both passes
+```
+
+The UI has a **Translation style** dropdown and a **Story / tone brief** box for the same keys.
+English subtitles (`subtitles.language: english`) still use their own plain pass and are not adapted.
+
 ## Lip-sync — face/mouth sync on real GPU cards (6 / 8 / 12 / 16 / 24 GB)
 
 `lipsync.enabled: true` (UI switch **Lip-sync (re-render the mouth)**, CLI `--lipsync`, or config) turns on
@@ -423,7 +451,26 @@ VRAM and the checkout it finds — you never hand-write an engine command line:
 | **24 GB** (L4, A10, RTX 3090 / 4090, A5000…) | **LatentSync 1.6** (512 px) | falls back to MuseTalk when only MuseTalk is installed |
 | CPU / Apple Silicon / 2–4 GB cards | none — `auto` logs/QA-records exactly why | both engines are CUDA-only; `lipsync.command` can still force any tool |
 
-Install once per machine (each engine keeps its own venv; point `lipsync.python` at that venv's python):
+### One command: `duborchestra lipsync-setup`
+
+```bash
+duborchestra lipsync-setup                    # MuseTalk 1.5 into <home>/engines/MuseTalk (its own Python 3.10 venv)
+duborchestra lipsync-setup --dir /kaggle/temp/engines   # on Kaggle: keep the ~12 GB off the 20 GB working quota
+duborchestra lipsync-setup --check            # verify an existing install (weights + venv + imports), no downloads
+```
+
+It clones MuseTalk, creates an isolated venv with `uv` (or a local `python3.10`), installs
+torch 2.0.1+cu118 + the inference packages + the OpenMMLab pose stack (`mmengine`, `mmcv 2.0.1`,
+`mmdet 3.1.0`, `mmpose 1.1.0`) **into that venv only** (DubOrchestra's own environment is untouched),
+downloads the weights from Hugging Face / pytorch.org / Google Drive (skipping what is already there),
+checks the imports, and writes `lipsync.repo_dir` + `lipsync.python` into `config.yaml`. Every step is
+resumable. Re-run it once per new Kaggle session when you installed into `/kaggle/temp` (that folder is
+not persisted); with the default `<home>/engines` on Kaggle's persistent cache it survives the session.
+
+If lip-sync was ticked but no engine is installed, the job keeps the plain video and the QA warning
+says exactly what is missing (e.g. `no lip-sync engine installed - run duborchestra lipsync-setup …`).
+
+Manual install (equivalent; each engine keeps its own venv; point `lipsync.python` at that venv's python):
 
 ```bash
 # MuseTalk 1.5 (MIT, 6–16 GB cards; Python 3.10, torch 2.0.1+cu118, ~5 GB weights)
@@ -532,6 +579,8 @@ What student mode turns on (each one still falls back cleanly if the package is 
 | `translate.chars_per_sec` | narration pace used for the char budget (15 for Hindi) |
 | `translate.glossary` | names/terms to keep exact |
 | `translate.context_lines` / `speaker_genders` | `1` = neighbouring source lines given to the prompt as meaning-only context (`0` = off); optional per-speaker gender map, e.g. `{S0: female, S1: male}`, for correct grammatical gender in Hindi/Turkish/Arabic |
+| `translate.style` | `natural` (default): faithful draft + dubbing adaptation pass (rewrites the draft so it sounds originally said in the dub language — meaning, feeling, idioms and tone kept, not word-for-word) \| `literal`: draft only |
+| `translate.brief` / `speaker_style` | optional dubbing brief (show, hosts, audience, vibe) and per-speaker style notes, e.g. `{S0: "female host, playful, uses 'yaar'", S1: "male guest, polite, uses 'aap'"}` — both passes use them |
 | `translate.n_gpu_layers` | `auto` (default) → `-1` if all blocks + KV cache fit, else the number of blocks that fit, else `0` (CPU) |
 | `asr.compute_type` | `auto` (default) → `float16` on CUDA, `int8_float16` below 4 GB VRAM, `int8` on CPU |
 | `tts.backend` / `fallback_to_edge` | `auto` (default — the **voice fleet** by target language: `voxcpm` clone on the GPU when VRAM ≥ 7.5 GB for its 30 languages → `chatterbox` on 5–7.5 GB cards → `voxcpm` on the CPU in system RAM when RAM ≥ 12 GB → `maya` clone for `bn as gu kn ml mr or pa ta te` on a 12 GB+ NVIDIA GPU → `xtts` on small GPUs / CPU and `mms` for `ur` + Indic in student mode → `edge` draft) \| `voxcpm` \| `chatterbox` \| `maya` \| `xtts` \| `mms` \| `edge`; clone failure on GPU → CPU/RAM retry → edge; a target with no voice on this machine (e.g. `as` without Maya/MMS) fails with a clear message |
@@ -596,7 +645,8 @@ duborchestra/
 │   ├── nemotron_diarize.py  default diarizer: NVIDIA Nemotron 3 Diarization ONNX (token-free, SHA-256-pinned download, numpy mel front-end, streaming speaker cache)
 │   ├── sherpa_diarize.py  token-free fallback diarization backend: sherpa-onnx ONNX models auto-download (GitHub releases) + TitaNet embeddings
 │   ├── hftoken.py       Hugging Face token handling: lookup order (config -> env -> ~/.duborchestra/hf_token), mask, format check, live validation (whoami + pyannote community-1 terms), save/clear
-│   ├── cli.py           no-arg = UI; run [--no-chunk] / ui / update / doctor [--install-gpu] / stages / langs / models
+│   ├── lipsync_setup.py one-command MuseTalk install (`lipsync-setup`): clone + isolated Python 3.10 venv (uv) + weights + config save
+│   ├── cli.py           no-arg = UI; run [--no-chunk] / ui / update / doctor [--install-gpu] / lipsync-setup / stages / langs / models
 │   ├── stages/          extract, shots, asr, diarize, segments, translate, tts, align, render, lipsync
 │   ├── utils/           ffmpeg (incl. stitch_videos), srt, ass (subtitle styling), json, denoise (DeepFilterNet3)
 │   └── ui/
@@ -607,7 +657,7 @@ duborchestra/
 │   ├── test_core.py     38 unit tests (timing solver (flags from translate/tts survive the solver, timing flags are recomputed, never inherited, tight 0.94–1.08× band without lip-sync vs 0.88–1.12× with lip-sync, slow/fast shot counters), translation shrink pass for over-budget lines + over_budget flag just past the budget, segments, prompt, srt, ass subtitles, routing, config defaults, malformed translation items, per-stage GPU memory release, a failed stage never leaves a cached artifact, ASR audio pre-decoded with ffmpeg so faster-whisper never hits PyAV)
 │   ├── test_update_hardware.py  74 tests (per-stage hardware plans, torch version.py parsing for old `cuda = '…'` and new `cuda: Optional[str] = '…'` builds, runtime CUDA probe (a CUDA torch that cannot init the GPU falls back to CPU without reinstalling in a loop), CUDA-lib path/preload for the llama.cpp CUDA wheel probe, wheel plans, deps auto-install, job lock, guarded update, CLI defaults, UI auto-exposure, tunnel (URL parsed, verified through Cloudflare's edge, `--protocol http2`, Cloudflare Error 1033 / dead cloudflared rejected with the log tail, container-DNS failure resolved via public DNS-over-HTTPS + SNI fetch from the resolved IP, NXDOMAIN hostname rejected even when cloudflared logged a registered connection))
 │   ├── test_fetch_format.py     19 tests (YouTube-only whitelist, yt-dlp command + retry, error mapping, rotation-aware probe, subtitle scale, UI import stream)
-│   ├── test_languages_subtitles.py  83 tests (subtitle burn placement: 3/4 line default, bottom/middle/top/fraction, UI position mapping; language fleet: 43 dub languages = 30 VoxCPM2 + 10 Maya Indic + cs/hu + Urdu draft, `clone_capable`/`dub_coverage`, Edge voices per dub language (live-checked) and the 3 without Edge (as/or/pa), MMS repos for all 13, summary counts, alphabetical lists, hardware auto-routing per language (bn/Indic → maya on 12 GB+ NVIDIA, Maya needs NVIDIA, cs/hu → xtts in student mode, as → mms in student mode), TTS fail-closed when no voice exists for a target, Maya/MMS/XTTS guard fallbacks, client pairs es/de/it/fr/pt/pl/no → hi/en (Whisper + Hy-MT3 names + cloned voice on T4/6 GB/CPU), English subtitle second pass, translate robustness (Hy-MT3 plain-text prompt fallback when JSON is ignored, failed dub translation raises instead of dubbing the source text, llama.cpp chat -> plain completion fallback, same-as-source flag), pipeline fail-closed gates (source == target, TTS 0 lines, render without dubbed audio), render QA block (counts same-as-source / translate-failed lines), TTS fail-closed (a line without `translation` is never voiced with the source text; a cached wav is reused only while its text is unchanged; corrupt / partial wavs are rebuilt; reference clips are recut when the input changes; reference clips use the Demucs-isolated speech when available and fall back to the raw mix; the reference transcript only takes the turn speaker's lines; render QA warns when the finished video length differs from the dub timeline), VoxCPM build adaptation (a voxcpm build that rejects `seed` / `reference_wav_path` / `prompt_*` is learned once from TypeError, retried without the kwarg, `seed` becomes per-line RNG seeding; prompt-pair retry on other errors), SRT-file vs burn render modes, UI subtitle options, finished UI jobs copied to Downloads)
+│   ├── test_languages_subtitles.py  84 tests (subtitle burn placement: 3/4 line default, bottom/middle/top/fraction, UI position mapping; language fleet: 43 dub languages = 30 VoxCPM2 + 10 Maya Indic + cs/hu + Urdu draft, `clone_capable`/`dub_coverage`, Edge voices per dub language (live-checked) and the 3 without Edge (as/or/pa), MMS repos for all 13, summary counts, alphabetical lists, hardware auto-routing per language (bn/Indic → maya on 12 GB+ NVIDIA, Maya needs NVIDIA, cs/hu → xtts in student mode, as → mms in student mode), TTS fail-closed when no voice exists for a target, Maya/MMS/XTTS guard fallbacks, client pairs es/de/it/fr/pt/pl/no → hi/en (Whisper + Hy-MT3 names + cloned voice on T4/6 GB/CPU), English subtitle second pass, translate robustness (Hy-MT3 plain-text prompt fallback when JSON is ignored, failed dub translation raises instead of dubbing the source text, llama.cpp chat -> plain completion fallback, same-as-source flag), pipeline fail-closed gates (source == target, TTS 0 lines, render without dubbed audio), render QA block (counts same-as-source / translate-failed lines), TTS fail-closed (a line without `translation` is never voiced with the source text; a cached wav is reused only while its text is unchanged; corrupt / partial wavs are rebuilt; reference clips are recut when the input changes; reference clips use the Demucs-isolated speech when available and fall back to the raw mix; the reference transcript only takes the turn speaker's lines; render QA warns when the finished video length differs from the dub timeline), VoxCPM build adaptation (a voxcpm build that rejects `seed` / `reference_wav_path` / `prompt_*` is learned once from TypeError, retried without the kwarg, `seed` becomes per-line RNG seeding; prompt-pair retry on other errors), SRT-file vs burn render modes, UI subtitle options, finished UI jobs copied to Downloads)
 │   ├── test_universal.py        37 tests (5-6 min sentence-pause planning: longest pause wins, short breaths skipped, hard max, stub tail absorbed, hard-cut fallback; silence detection; real cut + stitch; SpeakerBank identity + degradation; speaker bank in segments/tts; UniversalDubber chunk/stitch/merged SRT/resume/force/partial-stage run; force or new input re-cuts pieces; --no-chunk)
 │   ├── test_quickstart.py       96 tests (one-line setup: quickstart env/app-dir/zip fallback + reuse/venv/install skip/old-python guard, cwd-shadow-proof hand-over; bootstrap argv mapping, ffmpeg bootstrap (Windows zip + Linux tar.xz, exe names and machine follow the requested platform so it passes on Linux CI), cloud secrets, Kaggle/Colab no-GPU tips + UI GPU banner, UI launch passes the job workdir in Gradio allowed_paths so results outside cwd/tmp are servable, results copied to Downloads per host (Kaggle working dir / Colab / ~/Downloads, env override) + browser auto-download JS, persistent cloud cache (Kaggle working dir / Colab Drive, symlink guard, legacy-cache move incl. plain files across filesystems, user env wins, pip-cache cap, prune), provisioning stages, workdir/export per host, shim launcher only in a venv; fresh-interpreter restart whenever pip installed/upgraded a package in-process; import preflight + clean self-heal of a broken numpy/pandas/gradio on notebook hosts + private-venv fallback; prebuilt llama.cpp wheel matrix + fallback, load-probe self-heal of a broken CUDA wheel (logs the real import error), CPU wheel on small GPUs, minimum-version checks for preinstalled packages, cwd-safe child commands; DUBORCHESTRA_WORKDIR precedence)
 │   ├── test_sherpa_diarize.py   33 tests (fallback sherpa-onnx diarization: backend resolution auto->nemotron / sherpa / pyannote, dependency specs, model download/extract/cache from GitHub releases with local overrides, diarize turn mapping + config wiring, TitaNet embedding normalisation, nemotron -> pyannote -> sherpa fallback chain in the diarize stage and in SpeakerBank embeddings)
@@ -617,6 +667,8 @@ duborchestra/
 │   ├── test_render_bed.py       22 tests (vocal-separated bed: Demucs separation + cache + fallbacks with fake torch/demucs (the bed is the sum of the non-vocal stems drums/bass/other; a ready-made `no_vocals` stem is used directly when a build provides one; a vocals-only result becomes mix − vocals; the vocals stem is also written for clean clone references; a failed separation drops the bed — the original voices are never mixed under the dub), atempo chains, per-shot bed retiming against a real ffmpeg retime vs the drifting global retime, slowed shot really stretches (ffmpeg `-t` before `-i`) and a sped-up shot really shortens; end-to-end solve -> retime -> mix -> mux: the reel is stretched to the dub timeline, final.mp4 as long as total_new)
 │   ├── test_hftoken.py          24 tests (HF token flow: mask/format, save/load/clear in DUBORCHESTRA_HOME, 0600 file permissions, env beats file, live check (whoami + model terms), CLI `duborchestra token`, UI helpers: job env HF_TOKEN injection, status markdown, save_hf_token outcomes)
 │   ├── test_student_mode.py     40 tests (student mode `models.license: any`: license-tagged registry + table, policy modes, student hardware plan (permissive unchanged; 4 GB GPU → xtts/cuda, CPU PC → xtts/cpu, 12 GB → voxcpm, 6 GB → chatterbox, 4 GB+16 RAM → voxcpm CPU-RAM, ur/bn → mms/cpu, ja → xtts), XTTS-v2 backend with fake torch/TTS (language code, zh→zh-cn, speaker_wav, device fallback), MMS-TTS backend with fake transformers/soundfile (repo per language, 16 kHz, override, unknown raises), run_tts guards (xtts/mms unsupported → edge), dependency specs, translation context lines + speaker gender prompt, DeepFilterNet3 reference denoise (cache, failure fallback, clean-refs wiring per backend), Mel-Band RoFormer separation (cache, vocals-only → mix−vocals, failure → Demucs, auto/demucs selection), lip-sync `{plan}` placeholder + `lipsync_plan.json` end-to-end in `run_render`)
+│   ├── test_translation_dubbing.py  13 tests (dubbing-grade translation: natural style = draft + adaptation pass, literal skips it, draft prompt asks for meaning/feeling/idioms/everyday speech, brief + speaker_style in both passes, adaptation prompt carries source+draft+gender+glossary+context+budget, adaptation failure keeps the draft (batch -> single JSON -> plain line prompt), plain single-line fallback, over-budget adaptation gets one shrink pass and the over_budget flag follows the final text, English subtitles are not adapted, same-as-source flagged once, identity backend ignores style, config.example keys match defaults)
+│   ├── test_lipsync_setup.py    17 tests (`duborchestra lipsync-setup`: fresh install = clone + uv venv py3.10 + torch 2.0.1+cu118 + inference requirements (no tensorflow/gradio) + mim mmengine/mmcv 2.0.1/mmdet 3.1.0/mmpose 1.1.0 + HF/pytorch.org weights + gdown face-parse + import check + marker; HF_ENDPOINT respected; resume skips checkout/venv/weights; git missing / clone / pip / mim / gdown / verify failures reported at the right step; no uv + no python3.10 hint; python3.10 venv fallback uses pip inside the venv; --check reports missing weights / venv / ok; config save keeps other keys, creates/replaces broken file; engines_root precedence; find_repo sees <home>/engines/MuseTalk; CLI setup/check/failure paths; parser flags)
 │   ├── test_maya_backend.py     15 tests (Maya 2 Native `tts.backend: maya` (Apache-2.0, permissive): registry entry + corrected non-commercial notes (OpenAudio S1-mini has no Hindi/Turkish, F5-TTS Hindi finetune is CC-BY-4.0 and there is no Urdu finetune), language coverage (12 codes incl. bn, not tr/ur), explicit backend → GPU, auto plan unchanged, stage plan mention, `MayaBackend` with fake maya3 + soundfile (built-in voice, clone per speaker registered once with `lang` fallback tr→en / hi→hi, default voice without ref, normalize=True, 24 kHz float32), `make_backend` dispatch, `run_tts` guards (tr → edge, start failure → edge), deps git spec, clean refs for Bengali)
 │   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed; burns subtitles, then SRT-file mode)
 ├── .github/workflows/tests.yml   GitHub Actions: test suite + smoke render on every push (no GPU, no models)
@@ -634,7 +686,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 576 tests, no GPU
+python -m unittest discover -s tests -v     # 607 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 

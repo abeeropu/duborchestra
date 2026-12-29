@@ -55,6 +55,13 @@ SUB_POSITIONS = {
 }
 SUB_POSITION_REVERSE = {v: k for k, v in SUB_POSITIONS.items()}
 
+# Translation style dropdown label -> `translate.style` value
+TR_STYLES = {
+    "Natural dubbing (adapts the draft)": "natural",
+    "Literal (draft only)": "literal",
+}
+TR_STYLE_REVERSE = {v: k for k, v in TR_STYLES.items()}
+
 CSS = """
 .gradio-container { max-width: 1100px !important; margin: 0 auto !important; }
 #hero h1 { font-size: 32px; font-weight: 800; letter-spacing: -0.5px; margin-bottom: 2px; }
@@ -390,6 +397,14 @@ def job_stream(gr, cfg, video, src, tgt, opts: dict | None = None):
         if opts.get(okey) is not None:
             c.set(key, float(opts[okey]))
 
+    # Translation style + dubbing brief: natural = draft + adaptation pass (sounds native, not like a translation)
+    tr_style = str(opts.get("tr_style") or cfg.get("translate.style", "natural") or "natural").strip().lower()
+    if tr_style not in TR_STYLE_REVERSE:
+        tr_style = "natural"
+    c.set("translate.style", tr_style)
+    if opts.get("tr_brief") is not None:
+        c.set("translate.brief", str(opts["tr_brief"] or "").strip())
+
     cfg_path = job_dir / "job_config.yaml"
     cfg_path.write_text(yaml.safe_dump(c.data, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
@@ -651,11 +666,13 @@ def launch(cfg) -> None:
         enabled = subtitle_options_enabled(value)
         return [gr.update(interactive=enabled) for _ in range(9)]
 
-    def run_job(video, src, tgt, remove_bg, lipsync_on, subs, srt_file, sub_position, sub_font, sub_color,
-                sub_ocolor, sub_size, sub_outline, sub_shadow):
+    def run_job(video, src, tgt, tr_style, tr_brief, remove_bg, lipsync_on, subs, srt_file, sub_position, sub_font,
+                sub_color, sub_ocolor, sub_size, sub_outline, sub_shadow):
         opts = {
             "remove_bg": bool(remove_bg),
             "lipsync": bool(lipsync_on),
+            "tr_style": TR_STYLES.get(str(tr_style), "natural"),
+            "tr_brief": tr_brief,
             "subs_lang": SUB_LANG_MAP.get(str(subs), "none"),
             "srt_file": bool(srt_file),
             "subs_position": SUB_POSITIONS.get(str(sub_position), "three_quarter"),
@@ -727,6 +744,20 @@ def launch(cfg) -> None:
                 src = gr.Dropdown(choices=src_choices, value=AUTO_LABEL, label="Video language",
                                   info="Auto = detected by the model")
                 tgt = gr.Dropdown(choices=tgt_choices, value=tgt_default, label="Dub language")
+                tr_style_default = TR_STYLE_REVERSE.get(
+                    str(cfg.get("translate.style", "natural") or "natural").strip().lower(),
+                    "Natural dubbing (adapts the draft)")
+                tr_style = gr.Dropdown(
+                    choices=list(TR_STYLES), value=tr_style_default, label="Translation style",
+                    info="Natural dubbing = faithful draft + a second pass that rewrites it to sound like a "
+                         "native speaker (meaning, feeling, idioms kept) · Literal = draft only",
+                )
+                tr_brief = gr.Textbox(
+                    label="Story / tone brief (optional)", value=str(cfg.get("translate.brief", "") or ""),
+                    placeholder="e.g. tech podcast, two friends, casual Hinglish, funny and fast; audience: Indian students",
+                    info="Tells the translator what the show is about and how it sounds — both passes use it",
+                    lines=2,
+                )
                 remove_bg = gr.Checkbox(
                     value=str(cfg.get("render.bed", "separated")) == "none",
                     label="Remove background sound",
@@ -737,8 +768,9 @@ def launch(cfg) -> None:
                 lipsync_on = gr.Checkbox(
                     value=bool(cfg.get("lipsync.enabled", False)),
                     label="Lip-sync (re-render the mouth)",
-                    info="GPU only (>= 5 GB VRAM): MuseTalk 1.5 on 6-16 GB cards, LatentSync 1.6 on 24 GB — "
-                         "set lipsync.repo_dir to the cloned engine; without an engine the plain video is kept",
+                    info="GPU only (>= 5 GB VRAM): MuseTalk 1.5 on 6-16 GB cards, LatentSync 1.6 on 24 GB. "
+                         "One-time setup: run `duborchestra lipsync-setup`; without an engine the plain video "
+                         "is kept and the reason is shown in the warnings",
                     elem_classes="switch",
                 )
                 with gr.Accordion("Speaker diarization — optional: pyannote community-1 (free Hugging Face token)", open=False):
@@ -813,8 +845,8 @@ def launch(cfg) -> None:
                           outputs=[sub_color, sub_ocolor, sub_size, sub_outline, sub_shadow])
         job_event = btn.click(
             run_job,
-            inputs=[video_in, src, tgt, remove_bg, lipsync_on, subs, srt_file, sub_position, sub_font, sub_color,
-                    sub_ocolor, sub_size, sub_outline, sub_shadow],
+            inputs=[video_in, src, tgt, tr_style, tr_brief, remove_bg, lipsync_on, subs, srt_file, sub_position,
+                    sub_font, sub_color, sub_ocolor, sub_size, sub_outline, sub_shadow],
             outputs=[term, status, video_out, srt_out, report_out, result_row],
         )
         if hostenv.detect_env() != "local":

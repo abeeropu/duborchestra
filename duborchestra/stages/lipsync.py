@@ -33,8 +33,9 @@ from .. import hardware
 from ..utils import bin_path, save_json
 
 ENGINE_HINTS = {
-    "musetalk": ("clone https://github.com/TMElyralab/MuseTalk, run `sh download_weights.sh`, then set "
-                 "lipsync.repo_dir (and lipsync.python if the engine lives in its own venv)"),
+    "musetalk": ("run `duborchestra lipsync-setup` (clones MuseTalk, downloads the weights, builds its own "
+                 "venv) - or clone https://github.com/TMElyralab/MuseTalk, run `sh download_weights.sh`, then "
+                 "set lipsync.repo_dir (and lipsync.python if the engine lives in its own venv)"),
     "latentsync": ("clone https://github.com/bytedance/LatentSync, run `source setup_env.sh`, then set "
                    "lipsync.repo_dir (and lipsync.python if the engine lives in its own venv)"),
 }
@@ -77,6 +78,11 @@ def repo_roots(cfg) -> list[Path]:
         roots.append(Path(rd).expanduser())
     proj = Path(__file__).resolve().parents[2]
     roots += [Path.cwd(), proj, proj.parent, Path.home()]
+    try:                                      # `duborchestra lipsync-setup` installs into <home>/engines
+        from ..bootstrap import home_dir
+        roots += [home_dir() / "engines", home_dir().parent / "engines"]
+    except Exception:  # noqa: BLE001 - path discovery must never break engine lookup
+        pass
     out: list[Path] = []
     for r in roots:
         try:

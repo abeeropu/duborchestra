@@ -91,6 +91,17 @@ def build_parser() -> argparse.ArgumentParser:
     tk.add_argument("value", nargs="?", default=None, help="the token (hf_...) to save; omit to show the current status")
     tk.add_argument("--clear", action="store_true", help="remove the saved token")
 
+    ls = sub.add_parser("lipsync-setup",
+                        help="install the built-in lip-sync engine (MuseTalk 1.5) into its own venv so the "
+                             "Lip-sync toggle works on a CUDA GPU (6-16 GB cards; ~12 GB disk, one time)")
+    ls.add_argument("--config", "-c", default=None)
+    ls.add_argument("--dir", default=None,
+                    help="where the MuseTalk checkout goes (default: lipsync.repo_dir or <home>/engines; "
+                         "on Kaggle use --dir /kaggle/temp/engines to stay off the 20 GB working quota)")
+    ls.add_argument("--check", action="store_true", help="only verify an existing install (no downloads)")
+    ls.add_argument("--no-save", dest="no_save", action="store_true",
+                    help="do not write lipsync.repo_dir / lipsync.python into config.yaml")
+
     sub.add_parser("stages", help="list pipeline stages")
     sub.add_parser("langs", help="show language coverage")
     sub.add_parser("models", help="list the model registry with licenses (permissive vs non-commercial / student mode)")
@@ -326,6 +337,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "doctor":
         return doctor(cfg, install_gpu=bool(getattr(args, "install_gpu", False)), yes=bool(getattr(args, "yes", False)))
+
+    if args.cmd == "lipsync-setup":
+        from . import lipsync_setup
+        return lipsync_setup.cli(args, cfg)
 
     if args.cmd == "update":
         res = update.check(update.project_root(), cfg) if args.check else update.manual_update(cfg)

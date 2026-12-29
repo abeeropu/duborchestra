@@ -683,3 +683,88 @@ built-in backends instead of a hand-written `lipsync.command`:
   First real run on a 6–24 GB card may still surface a checkout-specific quirk (e.g. a 1.0-era MuseTalk
   without `scripts/__init__.py`) — it fails soft and the QA reason carries the engine's last error line.
 
+
+## 19. Dubbing-grade translation + one-command lip-sync install
+
+User feedback after the sync-fix pass: "much improved, salute — though the lip sync didn't work, and
+can the translation feel like a real dub (meaning, feel) instead of Google Translate?"
+
+### 19.1 Translation: draft + dubbing adaptation pass (`translate.style: natural`, default)
+
+The old prompt asked a translation-specialised model for one faithful line per segment — accurate, but
+literal ("MT feel"). A dub needs the meaning, feeling, humour and rhythm of the source in the words a
+native speaker would actually use. `stages/translate.py` now runs two passes for the dub:
+
+1. **Draft** (`build_prompt`): faithful, slot-aware, written for speech. New rules: translate the
+   *meaning, feeling and intent — never word for word*; idioms/proverbs/culture-specific phrases →
+   closest natural target equivalent (no explanations, nothing added or dropped); everyday spoken
+   language of podcasts/reels (common loanwords allowed), not textbook/literary register unless the
+   speaker is formal. Plus `translate.brief` (show, hosts, audience, vibe) and `translate.speaker_style`
+   (per-speaker register/slang notes), on top of `glossary`, `keep_latin`, `speaker_genders`,
+   `context_lines`.
+2. **Adaptation** (`build_adapt_prompt` / `_adapt_into`): a native target-language dubbing scriptwriter
+   rewrites every draft; each item carries `source` (original line) + `draft` + context, so the model
+   can check fidelity while it removes translation-ese. Keeps the exact meaning (no added/dropped
+   facts), fits `max_chars`, numbers as words. Per batch: JSON array → single-line JSON retry → plain
+   single-line prompt (`build_adapt_line_prompt`); if all fail the draft is kept (it is still a valid
+   translation — never a job failure). Over-budget adapted lines get one shrink pass; `over_budget` /
+   `same_as_source` flags are recomputed on the final text (`_flag_line`).
+
+`translate.style: literal` restores the single-pass behaviour. English subtitles keep their own plain
+pass (not adapted). UI: **Translation style** dropdown + **Story / tone brief** box → `job_config.yaml`
+(`translate.style`, `translate.brief`). `config.example.yaml` keys match `DEFAULTS` (tested).
+
+Honest limits: a 7B local model cannot match a human dubbing adaptor; the adaptation pass reliably
+removes stiff/literal phrasing and localises idioms, but humour and wordplay may still need a human
+pass on the SRT. `translate.brief` / `speaker_style` / `glossary` are the highest-leverage inputs the
+user controls.
+
+### 19.2 Lip-sync install: `duborchestra lipsync-setup` (`duborchestra/lipsync_setup.py`)
+
+Why the toggle "didn't work": the built-in engines only orchestrate a MuseTalk / LatentSync checkout —
+without one on the machine `auto` returns `no lip-sync engine installed - …` and the job keeps the plain
+video (QA warning shows the reason). MuseTalk also cannot be pip-installed into DubOrchestra's own
+environment (it pins torch 2.0.1+cu118, numpy 1.23.5, tensorflow 2.12, gradio 5.24, mmcv 2.0.1).
+
+`duborchestra lipsync-setup [--dir PATH] [--check] [--no-save]` automates the official MuseTalk install
+in an isolated venv, resumably:
+
+- clone `https://github.com/TMElyralab/MuseTalk` (`--depth 1`) into `<engines>/MuseTalk`
+  (`$DUBORCHESTRA_ENGINES_DIR` → `lipsync.repo_dir` → `<DUBORCHESTRA_HOME>/engines`)
+- venv `<repo>/.venv` via `uv venv --python 3.10 --seed` (uv auto-installed if missing; fallback: local
+  `python3.10 -m venv`)
+- into that venv only: `torch==2.0.1 torchvision==0.15.2 torchaudio==2.0.2` (`--extra-index-url`
+  download.pytorch.org/whl/cu118), the inference packages (diffusers 0.30.2, accelerate 0.28.0,
+  numpy 1.23.5, opencv-python-headless 4.9, soundfile, transformers 4.39.2, huggingface_hub 0.30.2,
+  librosa 0.11, einops, omegaconf, ffmpeg-python, imageio[ffmpeg], requests, face-alignment 1.4.1,
+  openmim, gdown — the training/UI extras tensorflow, tensorboard, gradio, moviepy are skipped), then
+  `mim install` mmengine / mmcv 2.0.1 / mmdet 3.1.0 / mmpose 1.1.0 (the pose stack MuseTalk's
+  `preprocessing.py` imports)
+- weights: HF `TMElyralab/MuseTalk` (V1.5 unet + json, V1.0), `stabilityai/sd-vae-ft-mse`,
+  `openai/whisper-tiny`, `yzd-v/DWPose`, `ByteDance/LatentSync` syncnet; pytorch.org resnet18; Google
+  Drive `79999_iter.pth` via gdown (`HF_ENDPOINT` respected; existing files skipped)
+- verify `import torch, diffusers, transformers, mmpose, mmdet, mmcv, face_detection`, write marker
+  `<venv>/.duborchestra_musetalk_ok`, save `lipsync.repo_dir` + `lipsync.python` into `config.yaml`
+  (other keys kept; a broken file is replaced cleanly)
+- `--check` verifies an existing install without downloading; `--dir /kaggle/temp/engines` keeps the
+  ~12 GB off Kaggle's 20 GB working quota (logged free-space warning); `stages/lipsync.repo_roots`
+  also searches `<home>/engines` and `<home>/../engines`; the "repo not found" hint now names
+  `duborchestra lipsync-setup` first.
+
+### 19.3 Validation
+
+- `tests/test_translation_dubbing.py` (13): two-pass default, literal skip, prompt content anchors
+  (meaning/feeling/idioms/everyday speech), brief + speaker_style in both passes, adapt prompt carries
+  source+draft+gender+glossary+context+budget, adapt failure keeps draft (batch → single JSON → plain
+  line prompt), plain single-line fallback, over-budget adaptation → one shrink pass and flag update,
+  English pass not adapted, same-as-source flagged once, identity backend, config parity.
+- `tests/test_lipsync_setup.py` (17): fresh install command sequence (clone, uv venv py3.10, torch,
+  requirements without tensorflow, mim stack via the venv's mim, gdown, import verify, marker), HF URLs
+  + HF_ENDPOINT, resume skips everything, git missing / clone / pip / mim / gdown / verify failures
+  reported at the right step, no uv + no python3.10 hint, python3.10 fallback, `--check` states,
+  `save_config` merge/repair, `engines_root` precedence, `find_repo` finds `<home>/engines/MuseTalk`,
+  CLI paths, parser flags.
+- Updated: `test_languages_subtitles.py` (single-pass tests pinned to `style: literal`; +1 UI mapping
+  test), `test_lipsync_engines.py` unaffected. Full suite 607 OK (2 skips).
+- Not verified here: no CUDA GPU on the dev laptop, so neither `lipsync-setup` nor the engine run was
+  executed for real; every external command is faked in tests and failures are reported per step.
