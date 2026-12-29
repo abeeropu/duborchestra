@@ -118,8 +118,9 @@ class TestMuseTalkSetup(unittest.TestCase):
             torch_cmd = next(c for c in cmds if any("torch==2.0.1" in x for x in c))
             self.assertIn("--extra-index-url", torch_cmd)
             self.assertIn(ls.TORCH_INDEX, torch_cmd)
-            self.assertIn("torchvision==0.15.2", torch_cmd)
-            self.assertIn("torchaudio==2.0.2", torch_cmd)
+            self.assertIn("torch==2.0.1+cu118", torch_cmd)          # local version pin: the cu118 wheel
+            self.assertIn("torchvision==0.15.2+cu118", torch_cmd)
+            self.assertIn("torchaudio==2.0.2+cu118", torch_cmd)
             req = next(c for c in cmds if any("diffusers==0.30.2" in x for x in c))
             for pkg in ("numpy==1.23.5", "opencv-python-headless==4.9.0.80", "transformers==4.39.2",
                         "face-alignment==1.4.1", "openmim", "gdown"):
@@ -186,7 +187,7 @@ class TestMuseTalkSetup(unittest.TestCase):
 
     def test_pip_failure_stops_at_venv_step(self):
         with tempfile.TemporaryDirectory() as td:
-            res, _runner, dl, _logs = self._setup(Path(td), runner=_Runner(fail_on="torch==2.0.1"))
+            res, _runner, dl, _logs = self._setup(Path(td), runner=_Runner(fail_on="torch==2.0.1+cu118"))
             self.assertFalse(res["ok"])
             self.assertEqual([s["name"] for s in res["steps"]], ["clone", "venv"])
             self.assertIn("installing torch 2.0.1 + cu118 failed", res["reason"])

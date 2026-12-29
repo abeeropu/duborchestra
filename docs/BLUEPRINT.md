@@ -733,8 +733,8 @@ in an isolated venv, resumably:
   (`$DUBORCHESTRA_ENGINES_DIR` → `lipsync.repo_dir` → `<DUBORCHESTRA_HOME>/engines`)
 - venv `<repo>/.venv` via `uv venv --python 3.10 --seed` (uv auto-installed if missing; fallback: local
   `python3.10 -m venv`)
-- into that venv only: `torch==2.0.1 torchvision==0.15.2 torchaudio==2.0.2` (`--extra-index-url`
-  download.pytorch.org/whl/cu118), the inference packages (diffusers 0.30.2, accelerate 0.28.0,
+- into that venv only: `torch==2.0.1+cu118 torchvision==0.15.2+cu118 torchaudio==2.0.2+cu118`
+  (`--extra-index-url` download.pytorch.org/whl/cu118), the inference packages (diffusers 0.30.2, accelerate 0.28.0,
   numpy 1.23.5, opencv-python-headless 4.9, soundfile, transformers 4.39.2, huggingface_hub 0.30.2,
   librosa 0.11, einops, omegaconf, ffmpeg-python, imageio[ffmpeg], requests, face-alignment 1.4.1,
   openmim, gdown — the training/UI extras tensorflow, tensorboard, gradio, moviepy are skipped), then

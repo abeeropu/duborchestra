@@ -53,7 +53,9 @@ EXTRA_WEIGHTS = [
 FACE_PARSE_GDRIVE_ID = "154JgKpzCPW82qINcVieuPH3fZ2e0P812"
 FACE_PARSE_WEIGHT = "models/face-parse-bisent/79999_iter.pth"
 
-MUSETALK_TORCH = ["torch==2.0.1", "torchvision==0.15.2", "torchaudio==2.0.2"]
+# +cu118 pins: the PyPI build of torch 2.0.1 is a different CUDA build, and the mmcv 2.0.1 wheel from
+# openmmlab is compiled for torch 2.0 + cu118 - the local version pins make pip/uv take the cu118 wheel.
+MUSETALK_TORCH = ["torch==2.0.1+cu118", "torchvision==0.15.2+cu118", "torchaudio==2.0.2+cu118"]
 TORCH_INDEX = "https://download.pytorch.org/whl/cu118"
 # What MuseTalk's scripts/inference.py actually imports (its requirements.txt minus the training / UI
 # extras: tensorflow, tensorboard, gradio, moviepy) + the OpenMMLab stack installed with mim below.
