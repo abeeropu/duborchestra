@@ -291,11 +291,21 @@ def _pip_uninstall(pkg: str, log=print, runner=None) -> bool:
     return getattr(r, "returncode", 1) == 0
 
 
-# CUDA runtime libs that are dlopen()ed by bare soname later in this process:
+# CUDA runtime libs that are dlopen()ed / linked by bare soname later in this process:
 #   llama.cpp CUDA wheel -> libcudart.so.12, libcublasLt.so.12, libcublas.so.12
 #   CTranslate2 / faster-whisper -> libcublas.so.12 (+ libcudnn.so.9 on the CUDA 12 build)
 # Order matters: libcublas links libcublasLt, so libcublasLt is loaded first.
 _CUDA_LIBS = ("libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12", "libcudnn.so.9", "libcudnn.so.8")
+
+# CUDA 12 runtime wheels for hosts whose torch is a CUDA 13 build (Colab since Oct 2026: it only ships
+# libcublas.so.13 / libcudart.so.13). CTranslate2 (faster-whisper) and the CUDA llama.cpp wheel are built
+# for CUDA 12 and need libcublas.so.12 / libcudart.so.12. The cu12 wheels install different file names
+# next to the cu13 ones (libcublas.so.12 vs .13) - no clash. NOT nvidia-cudnn-cu12: its libcudnn.so.9 has
+# the same file name as torch's nvidia-cudnn-cu13 copy and would overwrite it; cuDNN 9 from the cu13
+# wheel loads fine by name for CTranslate2.
+CUDA12_WHEELS = ("nvidia-cublas-cu12", "nvidia-cuda-runtime-cu12")
+CUDA12_LIBS = ("libcublas.so.12", "libcudart.so.12")
+_SYS_CUDA_DIRS = ("/usr/local/cuda/lib64", "/usr/local/nvidia/lib64", "/usr/lib/x86_64-linux-gnu")
 
 
 def _cuda_lib_dirs() -> list[Path]:
@@ -330,6 +340,55 @@ def _cuda_lib_dirs() -> list[Path]:
     return out
 
 
+def _extra_cuda_dirs() -> list[Path]:
+    """System CUDA folders that are not pip wheels: /usr/local/cuda*/lib64, LD_LIBRARY_PATH entries."""
+    out: list[Path] = [Path(p) for p in _SYS_CUDA_DIRS]
+    try:
+        out += sorted(Path("/usr/local").glob("cuda*/lib64"))
+    except OSError:
+        pass
+    for p in str(os.environ.get("LD_LIBRARY_PATH", "") or "").split(os.pathsep):
+        if p:
+            out.append(Path(p))
+    return out
+
+
+def find_cuda_lib(name: str) -> Path | None:
+    """Absolute path of a CUDA runtime library in the pip wheels or the usual system folders, or None."""
+    for d in list(_cuda_lib_dirs()) + _extra_cuda_dirs():
+        try:
+            p = d / name
+            if p.exists():
+                return p
+        except OSError:
+            pass
+    return None
+
+
+def has_cuda_lib(name: str) -> bool:
+    return find_cuda_lib(name) is not None
+
+
+def cuda12_missing() -> list[str]:
+    """CUDA 12 runtime libs that CTranslate2 / the CUDA llama.cpp wheel need and this host lacks."""
+    return [n for n in CUDA12_LIBS if find_cuda_lib(n) is None]
+
+
+def install_cuda12_libs(log=print, runner=None) -> bool:
+    """pip-install nvidia-cublas-cu12 + nvidia-cuda-runtime-cu12 when libcublas.so.12 / libcudart.so.12
+    are missing (torch is a CUDA 13 build, e.g. Colab). Never raises; True when the libs are present."""
+    if not sys.platform.startswith("linux") or not cuda12_missing():
+        return True
+    log(f"[deps] CUDA 12 runtime libs missing ({', '.join(cuda12_missing())}) - installing "
+        f"{' + '.join(CUDA12_WHEELS)} (~700 MB, one time: faster-whisper and the CUDA llama.cpp wheel are "
+        "built for CUDA 12, this torch is CUDA 13)")
+    ok = True
+    for spec in CUDA12_WHEELS:
+        ok = _run_pip(spec, None, log, runner) and ok
+    importlib.invalidate_caches()
+    return ok and not cuda12_missing()
+
+
 def cuda_lib_path_env(env: dict | None = None) -> dict:
     """Copy of `env` with the pip-installed CUDA runtime folders prepended to LD_LIBRARY_PATH (Linux), so a
     dynamically linked llama.cpp CUDA wheel finds libcudart / libcublas without a system CUDA toolkit."""
@@ -345,12 +404,14 @@ def cuda_lib_path_env(env: dict | None = None) -> dict:
 
 
 def preload_cuda_libs() -> None:
-    """Preload pip-installed CUDA runtime libraries (RTLD_GLOBAL) so a library that dlopen()s them by bare
+    """Preload pip-installed CUDA runtime libraries so a library that dlopen()s / links them by bare
     soname later in this process finds them even when LD_LIBRARY_PATH could not be changed before start:
     a CUDA llama.cpp wheel (libcudart / libcublas) and CTranslate2 / faster-whisper (libcublas.so.12,
     libcudnn.so.9) on a pip-torch machine such as Colab, where the nvidia-* wheels live in site-packages
-    and are otherwise only loaded when torch itself is imported. Two passes: a library whose dependency
-    was loaded in pass 1 loads in pass 2. Best effort - never raises."""
+    and are otherwise only loaded when torch itself is imported. Loaded RTLD_LOCAL: the sonames are
+    found by dlopen / DT_NEEDED but the libraries stay out of the global symbol scope, so a CUDA 13
+    torch loaded later in the same process keeps binding to its own cu13 libraries. Two passes: a
+    library whose dependency was loaded in pass 1 loads in pass 2. Best effort - never raises."""
     if not sys.platform.startswith("linux"):
         return
     try:
@@ -362,7 +423,7 @@ def preload_cuda_libs() -> None:
             failed: list[Path] = []
             for p in pending:
                 try:
-                    ctypes.CDLL(str(p), mode=getattr(ctypes, "RTLD_GLOBAL", 0))
+                    ctypes.CDLL(str(p), mode=getattr(ctypes, "RTLD_LOCAL", 0))
                 except OSError:
                     failed.append(p)
             if not failed or len(failed) == len(pending):
@@ -444,14 +505,47 @@ def ensure(cfg, stages, log=print, runner=None, info: dict | None = None) -> dic
             out["failed"].append(f"torch ({plan['wheel']})")
     elif plan:
         out["skipped"].append("gpu-torch")
-    hardware.resolve(cfg, info)                  # authoritative per-stage plan for this job
+    prof = hardware.resolve(cfg, info)           # authoritative per-stage plan for this job
+
+    # CUDA 13 torch (Colab) + CUDA 12 engines: faster-whisper / the CUDA llama.cpp wheel need
+    # libcublas.so.12 + libcudart.so.12, which a cu13 torch does not ship. Add the cu12 wheels BEFORE
+    # the llama.cpp wheel probe below (that probe can only succeed once they are there).
+    vendor = str((info.get("gpu") or {}).get("vendor", "none"))
+    uses_gpu_engines = ("asr" in stages or "translate" in stages) and str(prof.get("device")) == "cuda"
+    if sys.platform.startswith("linux") and vendor == "nvidia" and gpu_worth and uses_gpu_engines \
+            and cuda12_missing():
+        if install_cuda12_libs(log, runner):
+            out["installed"].append("cuda12-runtime (" + ", ".join(CUDA12_WHEELS) + ")")
+            hardware.detect.cache_clear()
+            info = hardware.detect()
+            hardware.resolve(cfg, info)
+        else:
+            out["failed"].append("cuda12-runtime (" + ", ".join(CUDA12_WHEELS) + ")")
 
     llm_min = llama_min_vram_gb(cfg)
-    for mod, spec in missing(required(stages, cfg)):
+    req = required(stages, cfg)
+    for mod, spec in missing(req):
         if _install_one(mod, spec, info, log, runner, min_vram_gb=llm_min):
             out["installed"].append(spec)
         else:
             out["failed"].append(spec)
+
+    # A CPU llama.cpp wheel satisfies `import llama_cpp` but keeps the 7B translator on the CPU (50 min
+    # for 11 lines on Colab vs ~2 min on a T4). When the GPU is usable and the CUDA wheel can load now,
+    # swap the CPU build for the CUDA one (e.g. the CPU wheel was installed before the cu12 libs existed).
+    llama = info.get("llama") or {}
+    if (vendor == "nvidia" and gpu_worth
+            and any(m == "llama_cpp" for m, _ in req)
+            and llama.get("installed") and not llama.get("gpu_offload")
+            and llama_wheel(info, min_vram_gb=llm_min).get("flavor") == "cuda"
+            and not cuda12_missing()):
+        log("[deps] llama-cpp-python is a CPU build on an NVIDIA GPU - reinstalling the CUDA wheel")
+        if _pip_uninstall("llama-cpp-python", log, runner) \
+                and _install_one("llama_cpp", "llama-cpp-python>=0.3", info, log, runner, min_vram_gb=llm_min):
+            out["installed"].append("llama-cpp-python (cuda)")
+            hardware.detect.cache_clear()
+            info = hardware.detect()
+            hardware.resolve(cfg, info)
 
     if any(s.startswith(("llama-cpp-python", "torch")) for s in out["installed"]):
         # a freshly installed llama.cpp / torch changes the hardware plan - never keep the stale probe

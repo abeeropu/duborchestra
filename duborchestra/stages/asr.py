@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 from ..utils import decode_audio, save_json
@@ -25,12 +26,19 @@ def _load_model(cfg):
 
     device, compute_type, name = _choice(cfg)
     if device == "cuda":
-        # CTranslate2 dlopen()s libcublas.so.12 / libcudnn.so.9 by bare name. On a pip-torch machine
-        # (Colab) those live in site-packages/nvidia/*/lib and are only loaded when torch is imported -
-        # a job process never imports torch, so preload them (RTLD_GLOBAL) first, as llama.cpp does.
+        # CTranslate2 is built for the CUDA 12 runtime and dlopen()s libcublas.so.12 / libcudnn.so.9 by
+        # bare name. A CUDA 13 torch (Colab) only ships libcublas.so.13 -> add the cu12 cublas/runtime
+        # wheels, then preload the libs so the dlopen finds them without LD_LIBRARY_PATH. Without
+        # libcublas.so.12 the CUDA model can only fail at the first encode - stay on cpu/int8 directly.
         from .. import deps
 
+        if sys.platform.startswith("linux") and not deps.has_cuda_lib("libcublas.so.12"):
+            deps.install_cuda12_libs(log=print)
         deps.preload_cuda_libs()
+        if not deps.has_cuda_lib("libcublas.so.12"):
+            print("[asr] libcublas.so.12 is not available on this machine (no CUDA 12 runtime) - "
+                  "running faster-whisper on cpu/int8")
+            return WhisperModel(name, device="cpu", compute_type="int8"), "cpu"
     try:
         return WhisperModel(name, device=device, compute_type=compute_type), device
     except Exception as exc:  # noqa: BLE001 - no CUDA / unsupported compute type -> CPU fallback

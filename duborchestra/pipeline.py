@@ -196,6 +196,9 @@ class Pipeline:
         else:
             refs = tts.build_refs(diar["turns"], lines, self.cfg, self.workdir, ex["input"])
             self.log(f"[tts] {len(refs)} auto reference clip(s) [{self.cfg.get('tts.backend')}]: {', '.join(sorted(refs)) or '-'}")
+        # build_refs ran the vocal separator (Demucs) on the GPU: hand its VRAM back before the clone
+        # model loads (on a 15 GB T4 the separator + VoxCPM2 would otherwise share the card)
+        release_gpu_memory()
         out = tts.run_tts(lines, refs, self.cfg, self.workdir, self.art("tts"))
         done = sum(1 for ln in out if ln.get("audio_path"))
         self.log(f"[tts] synthesized {done}/{len(out)} line(s)")

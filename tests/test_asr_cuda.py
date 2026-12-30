@@ -54,8 +54,11 @@ class TestAsrCuda(unittest.TestCase):
         out = Path(tmp.name) / "03_asr.json"
         with mock.patch.dict(sys.modules, {"faster_whisper": _fake_whisper(calls, **fake_kw)}), \
                 mock.patch.object(asr, "decode_audio", lambda p, sr=16000: __import__("numpy").zeros(1600, "float32")), \
+                mock.patch.object(deps, "has_cuda_lib", lambda name: True), \
+                mock.patch.object(deps, "install_cuda12_libs", lambda **kw: True) as inst, \
                 mock.patch.object(deps, "preload_cuda_libs") as pre:
             data = asr.run_asr(Path(tmp.name) / "source_16k.wav", cfg, out)
+        self._last_inst = inst
         return data, out, pre
 
     def test_cuda_preloads_pip_cuda_libs_before_loading_the_model(self):
@@ -65,6 +68,47 @@ class TestAsrCuda(unittest.TestCase):
         self.assertEqual(calls, [("large-v3-turbo", "cuda", "float16")])
         self.assertEqual(data["segments"][0]["text"], "merhaba")
         self.assertTrue(out.exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "CUDA 12 wheel install is Linux-only")
+    def test_cuda13_host_installs_the_cuda12_wheels_then_preloads_and_uses_cuda(self):
+        """Colab's torch is CUDA 13 (libcublas.so.13 only): install nvidia-cublas-cu12 first, then preload."""
+        calls = []
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        state = {"ok": False}
+
+        def inst(**kw):
+            state["ok"] = True
+            return True
+
+        with mock.patch.dict(sys.modules, {"faster_whisper": _fake_whisper(calls)}), \
+                mock.patch.object(asr, "decode_audio", lambda p, sr=16000: __import__("numpy").zeros(1600, "float32")), \
+                mock.patch.object(deps, "has_cuda_lib", lambda name: state["ok"]), \
+                mock.patch.object(deps, "install_cuda12_libs", inst) as inst_m, \
+                mock.patch.object(deps, "preload_cuda_libs"):
+            asr.run_asr(Path(tmp.name) / "s.wav",
+                        Config({"asr": {"device": "cuda", "compute_type": "float16"}}),
+                        Path(tmp.name) / "03_asr.json")
+        inst_m.assert_called_once()
+        self.assertEqual(calls, [("large-v3-turbo", "cuda", "float16")])
+
+    def test_without_libcublas_12_it_stays_on_cpu_and_never_loads_a_cuda_model(self):
+        calls = []
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch.dict(sys.modules, {"faster_whisper": _fake_whisper(calls)}), \
+                mock.patch.object(asr, "decode_audio", lambda p, sr=16000: __import__("numpy").zeros(1600, "float32")), \
+                mock.patch.object(deps, "has_cuda_lib", lambda name: False), \
+                mock.patch.object(deps, "install_cuda12_libs", lambda **kw: False) as inst, \
+                mock.patch.object(deps, "preload_cuda_libs") as pre:
+            data = asr.run_asr(Path(tmp.name) / "s.wav",
+                               Config({"asr": {"device": "cuda", "compute_type": "float16"}}),
+                               Path(tmp.name) / "03_asr.json")
+        self.assertEqual(calls, [("large-v3-turbo", "cpu", "int8")])
+        self.assertEqual(data["segments"][0]["text"], "merhaba")
+        pre.assert_called_once_with()
+        if sys.platform.startswith("linux"):
+            inst.assert_called_once()
 
     def test_cpu_does_not_preload(self):
         calls = []
@@ -132,7 +176,7 @@ class TestCudaLibPreload(unittest.TestCase):
                 deps.preload_cuda_libs()
             self.assertEqual([n for n, _ in seen],
                              ["libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12", "libcudnn.so.9"])
-            self.assertTrue(all(m == getattr(__import__("ctypes"), "RTLD_GLOBAL", 0) for _, m in seen))
+            self.assertTrue(all(m == getattr(__import__("ctypes"), "RTLD_LOCAL", 0) for _, m in seen))
 
     def test_preload_retries_a_lib_whose_dependency_loaded_later(self):
         with tempfile.TemporaryDirectory() as td:

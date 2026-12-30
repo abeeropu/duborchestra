@@ -814,3 +814,51 @@ Colab T4 headless run (2026-12-30, job_20261230_152244) reached `[3/9] run asr` 
   swallowed, `_cuda_lib_dirs` finds all nvidia wheel dirs, preload order (cublasLt before cublas,
   cudnn), two-pass retry, never raises. Full suite 626 OK (2 skips).
 - Not verified on real CUDA here; the exact Colab lib layout is emulated (pip `nvidia-*` wheels).
+
+## 21. Colab CUDA 13 torch: CUDA 12 runtime wheels, GPU llama.cpp, VoxCPM2 low-RAM load
+
+Second Colab T4 run (2026-12-30, job_20261230_164854, Python 3.13, torch cu13, 12.7 GB RAM) got past
+ASR (CPU fallback) but: ASR still ran on CPU (142 s), translate ran on CPU (2970 s = 50 min) and the
+job died with `[error] job exited with code -9` (SIGKILL = OOM killer) right after VoxCPM2 printed
+`Running on device: cuda, dtype: bfloat16`.
+
+- **Root cause (Colab moved to CUDA 13, Oct 2026):** Colab's torch is a cu13 build; the CUDA runtime
+  wheels are `nvidia-cublas-cu13` / `nvidia-cuda-runtime-cu13` -> only `libcublas.so.13` /
+  `libcudart.so.13` exist. CTranslate2 (faster-whisper) and the llama.cpp cu124 wheel are built for
+  CUDA 12 and need `libcublas.so.12` / `libcudart.so.12`:
+  * ASR: `Library libcublas.so.12 is not found or cannot be loaded` -> CPU retry (94ab144) kept it
+    alive but slow; preloading could not help because the file does not exist.
+  * llama.cpp: the CUDA wheel installed fine, `_probe_import` failed for the same reason ->
+    `_install_one` replaced it with the CPU wheel -> `translate=cpu layers=0` -> 50 min for 11 lines.
+- **`deps` CUDA 12 runtime wheels:** `CUDA12_WHEELS = ("nvidia-cublas-cu12", "nvidia-cuda-runtime-cu12")`,
+  `CUDA12_LIBS = ("libcublas.so.12", "libcudart.so.12")`; `find_cuda_lib` (pip `nvidia/*/lib`, `torch/lib`,
+  `/usr/local/cuda*/lib64`, `LD_LIBRARY_PATH`), `has_cuda_lib`, `cuda12_missing`, `install_cuda12_libs`
+  (pip install, never raises). NOT `nvidia-cudnn-cu12`: its `libcudnn.so.9` would overwrite torch's
+  `nvidia-cudnn-cu13` file; cuDNN 9 from the cu13 wheel loads by name for CTranslate2. cu12 and cu13
+  cublas/cudart files have different names (`libcublas.so.12` vs `.13`) -> coexist in `nvidia/cublas/lib`.
+- **`deps.ensure`:** on Linux NVIDIA GPU with `asr`/`translate` selected, missing cu12 libs are installed
+  BEFORE the llama.cpp wheel probe (so the CUDA wheel probe succeeds); after that a CPU llama.cpp wheel
+  (`installed and not gpu_offload`) on a usable GPU is swapped for the CUDA one (uninstall + reinstall,
+  only when `llama_wheel(...)` says cuda and the cu12 libs are present). `hardware.detect.cache_clear()`
+  + re-resolve after each step so the plan flips to `translate=cuda layers=-1`.
+- **`deps.preload_cuda_libs`** loads RTLD_LOCAL (not GLOBAL): sonames are still found by `dlopen` /
+  `DT_NEEDED`, but a CUDA 13 torch imported later in the same process keeps binding to its own cu13 libs.
+- **`stages/asr._load_model`:** on CUDA, installs the cu12 wheels if `libcublas.so.12` is absent, preloads,
+  and if it is still absent goes straight to `cpu/int8` (`[asr] libcublas.so.12 is not available ...`)
+  instead of loading a CUDA model that can only fail.
+- **VoxCPM2 OOM (`-9`):** `VoxCPM2Model.from_local` builds ~2.3B params in fp32 on the CPU (~9 GB), casts
+  to bf16 (~4.6 GB), then `load_file`s the 4.6 GB safetensors next to it -> ~14 GB host RAM > 12.7 GB.
+  `tts._load_voxcpm` (used by `VoxCPMBackend`): on CUDA sets `torch.set_default_device("cuda")` +
+  `torch.set_default_dtype(bfloat16)` for the `from_pretrained` call (weights are built on the GPU in
+  bf16; only the checkpoint touches host RAM), passes `optimize=False` (no torch.compile / warm-up
+  generate: minutes + GBs on a T4), restores both defaults in `finally`, retries without `optimize` on
+  TypeError. `pipeline._stage_tts` calls `release_gpu_memory()` after `build_refs` (Demucs) before the
+  clone loads.
+- **`translate.parse_json_array`** repairs trailing commas (`, }` / `, ]`) instead of discarding the
+  batch: the adaptation batch failed with `JSONDecodeError: Illegal trailing comma` and fell back to
+  11 single-line calls on CPU.
+- Tests: `test_asr_cuda.py` (11), `test_colab_cuda13.py` (12: cu12 wheel detection/install, ensure()
+  on a simulated T4 Colab installing cu12 wheels then swapping CPU->CUDA llama.cpp, `_load_voxcpm`
+  device/dtype/optimize behaviour + restore, trailing-comma JSON). Full suite 640 OK (3 skips: 1 Windows-only skip in test_asr_cuda + 2 pre-existing).
+- Not verified on a real Colab runtime; the cu13 layout is emulated. If ctranslate2 still complains
+  about `libcudnn.so.9`, the next step is a private cu12 cudnn dir (not nvidia-cudnn-cu12 in place).

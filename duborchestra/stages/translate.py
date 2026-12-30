@@ -239,7 +239,13 @@ def parse_json_array(text: str) -> list[dict]:
     start, end = text.find("["), text.rfind("]")
     if start == -1 or end == -1 or end <= start:
         raise ValueError("no JSON array in model output")
-    arr = json.loads(text[start:end + 1])
+    body = text[start:end + 1]
+    try:
+        arr = json.loads(body)
+    except json.JSONDecodeError:
+        # small local models often leave a trailing comma (`, }` / `, ]`): repair that instead of
+        # discarding the whole batch and re-asking every line separately (11 extra 7B calls)
+        arr = json.loads(re.sub(r",\s*([}\]])", r"\1", body))
     if not isinstance(arr, list):
         raise ValueError("model output is not a JSON array")
     return arr

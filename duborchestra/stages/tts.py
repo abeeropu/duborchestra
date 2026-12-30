@@ -133,6 +133,41 @@ def _run_async(coro):
         return ex.submit(asyncio.run, coro).result()
 
 
+def _load_voxcpm(VoxCPM, model_id: str, load_dev: str | None, dev: str):
+    """VoxCPM.from_pretrained without the host-RAM spike that OOM-kills a 12.7 GB Colab VM.
+
+    VoxCPM2 builds its ~2.3B-parameter model in fp32 on the CPU (~9 GB), casts it to bf16 (~4.6 GB) and
+    then loads the bf16 checkpoint next to it (another ~4.6 GB) -> ~14 GB host RAM -> the OOM killer
+    SIGKILLs the job right after "Running on device: cuda, dtype: bfloat16" (exit -9). On CUDA we build
+    the weights straight on the GPU in bf16 (torch default device/dtype for the call), so only the
+    checkpoint tensors touch host RAM, and skip torch.compile (`optimize=False`: inductor compile +
+    warm-up generate cost minutes and more RAM on a T4). Falls back to the plain call on builds that
+    do not accept `optimize` or the default-device switch.
+    """
+    import torch
+
+    kw = dict(load_denoiser=False, device=load_dev)
+    on_cuda = bool(load_dev) and str(load_dev).startswith("cuda")
+    if not on_cuda:
+        try:
+            return VoxCPM.from_pretrained(model_id, optimize=False, **kw)
+        except TypeError:
+            return VoxCPM.from_pretrained(model_id, **kw)
+    prev_dtype = torch.get_default_dtype()
+    try:
+        if hasattr(torch, "set_default_device"):
+            torch.set_default_device("cuda")
+        torch.set_default_dtype(torch.bfloat16)
+        try:
+            return VoxCPM.from_pretrained(model_id, optimize=False, **kw)
+        except TypeError:
+            return VoxCPM.from_pretrained(model_id, **kw)
+    finally:
+        torch.set_default_dtype(prev_dtype)
+        if hasattr(torch, "set_default_device"):
+            torch.set_default_device("cpu")
+
+
 class VoxCPMBackend:
     """VoxCPM2 (Apache-2.0): zero-shot cloning, 30 languages, 48 kHz, ~8 GB VRAM - or system RAM on the CPU."""
 
@@ -146,8 +181,7 @@ class VoxCPMBackend:
         self.device = dev
         # voxcpm accepts cpu / cuda / mps explicitly; anything else (xpu) lets it pick, then .to() below
         load_dev = "cuda" if dev.startswith("cuda") else (dev if dev in ("cpu", "mps") else None)
-        self.model = VoxCPM.from_pretrained(cfg.get("tts.model", "openbmb/VoxCPM2"), load_denoiser=False,
-                                            device=load_dev)
+        self.model = _load_voxcpm(VoxCPM, cfg.get("tts.model", "openbmb/VoxCPM2"), load_dev, dev)
         self.sr = int(getattr(getattr(self.model, "tts_model", None), "sample_rate", 48000))
         self._unsupported: set[str] = set()      # kwargs this voxcpm build rejects (learned from TypeError)
         self._n_lines = 0                        # used to vary the global seed per line when `seed` is unsupported
