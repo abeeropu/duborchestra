@@ -11,10 +11,50 @@ classic bottom-centre spot, `middle` and `top` are also available, or any fracti
 
 from __future__ import annotations
 
+import subprocess
+from functools import lru_cache
 from pathlib import Path
 
 # Default placement: text block bottom edge at 75% of the frame height (three-quarters down from top).
 THREE_QUARTER = 0.75
+
+# Official-looking clean sans first (Arial), then the usual metric-compatible stand-ins a Linux box has.
+FONT_FALLBACKS = ("Arial", "Liberation Sans", "Helvetica", "DejaVu Sans", "Noto Sans")
+
+
+@lru_cache(maxsize=1)
+def installed_font_families() -> frozenset[str]:
+    """Lower-cased font families fontconfig knows (`fc-list : family`); empty when fc-list is unavailable."""
+    try:
+        r = subprocess.run(["fc-list", ":", "family"], capture_output=True, text=True, timeout=15)
+    except Exception:  # noqa: BLE001 - no fontconfig (vanilla Windows / minimal container): trust the name
+        return frozenset()
+    if getattr(r, "returncode", 1) != 0:
+        return frozenset()
+    fams = set()
+    for line in (r.stdout or "").splitlines():
+        for fam in line.split(","):
+            fam = fam.strip()
+            if fam:
+                fams.add(fam.lower())
+    return frozenset(fams)
+
+
+def resolve_font(font: str) -> str:
+    """`font` when this machine has it, else the closest installed sans (Arial -> Liberation Sans on Linux).
+
+    libass picks fonts through fontconfig: asking for Arial on a box that lacks it silently falls back to
+    whatever fontconfig calls "sans" (often wide DejaVu). Choosing the first installed fallback keeps
+    burned-in subtitles looking like Arial on Colab / Kaggle as well as on a PC.
+    """
+    name = str(font or "").strip() or "Arial"
+    fams = installed_font_families()
+    if not fams or name.lower() in fams:
+        return name
+    for alt in FONT_FALLBACKS:
+        if alt.lower() in fams:
+            return alt
+    return name
 
 # `subtitles.position` names -> canonical placement
 SUBTITLE_POSITION_ALIASES = {
@@ -133,7 +173,7 @@ def write_ass(
     *,
     width: int = 1920,
     height: int = 1080,
-    font: str = "Noto Sans",
+    font: str = "Arial",
     font_size: float = 56.0,
     primary_color: str = "#FFFFFF",
     outline_color: str = "#000000",

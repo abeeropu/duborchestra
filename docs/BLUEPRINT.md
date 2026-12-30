@@ -896,3 +896,40 @@ supported types on the card: `int8_float32`, `int8`, `float32`).
 - Tests: `test_asr_cuda.py` (13), `test_colab_cuda13.py` (15: + Windows `bin`/DLL layout, Windows preload
   + PATH, Windows cu12 wheel install), `test_update_hardware.py` Pascal case now expects `int8_float32`.
   Full suite 645 OK. Still not run on a real Colab runtime.
+
+## 23. Subtitle font default + YouTube-link import that froze the UI
+
+User report: uploading the reel worked, importing the **same reel via its YouTube Shorts link** printed
+"Imported — 1080x1920 25.000 fps 46.1 s" and then the UI stopped responding ("stopped work after some loading").
+
+- **Reproduced** (Gradio 6.34 venv, Playwright, real link): the second import took ~63 s from "Fetching from
+  YouTube…" to "Imported" although the fetch child finished in 1.9 s. Server log:
+  `UserWarning: Video does not have browser-compatible container or codec. Converting to mp4.`; ffprobe of the
+  cached download: `vp9 / aac` inside `.mp4`. Gradio's `video_is_playable` only accepts (.mp4, h264|av1),
+  (.webm, vp9|vp8|av1), (.ogg, theora) -> Gradio's Video postprocess **re-encoded the VP9 file inside the UI
+  server process**, blocking the event loop for about a minute on the laptop (several on a Colab VM); the tunnel /
+  Colab tab times out meanwhile. Uploads were H.264, so the upload path never hit it.
+- **`fetch.py`**: `build_command` sorts `-S "res,fps,vcodec:h264,ext:mp4:m4a"` (H.264/AAC mp4 when YouTube offers
+  it — fresh download: 1080x1920 25 fps, 12.2 MB, `h264/aac`, 9.8 s). `_stream_codecs()` (ffprobe JSON),
+  `needs_browser_conversion()` (.mp4 + h264/av1 + aac/mp3/empty; unknown codec -> False), `make_browser_playable()`
+  converts in the fetch child (`libx264 -preset veryfast -crf 20 -pix_fmt yuv420p`, `aac 192k`, `+faststart`,
+  progress line every 5 s, replaces the original on rc 0, keeps it on failure, never raises) — applied to fresh
+  **and** cached downloads (46 s 1080x1920 VP9 reel: 25 s on the laptop, then `h264/aac`).
+- **`deps.ensure`**: `stages == ["fetch"]` fast path installs only a missing `yt-dlp` — no `hardware.detect()`,
+  no torch / CUDA / llama.cpp installs into the environment of the running UI (a GPU laptop with CPU torch would
+  otherwise pip-install the torch wheel into the live server mid-import). `bootstrap.main` also skips provision +
+  preflight heal for `fetch` argv. UI: an import failure without a `[fetch] error:` line now shows the last real
+  output line instead of "see the console for details".
+- **Live checks** (Gradio 6.34 + Playwright, real YouTube): cached H.264 import 2.1 s ("Imported in 2.1s"); fresh
+  download through the UI 12.3 s; server log clean (no conversion warning); imported file `h264/aac`; the font
+  dropdown value is `Arial`.
+- **Subtitle font**: default `subtitles.font` = "Arial" (`config.py` DEFAULTS, `config.example.yaml`, `write_ass`
+  default, UI `SUB_FONTS` first + default). `utils/ass.resolve_font()` reads `fc-list : family` once (lru_cache)
+  and maps a missing family to the first installed of Arial -> Liberation Sans -> Helvetica -> DejaVu Sans ->
+  Noto Sans (no fontconfig -> keep the name); `render.run_render` burns with `resolve_font(...)`. Gotham is a
+  commercial font and is not bundled. On the laptop `installed_font_families()` = 252 families incl. arial,
+  segoe ui; Arial / Gotham / Noto Sans all resolve to Arial.
+- **Tests**: `test_fetch_format` 19 -> 28 (browser-playable matrix, in-place conversion, no-op for h264, failure
+  keeps the original, never raises, fresh + cached conversion, real ffmpeg VP9 -> H.264, fetch-only ensure),
+  `test_core` 38 -> 40 (default font Arial, `resolve_font` fallbacks), `test_quickstart` 96 -> 97 (fetch-only
+  bootstrap skips provision + heal). Full suite 657 OK (2 skipped).

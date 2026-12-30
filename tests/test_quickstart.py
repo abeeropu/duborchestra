@@ -993,6 +993,15 @@ class TestBootstrapMain(unittest.TestCase):
         rc, calls, _ = self._run_main(["doctor"], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive"})
         self.assertEqual(calls["heal"], [(sys.executable, ("numpy", "numpy.ma"))])
 
+    def test_fetch_only_skips_provision_and_heal(self):
+        # a link import must never pip-install pipeline packages / repair numpy in the env it runs in
+        rc, calls, logs = self._run_main(["fetch", "https://youtu.be/abc"], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls["cli"], ["fetch", "https://youtu.be/abc"])
+        self.assertEqual(calls["heal"], [])
+        self.assertEqual(calls["reexec"], [])
+        self.assertTrue(any("downloader only" in ln for ln in logs))
+
     def test_installing_packages_restarts_in_a_fresh_interpreter(self):
         # the parent already imported the pre-upgrade numpy; pip may replace it on disk -> never run the app here
         rc, calls, logs = self._run_main([], {"KAGGLE_KERNEL_RUN_TYPE": "Interactive"},

@@ -19,6 +19,7 @@ from ..utils import (
     load_json,
     mux,
     probe,
+    resolve_font,
     run,
     bin_path,
     subtitle_lines,
@@ -543,7 +544,7 @@ def run_render(
             ass_path = write_ass(
                 subs, out_dir / "dub.ass",
                 width=width, height=height,
-                font=str(cfg.get("subtitles.font", "Noto Sans")),
+                font=resolve_font(str(cfg.get("subtitles.font", "Arial"))),
                 font_size=float(cfg.get("subtitles.font_size", 56)) * scale,
                 primary_color=str(cfg.get("subtitles.primary_color", "#FFFFFF")),
                 outline_color=str(cfg.get("subtitles.outline_color", "#000000")),

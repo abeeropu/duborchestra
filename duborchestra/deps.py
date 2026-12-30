@@ -539,6 +539,19 @@ def ensure(cfg, stages, log=print, runner=None, info: dict | None = None) -> dic
     if _env_disabled() or not bool(cfg.get("deps.auto_install", True)):
         out["disabled"] = True
         return out
+    if list(stages) == ["fetch"]:
+        # A link import needs yt-dlp only. No hardware probes, no torch/CUDA wheels, no llama.cpp swap: the
+        # import child shares its environment with the running UI server, and pip-replacing torch/numpy (or
+        # probing GPUs for a minute) under a live server is what made YouTube imports stall or drop the UI.
+        out["skipped"].append("gpu-torch")
+        for mod, spec in missing(required(stages, cfg)):
+            if _install_one(mod, spec, None, log, runner):
+                out["installed"].append(spec)
+            else:
+                out["failed"].append(spec)
+        if out["installed"] or out["failed"]:
+            _save(cfg, out)
+        return out
     info = info or hardware.detect()
     # plan on a copy first: resolve() writes the plan into cfg, and we must not make the
     # pre-install decision sticky if installing the GPU wheel changes the answer

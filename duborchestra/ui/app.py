@@ -43,7 +43,7 @@ SUB_PRESETS: dict[str, dict] = {
     "Bold": {"color": "#FFFFFF", "outline_color": "#000000", "size": 68, "outline": 4.0, "shadow": 0.0},
     "Minimal": {"color": "#FFFFFF", "outline_color": "#000000", "size": 48, "outline": 1.0, "shadow": 0.0},
 }
-SUB_FONTS = ["Noto Sans", "Noto Sans Devanagari", "Arial", "Segoe UI", "Roboto", "DejaVu Sans"]
+SUB_FONTS = ["Arial", "Helvetica", "Segoe UI", "Roboto", "Noto Sans", "Noto Sans Devanagari", "DejaVu Sans"]
 
 # Subtitle placement dropdown label -> `subtitles.position` value
 # Default: 3/4 height (text block bottom edge at 75% of the frame, clear of the TikTok/Reels/Shorts bottom UI)
@@ -624,7 +624,15 @@ def import_stream(gr, cfg, url):
     if box.get("rc", 1) != 0 or not imported:
         lines += ["", f"[error] fetch exited with code {box.get('rc')}"]
         err_line = next((l for l in reversed(lines) if l.startswith("[fetch] error:")), "")
-        why = err_line.split("[fetch] error:", 1)[-1].strip() if err_line else "see the console for details"
+        why = err_line.split("[fetch] error:", 1)[-1].strip() if err_line else ""
+        if not why:
+            # no plain-language [fetch] error (traceback, missing module, crash): show the last real line
+            for l in reversed(lines):
+                t = l.strip()
+                if t and not t.startswith(("$ ", "[error]", "[setup]", "[fetch] ")):
+                    why = t[:200]
+                    break
+        why = why or "see the console for details"
         yield (gr.update(value=screen()), f"**Import failed:** {why}", gr.update())
         return
     info = ""
@@ -700,7 +708,7 @@ def launch(cfg) -> None:
     sub_default_lang = SUB_LANG_REVERSE.get(str(cfg.get("subtitles.language", "none") or "none").lower(), "None")
     subs_on = sub_default_lang != "None"          # None -> subtitle options start greyed out / unclickable
     srt_default = not bool(cfg.get("subtitles.burn", True))  # SRT file toggle ON = .srt only (not burned in)
-    sub_font_default = str(cfg.get("subtitles.font", "Noto Sans"))
+    sub_font_default = str(cfg.get("subtitles.font", "Arial"))
     if sub_font_default not in SUB_FONTS:
         SUB_FONTS.append(sub_font_default)
     sub_pos_default = SUB_POSITION_REVERSE.get(str(cfg.get("subtitles.position", "three_quarter") or "").lower(),

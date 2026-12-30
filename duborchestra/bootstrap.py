@@ -718,38 +718,48 @@ def main(argv=None, log=print) -> int:
         workdir = update.project_root() / workdir
     cfg.set("workdir", str(workdir))
 
-    res = provision(cfg, log=log)
-    s = res["summary"]
-    log(f"[setup] plan: {res['profile']}")
-    if kind in ("kaggle", "colab") and "no GPU" in str(res["profile"]):
-        how = ("open the right sidebar (Session options) -> Accelerator -> GPU T4 x2"
-               if kind == "kaggle" else "open Runtime -> Change runtime type -> Hardware accelerator -> T4 GPU")
-        log(f"[setup] tip: this {kind.capitalize()} session has no GPU - {how}, restart the session and "
-            "run the cell again (much faster)")
-    if s.get("installed"):
-        log(f"[setup] installed: {', '.join(s['installed'])}")
-    if s.get("failed"):
-        log(f"[setup] WARNING: could not install {', '.join(s['failed'])} - the job will retry before it starts")
-    if cloud_root is not None and os.environ.get("PIP_CACHE_DIR") == str(cloud_root / "pip"):
-        freed = prune_cache(cloud_root / "pip", int(_PIP_CACHE_MAX_GB * 1e9))
-        if freed:
-            log(f"[setup] pip wheel cache trimmed to {_PIP_CACHE_MAX_GB:.0f} GB ({freed / 1e9:.1f} GB freed)")
-
-    prov_round = int(os.environ.get("DUBORCHESTRA_PROVISION_ROUND", "0") or 0)
-    if s.get("installed") and prov_round < 2:
-        # pip may have replaced numpy/pandas/torch on disk while THIS process already imported the old
-        # build (bootstrap -> cli -> pipeline -> speakers -> numpy). Old compiled core + new .py files
-        # is what breaks `import gradio` with "'numpy.ufunc' object has no attribute '__qualname__'".
-        # Never run the app in a process that loaded a library pip just replaced: start clean.
-        log("[setup] restarting in a fresh interpreter (packages were installed)")
-        env = os.environ.copy()
-        env["DUBORCHESTRA_PROVISION_ROUND"] = str(prov_round + 1)
-        env["PYTHONSAFEPATH"] = "1"
-        return subprocess.call([sys.executable, "-c", _BOOT_CHILD, *argv], env=env)
-
     argv2 = resolve_argv(argv)
+    fetch_only = argv2[:1] == ["fetch"]
+    if fetch_only:
+        # A link import only needs the downloader (yt-dlp, installed by fetch itself). Skip provisioning and
+        # the import self-heal: pip-installing pipeline packages (torch, CUDA wheels, llama.cpp) or repairing
+        # numpy from an import child would modify the environment it was started from - possibly a live UI.
+        log("[setup] fetch: downloader only - pipeline packages are left untouched")
+    else:
+        res = provision(cfg, log=log)
+        s = res["summary"]
+        log(f"[setup] plan: {res['profile']}")
+        if kind in ("kaggle", "colab") and "no GPU" in str(res["profile"]):
+            how = ("open the right sidebar (Session options) -> Accelerator -> GPU T4 x2"
+                   if kind == "kaggle" else "open Runtime -> Change runtime type -> Hardware accelerator -> T4 GPU")
+            log(f"[setup] tip: this {kind.capitalize()} session has no GPU - {how}, restart the session and "
+                "run the cell again (much faster)")
+        if s.get("installed"):
+            log(f"[setup] installed: {', '.join(s['installed'])}")
+        if s.get("failed"):
+            log(f"[setup] WARNING: could not install {', '.join(s['failed'])} - the job will retry before it starts")
+        if cloud_root is not None and os.environ.get("PIP_CACHE_DIR") == str(cloud_root / "pip"):
+            freed = prune_cache(cloud_root / "pip", int(_PIP_CACHE_MAX_GB * 1e9))
+            if freed:
+                log(f"[setup] pip wheel cache trimmed to {_PIP_CACHE_MAX_GB:.0f} GB ({freed / 1e9:.1f} GB freed)")
+
+        prov_round = int(os.environ.get("DUBORCHESTRA_PROVISION_ROUND", "0") or 0)
+        if s.get("installed") and prov_round < 2:
+            # pip may have replaced numpy/pandas/torch on disk while THIS process already imported the old
+            # build (bootstrap -> cli -> pipeline -> speakers -> numpy). Old compiled core + new .py files
+            # is what breaks `import gradio` with "'numpy.ufunc' object has no attribute '__qualname__'".
+            # Never run the app in a process that loaded a library pip just replaced: start clean.
+            log("[setup] restarting in a fresh interpreter (packages were installed)")
+            env = os.environ.copy()
+            env["DUBORCHESTRA_PROVISION_ROUND"] = str(prov_round + 1)
+            env["PYTHONSAFEPATH"] = "1"
+            return subprocess.call([sys.executable, "-c", _BOOT_CHILD, *argv], env=env)
+
     healed: list[str] = []
-    ok, err = preflight.heal(sys.executable, preflight.modules_for(argv2), log=log, healed=healed)
+    if fetch_only:
+        ok, err = True, ""                 # never reinstall packages from an import child (see above)
+    else:
+        ok, err = preflight.heal(sys.executable, preflight.modules_for(argv2), log=log, healed=healed)
     round_no = int(os.environ.get("DUBORCHESTRA_HEAL_ROUND", "0") or 0)
     if ok and healed and round_no < 3:
         # a library was replaced on disk; this process already imported the old numpy -> start clean

@@ -189,7 +189,7 @@ DEFAULTS: dict = {
     "subtitles": {
         "language": "none",      # none | english | target (dub language) | source (original language)
         "burn": True,            # True = burned into the video | False = delivered as dub.srt only (not burned in)
-        "font": "Noto Sans",
+        "font": "Arial",
         "font_size": 56,         # px at 1080p, auto-scaled to the video height
         "primary_color": "#FFFFFF",
         "outline_color": "#000000",

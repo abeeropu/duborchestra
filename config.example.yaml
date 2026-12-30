@@ -181,7 +181,7 @@ chunk:
 subtitles:
   language: none            # none | english | target (dub language) | source (original language)
   burn: true                # true = burned into the video | false = delivered as dub.srt only (not burned in)
-  font: "Noto Sans"         # Hindi needs a Devanagari font (Noto Sans Devanagari / Nirmala UI)
+  font: "Arial"            # clean official sans; on Linux without Arial -> Liberation Sans (automatic)
   font_size: 56             # px at 1080p, auto-scaled to the video height
   primary_color: "#FFFFFF"  # Netflix-style: bold white, black outline, soft drop shadow
   outline_color: "#000000"

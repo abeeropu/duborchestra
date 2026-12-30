@@ -136,7 +136,7 @@ class TestFetchUrl(unittest.TestCase):
         self.assertIn("--no-playlist", cmd)
         self.assertIn("--merge-output-format", cmd)
         self.assertEqual(cmd[cmd.index("-f") + 1], "bv*+ba/b")
-        self.assertEqual(cmd[cmd.index("-S") + 1], "res,fps,ext:mp4:m4a")
+        self.assertEqual(cmd[cmd.index("-S") + 1], "res,fps,vcodec:h264,ext:mp4:m4a")
         self.assertTrue(cmd[cmd.index("-o") + 1].endswith("source.%(ext)s"))
         self.assertEqual(cmd[-1], "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         capped = fetch_mod.build_command("u", "/tmp/out", max_height=1080)
@@ -241,6 +241,178 @@ class TestFetchFlow(unittest.TestCase):
     def test_deps_knows_fetch_stage(self):
         self.assertEqual(deps.required(["fetch"], Config()), [("yt_dlp", "yt-dlp")])
         self.assertEqual(Config().get("import.max_height"), 0)
+
+
+class TestBrowserPlayable(unittest.TestCase):
+    """YouTube serves VP9-in-mp4: Gradio's preview then re-encodes INSIDE the UI server (the UI froze and the
+    tunnel dropped). fetch() must hand the UI an H.264/AAC mp4 instead."""
+
+    def test_needs_browser_conversion_by_codec_and_container(self):
+        cases = [(("vp9", "aac"), True), (("h264", "aac"), False), (("av1", "aac"), False),
+                 (("hevc", "aac"), True), (("h264", "opus"), True), (("vp9", ""), True), (("", ""), False)]
+        with tempfile.TemporaryDirectory() as td:
+            mp4 = Path(td) / "source.mp4"
+            mp4.write_bytes(b"x")
+            for codecs, expected in cases:
+                with mock.patch.object(fetch_mod, "_stream_codecs", lambda p, c=codecs: c):
+                    self.assertEqual(fetch_mod.needs_browser_conversion(mp4), expected, codecs)
+            with mock.patch.object(fetch_mod, "_stream_codecs", lambda p: ("h264", "aac")):
+                self.assertTrue(fetch_mod.needs_browser_conversion(Path(td) / "source.webm"))
+                self.assertTrue(fetch_mod.needs_browser_conversion(Path(td) / "source.mkv"))
+
+    def test_make_browser_playable_converts_in_place(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "source.mp4"
+            src.write_bytes(b"vp9-bytes")
+            logs, cmds = [], []
+
+            def runner(cmd, on_line):
+                cmds.append(list(cmd))
+                on_line("out_time_us=1000000")
+                (Path(td) / "source_h264.mp4").write_bytes(b"h264-bytes")
+                return 0
+
+            with mock.patch.object(fetch_mod, "_stream_codecs", lambda p: ("vp9", "aac")):
+                out = fetch_mod.make_browser_playable(src, log=logs.append, runner=runner)
+            self.assertEqual(out, src)
+            self.assertEqual(src.read_bytes(), b"h264-bytes")
+            self.assertFalse((Path(td) / "source_h264.mp4").exists())
+            self.assertIn("libx264", cmds[0])
+            self.assertIn("aac", cmds[0])
+            self.assertEqual(cmds[0][-1], str(Path(td) / "source_h264.mp4"))
+            self.assertTrue(any("browser-playable H.264" in m for m in logs))
+
+    def test_make_browser_playable_is_a_noop_for_h264(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "source.mp4"
+            src.write_bytes(b"h264-bytes")
+
+            def boom(cmd, on_line):
+                raise AssertionError("re-encoded an already playable file")
+
+            with mock.patch.object(fetch_mod, "_stream_codecs", lambda p: ("h264", "aac")):
+                logs = []
+                out = fetch_mod.make_browser_playable(src, log=logs.append, runner=boom)
+            self.assertEqual(out, src)
+            self.assertEqual(src.read_bytes(), b"h264-bytes")
+            self.assertEqual(logs, [])
+
+    def test_make_browser_playable_failure_keeps_the_original(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "source.mp4"
+            src.write_bytes(b"vp9-bytes")
+
+            def runner(cmd, on_line):
+                (Path(td) / "source_h264.mp4").write_bytes(b"partial")
+                return 1
+
+            with mock.patch.object(fetch_mod, "_stream_codecs", lambda p: ("vp9", "aac")):
+                logs = []
+                out = fetch_mod.make_browser_playable(src, log=logs.append, runner=runner)
+            self.assertEqual(out, src)
+            self.assertEqual(src.read_bytes(), b"vp9-bytes")
+            self.assertFalse((Path(td) / "source_h264.mp4").exists())
+            self.assertTrue(any("preview conversion failed" in m for m in logs))
+
+    def test_make_browser_playable_never_raises(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "source.mp4"
+            src.write_bytes(b"vp9-bytes")
+
+            def runner(cmd, on_line):
+                raise OSError("ffmpeg vanished")
+
+            with mock.patch.object(fetch_mod, "_stream_codecs", lambda p: ("vp9", "aac")):
+                logs = []
+                out = fetch_mod.make_browser_playable(src, log=logs.append, runner=runner)
+            self.assertEqual(out, src)
+            self.assertEqual(src.read_bytes(), b"vp9-bytes")
+            self.assertTrue(any("preview conversion skipped" in m for m in logs))
+
+    def test_fetch_converts_fresh_and_cached_vp9_downloads(self):
+        with tempfile.TemporaryDirectory() as td:
+            converted = []
+
+            def ytdlp(cmd, on_line):
+                out_dir = Path(cmd[cmd.index("-o") + 1]).parent
+                (out_dir / "source.mp4").write_bytes(b"vp9-bytes")
+                return 0
+
+            def ffmpeg(cmd, on_line):
+                converted.append(list(cmd))
+                Path(cmd[-1]).write_bytes(b"h264-bytes")
+                return 0
+
+            def boom(cmd, on_line):
+                raise AssertionError("re-downloaded a cached import")
+
+            with mock.patch.object(fetch_mod, "_stream_codecs", lambda p: ("vp9", "aac")), \
+                    mock.patch.object(fetch_mod, "_run_stream", ffmpeg):
+                res = fetch_mod.fetch("https://www.youtube.com/watch?v=dQw4w9WgXcQ", td, log=lambda m: None,
+                                      runner=ytdlp)
+                self.assertTrue(res["ok"])
+                self.assertEqual(Path(res["path"]).read_bytes(), b"h264-bytes")
+                self.assertEqual(len(converted), 1)
+                # the cached copy is checked too (an import saved before this fix gets converted on re-import)
+                again = fetch_mod.fetch("https://www.youtube.com/watch?v=dQw4w9WgXcQ", td, log=lambda m: None,
+                                        runner=boom)
+                self.assertTrue(again["ok"])
+                self.assertEqual(len(converted), 2)
+
+    @unittest.skipUnless(FFMPEG, "ffmpeg/ffprobe not on PATH")
+    def test_real_vp9_mp4_is_converted_to_h264(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "source.mp4"
+            subprocess.run(["ffmpeg", "-y", "-v", "error",
+                            "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=1",
+                            "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                            "-c:v", "libvpx-vp9", "-b:v", "150k", "-c:a", "aac", "-shortest", str(p)], check=True)
+            self.assertEqual(fetch_mod._stream_codecs(p)[0], "vp9")
+            self.assertTrue(fetch_mod.needs_browser_conversion(p))
+            logs = []
+            out = fetch_mod.make_browser_playable(p, log=logs.append)
+            self.assertEqual(out, p)
+            self.assertEqual(fetch_mod._stream_codecs(p), ("h264", "aac"))
+            self.assertFalse(fetch_mod.needs_browser_conversion(p))
+            self.assertTrue(any("browser-playable H.264" in m for m in logs))
+
+
+class TestFetchEnsure(unittest.TestCase):
+    """A link import must only ever install yt-dlp: no hardware probes, no torch/CUDA/llama.cpp pip installs
+    into the environment the running UI server is using."""
+
+    def test_fetch_stage_skips_hardware_probes_and_installs_only_ytdlp(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config({"workdir": td, "deps": {"auto_install": True, "auto_gpu_torch": True}})
+            calls: list[list[str]] = []
+
+            def runner(cmd, **kw):
+                calls.append(list(cmd))
+                return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+            boom = mock.Mock(side_effect=AssertionError("hardware probe during a fetch"))
+            with mock.patch.object(deps.hardware, "detect", boom), \
+                    mock.patch.object(deps, "missing", lambda specs: [("yt_dlp", "yt-dlp")]):
+                out = deps.ensure(cfg, ["fetch"], log=lambda *_: None, runner=runner)
+            self.assertFalse(boom.called)
+            self.assertEqual(out["installed"], ["yt-dlp"])
+            self.assertEqual(out["failed"], [])
+            self.assertEqual(out["skipped"], ["gpu-torch"])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][:5], [sys.executable, "-m", "pip", "install", "yt-dlp"])
+
+    def test_fetch_stage_does_nothing_when_ytdlp_is_present(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config({"workdir": td, "deps": {"auto_install": True}})
+            calls: list[list[str]] = []
+            with mock.patch.object(deps.hardware, "detect", mock.Mock(side_effect=AssertionError("probe"))), \
+                    mock.patch.object(deps, "missing", lambda specs: []):
+                out = deps.ensure(cfg, ["fetch"], log=lambda *_: None,
+                                  runner=lambda cmd, **kw: calls.append(cmd))
+            self.assertEqual(out["installed"], [])
+            self.assertEqual(out["failed"], [])
+            self.assertEqual(calls, [])
+            self.assertFalse((Path(td) / deps.STATE_NAME).exists())
 
 
 class TestCliFetch(unittest.TestCase):

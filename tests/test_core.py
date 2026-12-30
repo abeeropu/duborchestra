@@ -591,6 +591,32 @@ class TestSubtitles(unittest.TestCase):
             self.assertIn("Style: Default,Noto Sans,56,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3.0,2.0,2,40,40,48,1", txt)
             self.assertIn("Dialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,नमस्ते (x)\\Nदो", txt)
 
+    def test_default_subtitle_font_is_arial(self):
+        from duborchestra.utils.ass import write_ass
+        self.assertEqual(Config().get("subtitles.font"), "Arial")
+        with tempfile.TemporaryDirectory() as d:
+            txt = write_ass([{"start": 0.0, "end": 1.0, "text": "hi"}], Path(d) / "a.ass").read_text(encoding="utf-8")
+        self.assertIn("Style: Default,Arial,56,", txt)
+
+    def test_resolve_font_picks_an_installed_fallback(self):
+        from duborchestra.utils import ass as ass_mod
+        cases = [
+            ({"arial", "liberation sans"}, "Arial", "Arial"),            # installed as asked -> unchanged
+            ({"liberation sans", "dejavu sans"}, "Arial", "Liberation Sans"),  # Linux without Arial
+            ({"helvetica", "dejavu sans"}, "Arial", "Helvetica"),
+            ({"dejavu sans"}, "Arial", "DejaVu Sans"),
+            ({"liberation sans"}, "Gotham", "Liberation Sans"),          # proprietary / missing -> clean sans
+            ({"noto sans devanagari", "arial"}, "Noto Sans Devanagari", "Noto Sans Devanagari"),  # keep a real choice
+            (set(), "Arial", "Arial"),                                    # no fontconfig: trust the name
+        ]
+        for installed, asked, expected in cases:
+            with mock.patch.object(ass_mod, "installed_font_families", lambda s=frozenset(installed): s):
+                self.assertEqual(ass_mod.resolve_font(asked), expected, (installed, asked))
+        with mock.patch.object(ass_mod, "installed_font_families", lambda: frozenset({"arial"})):
+            self.assertEqual(ass_mod.resolve_font(""), "Arial")
+            self.assertEqual(ass_mod.resolve_font("   "), "Arial")
+            self.assertEqual(ass_mod.resolve_font(None), "Arial")
+
     def test_config_defaults(self):
         cfg = Config()
         self.assertTrue(cfg.get("chunk.enabled"))          # long videos are split + stitched automatically
