@@ -55,10 +55,9 @@ class TestAsrCuda(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"faster_whisper": _fake_whisper(calls, **fake_kw)}), \
                 mock.patch.object(asr, "decode_audio", lambda p, sr=16000: __import__("numpy").zeros(1600, "float32")), \
                 mock.patch.object(deps, "has_cuda_lib", lambda name: True), \
-                mock.patch.object(deps, "install_cuda12_libs", lambda **kw: True) as inst, \
+                mock.patch.object(deps, "install_cuda12_libs", lambda **kw: True), \
                 mock.patch.object(deps, "preload_cuda_libs") as pre:
             data = asr.run_asr(Path(tmp.name) / "source_16k.wav", cfg, out)
-        self._last_inst = inst
         return data, out, pre
 
     def test_cuda_preloads_pip_cuda_libs_before_loading_the_model(self):
@@ -81,10 +80,11 @@ class TestAsrCuda(unittest.TestCase):
             state["ok"] = True
             return True
 
+        inst_m = mock.Mock(side_effect=inst)
         with mock.patch.dict(sys.modules, {"faster_whisper": _fake_whisper(calls)}), \
                 mock.patch.object(asr, "decode_audio", lambda p, sr=16000: __import__("numpy").zeros(1600, "float32")), \
                 mock.patch.object(deps, "has_cuda_lib", lambda name: state["ok"]), \
-                mock.patch.object(deps, "install_cuda12_libs", inst) as inst_m, \
+                mock.patch.object(deps, "install_cuda12_libs", inst_m), \
                 mock.patch.object(deps, "preload_cuda_libs"):
             asr.run_asr(Path(tmp.name) / "s.wav",
                         Config({"asr": {"device": "cuda", "compute_type": "float16"}}),
@@ -96,10 +96,11 @@ class TestAsrCuda(unittest.TestCase):
         calls = []
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        inst = mock.Mock(return_value=False)
         with mock.patch.dict(sys.modules, {"faster_whisper": _fake_whisper(calls)}), \
                 mock.patch.object(asr, "decode_audio", lambda p, sr=16000: __import__("numpy").zeros(1600, "float32")), \
                 mock.patch.object(deps, "has_cuda_lib", lambda name: False), \
-                mock.patch.object(deps, "install_cuda12_libs", lambda **kw: False) as inst, \
+                mock.patch.object(deps, "install_cuda12_libs", inst), \
                 mock.patch.object(deps, "preload_cuda_libs") as pre:
             data = asr.run_asr(Path(tmp.name) / "s.wav",
                                Config({"asr": {"device": "cuda", "compute_type": "float16"}}),
