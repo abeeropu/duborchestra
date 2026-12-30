@@ -91,7 +91,9 @@ class TestHardwareProfile(unittest.TestCase):
     def test_nvidia_2gb_pascal(self):
         p = hardware.resolve(Config(), _info("nvidia", 2.0, cc="6.1", tdev="cuda", build="cuda", llama=True))
         self.assertEqual(p["device"], "cuda")
-        self.assertEqual(p["asr_compute_type"], "int8_float16")
+        # Pascal (6.1) has no fp16 kernels: CTranslate2 on an MX250 rejects float16 AND int8_float16
+        # ("Requested float16 compute type, but the target device ... do not support ...") -> int8_float32
+        self.assertEqual(p["asr_compute_type"], "int8_float32")
         self.assertEqual((p["tts_backend"], p["tts_device"]), ("voxcpm", "cpu"))   # clone in RAM, not Edge draft
         self.assertEqual(p["llm_gpu_layers"], 0)            # < llm_min_layers -> not worth offloading
 
@@ -340,7 +342,13 @@ class TestDeps(unittest.TestCase):
     def test_llama_probe_preloads_torch_cuda_libs(self):
         code = deps._probe_code("llama_cpp")
         self.assertIn("import llama_cpp", code)
-        self.assertEqual(deps._probe_code("json"), "import json\n")
+        if sys.platform == "win32":
+            # Python 3.8+ on Windows does not search PATH for LoadLibrary("cublas64_12.dll"): the probe
+            # child preloads the CUDA DLLs itself before importing the module.
+            self.assertIn("preload_cuda_libs", code)
+            self.assertTrue(deps._probe_code("json").endswith("import json\n"))
+        else:
+            self.assertEqual(deps._probe_code("json"), "import json\n")
         with tempfile.TemporaryDirectory() as td:
             site = Path(td)
             lib = site / "nvidia" / "cuda_runtime" / "lib"

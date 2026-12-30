@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 from ..utils import decode_audio, save_json
@@ -26,22 +25,31 @@ def _load_model(cfg):
 
     device, compute_type, name = _choice(cfg)
     if device == "cuda":
-        # CTranslate2 is built for the CUDA 12 runtime and dlopen()s libcublas.so.12 / libcudnn.so.9 by
-        # bare name. A CUDA 13 torch (Colab) only ships libcublas.so.13 -> add the cu12 cublas/runtime
-        # wheels, then preload the libs so the dlopen finds them without LD_LIBRARY_PATH. Without
-        # libcublas.so.12 the CUDA model can only fail at the first encode - stay on cpu/int8 directly.
+        # CTranslate2 dlopen()s cublas 12 / cudnn 9 by bare name. A CUDA 13 runtime (Colab's torch, or a
+        # CUDA 13 toolkit on Windows) only ships cublas 13 -> add the cu12 cublas/runtime wheels, then
+        # preload the libs so the dlopen finds them without LD_LIBRARY_PATH / PATH. Without them the CUDA
+        # model can only fail at the first encode - stay on cpu/int8 directly.
         from .. import deps
 
-        if sys.platform.startswith("linux") and not deps.has_cuda_lib("libcublas.so.12"):
+        if deps.cuda12_missing():
             deps.install_cuda12_libs(log=print)
         deps.preload_cuda_libs()
-        if not deps.has_cuda_lib("libcublas.so.12"):
-            print("[asr] libcublas.so.12 is not available on this machine (no CUDA 12 runtime) - "
+        missing = deps.cuda12_missing()
+        if missing:
+            print(f"[asr] CUDA 12 runtime libs are not available on this machine ({', '.join(missing)}) - "
                   "running faster-whisper on cpu/int8")
             return WhisperModel(name, device="cpu", compute_type="int8"), "cpu"
     try:
         return WhisperModel(name, device=device, compute_type=compute_type), device
     except Exception as exc:  # noqa: BLE001 - no CUDA / unsupported compute type -> CPU fallback
+        if device == "cuda" and "compute type" in str(exc).lower():
+            # Pascal (compute 6.1) has no fp16 kernels: CTranslate2 rejects float16 / int8_float16 with
+            # ValueError; int8_float32 runs on the card instead of dropping the whole stage to the CPU.
+            try:
+                print(f"[asr] cuda/{compute_type} is not supported by this GPU ({exc}); using cuda/int8_float32")
+                return WhisperModel(name, device="cuda", compute_type="int8_float32"), "cuda"
+            except Exception as exc2:  # noqa: BLE001
+                exc = exc2
         print(f"[asr] {device}/{compute_type} unavailable ({exc}); falling back to cpu/int8")
         return WhisperModel(name, device="cpu", compute_type="int8"), "cpu"
 

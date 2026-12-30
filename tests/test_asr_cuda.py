@@ -29,13 +29,17 @@ class _Seg:
         self.words = [types.SimpleNamespace(start=start, end=end, word=text)]
 
 
-def _fake_whisper(calls, fail_init_cuda=False, fail_transcribe_cuda=False):
+def _fake_whisper(calls, fail_init_cuda=False, fail_transcribe_cuda=False, reject_fp16=False):
     """Fake faster_whisper module; records every (name, device, compute_type) it was asked for."""
     class WhisperModel:
         def __init__(self, name, device="cpu", compute_type="int8"):
             calls.append((name, device, compute_type))
             if device == "cuda" and fail_init_cuda:
                 raise RuntimeError("CUDA driver version is insufficient")
+            if device == "cuda" and reject_fp16 and compute_type in ("float16", "int8_float16"):
+                # real CTranslate2 on Pascal (compute 6.1, e.g. MX250): no fp16 kernels
+                raise ValueError(f"Requested {compute_type} compute type, but the target device or backend "
+                                 "do not support efficient computation.")
             self.device = device
 
         def transcribe(self, audio, **kw):
@@ -54,7 +58,7 @@ class TestAsrCuda(unittest.TestCase):
         out = Path(tmp.name) / "03_asr.json"
         with mock.patch.dict(sys.modules, {"faster_whisper": _fake_whisper(calls, **fake_kw)}), \
                 mock.patch.object(asr, "decode_audio", lambda p, sr=16000: __import__("numpy").zeros(1600, "float32")), \
-                mock.patch.object(deps, "has_cuda_lib", lambda name: True), \
+                mock.patch.object(deps, "cuda12_missing", lambda: []), \
                 mock.patch.object(deps, "install_cuda12_libs", lambda **kw: True), \
                 mock.patch.object(deps, "preload_cuda_libs") as pre:
             data = asr.run_asr(Path(tmp.name) / "source_16k.wav", cfg, out)
@@ -68,7 +72,8 @@ class TestAsrCuda(unittest.TestCase):
         self.assertEqual(data["segments"][0]["text"], "merhaba")
         self.assertTrue(out.exists())
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "CUDA 12 wheel install is Linux-only")
+    @unittest.skipUnless(sys.platform.startswith("linux") or sys.platform == "win32",
+                         "CUDA 12 wheel install is Linux/Windows-only")
     def test_cuda13_host_installs_the_cuda12_wheels_then_preloads_and_uses_cuda(self):
         """Colab's torch is CUDA 13 (libcublas.so.13 only): install nvidia-cublas-cu12 first, then preload."""
         calls = []
@@ -83,7 +88,7 @@ class TestAsrCuda(unittest.TestCase):
         inst_m = mock.Mock(side_effect=inst)
         with mock.patch.dict(sys.modules, {"faster_whisper": _fake_whisper(calls)}), \
                 mock.patch.object(asr, "decode_audio", lambda p, sr=16000: __import__("numpy").zeros(1600, "float32")), \
-                mock.patch.object(deps, "has_cuda_lib", lambda name: state["ok"]), \
+                mock.patch.object(deps, "cuda12_missing", lambda: [] if state["ok"] else ["libcublas.so.12"]), \
                 mock.patch.object(deps, "install_cuda12_libs", inst_m), \
                 mock.patch.object(deps, "preload_cuda_libs"):
             asr.run_asr(Path(tmp.name) / "s.wav",
@@ -99,7 +104,7 @@ class TestAsrCuda(unittest.TestCase):
         inst = mock.Mock(return_value=False)
         with mock.patch.dict(sys.modules, {"faster_whisper": _fake_whisper(calls)}), \
                 mock.patch.object(asr, "decode_audio", lambda p, sr=16000: __import__("numpy").zeros(1600, "float32")), \
-                mock.patch.object(deps, "has_cuda_lib", lambda name: False), \
+                mock.patch.object(deps, "cuda12_missing", lambda: ["libcublas.so.12"]), \
                 mock.patch.object(deps, "install_cuda12_libs", inst), \
                 mock.patch.object(deps, "preload_cuda_libs") as pre:
             data = asr.run_asr(Path(tmp.name) / "s.wav",
@@ -108,7 +113,7 @@ class TestAsrCuda(unittest.TestCase):
         self.assertEqual(calls, [("large-v3-turbo", "cpu", "int8")])
         self.assertEqual(data["segments"][0]["text"], "merhaba")
         pre.assert_called_once_with()
-        if sys.platform.startswith("linux"):
+        if sys.platform.startswith("linux") or sys.platform == "win32":
             inst.assert_called_once()
 
     def test_cpu_does_not_preload(self):
@@ -131,6 +136,42 @@ class TestAsrCuda(unittest.TestCase):
         data, _, _ = self._run(Config({"asr": {"device": "cuda", "compute_type": "float16"}}), calls,
                                fail_init_cuda=True)
         self.assertEqual(calls, [("large-v3-turbo", "cuda", "float16"), ("large-v3-turbo", "cpu", "int8")])
+        self.assertEqual(data["segments"][0]["text"], "merhaba")
+
+    def test_pascal_gpu_rejecting_float16_runs_on_cuda_int8_float32(self):
+        """MX250 (compute 6.1): CTranslate2 raises ValueError for float16 / int8_float16 -> cuda/int8_float32."""
+        calls = []
+        data, _, _ = self._run(Config({"asr": {"device": "cuda", "compute_type": "float16"}}), calls,
+                               reject_fp16=True)
+        self.assertEqual(calls, [("large-v3-turbo", "cuda", "float16"), ("large-v3-turbo", "cuda", "int8_float32")])
+        self.assertEqual(data["segments"][0]["text"], "merhaba")
+        # int8_float16 is rejected the same way on Pascal
+        calls2 = []
+        self._run(Config({"asr": {"device": "cuda", "compute_type": "int8_float16"}}), calls2, reject_fp16=True)
+        self.assertEqual(calls2, [("large-v3-turbo", "cuda", "int8_float16"),
+                                  ("large-v3-turbo", "cuda", "int8_float32")])
+
+    def test_pascal_falls_back_to_cpu_when_even_int8_float32_is_rejected(self):
+        calls = []
+        base = _fake_whisper(calls)
+
+        class _RejectAll(base.WhisperModel):
+            def __init__(self, name, device="cpu", compute_type="int8"):
+                calls.append((name, device, compute_type))
+                if device == "cuda":
+                    raise ValueError("Requested compute type is not supported")
+                self.device = device
+
+        fake = types.SimpleNamespace(WhisperModel=_RejectAll)
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(sys.modules, {"faster_whisper": fake}), \
+                mock.patch.object(asr, "decode_audio", lambda p, sr=16000: __import__("numpy").zeros(1600, "float32")), \
+                mock.patch.object(deps, "cuda12_missing", lambda: []), \
+                mock.patch.object(deps, "preload_cuda_libs"):
+            data = asr.run_asr(Path(td) / "s.wav", Config({"asr": {"device": "cuda", "compute_type": "float16"}}),
+                               Path(td) / "a.json")
+        self.assertEqual(calls, [("large-v3-turbo", "cuda", "float16"), ("large-v3-turbo", "cuda", "int8_float32"),
+                                 ("large-v3-turbo", "cpu", "int8")])
         self.assertEqual(data["segments"][0]["text"], "merhaba")
 
     def test_cpu_failure_is_not_swallowed(self):

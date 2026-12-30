@@ -49,7 +49,8 @@ class TestCuda12Runtime(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             site = self._layout(td, ["nvidia/cublas/lib/libcublas.so.13", "nvidia/cuda_runtime/lib/libcudart.so.13"])
             fake = types.SimpleNamespace(submodule_search_locations=[str(site / "torch")])
-            with mock.patch.object(deps.importlib.util, "find_spec", lambda name: fake if name == "torch" else None), \
+            with mock.patch.object(sys, "platform", "linux"), \
+                    mock.patch.object(deps.importlib.util, "find_spec", lambda name: fake if name == "torch" else None), \
                     mock.patch.object(deps, "_extra_cuda_dirs", lambda: []):
                 self.assertEqual(deps.cuda12_missing(), ["libcublas.so.12", "libcudart.so.12"])
                 self.assertFalse(deps.has_cuda_lib("libcublas.so.12"))
@@ -59,10 +60,45 @@ class TestCuda12Runtime(unittest.TestCase):
             site = self._layout(td, ["nvidia/cublas/lib/libcublas.so.13", "nvidia/cublas/lib/libcublas.so.12",
                                      "nvidia/cuda_runtime/lib/libcudart.so.13", "nvidia/cuda_runtime/lib/libcudart.so.12"])
             fake = types.SimpleNamespace(submodule_search_locations=[str(site / "torch")])
-            with mock.patch.object(deps.importlib.util, "find_spec", lambda name: fake if name == "torch" else None), \
+            with mock.patch.object(sys, "platform", "linux"), \
+                    mock.patch.object(deps.importlib.util, "find_spec", lambda name: fake if name == "torch" else None), \
                     mock.patch.object(deps, "_extra_cuda_dirs", lambda: []):
                 self.assertEqual(deps.cuda12_missing(), [])
                 self.assertTrue(deps.has_cuda_lib("libcublas.so.12"))
+
+    def test_windows_wheel_layout_uses_the_bin_folder_and_dll_names(self):
+        """Windows (MX250 + CUDA 13.5 toolkit): the cu12 wheels put cublas64_12.dll / cudart64_12.dll in
+        site-packages/nvidia/<pkg>/bin; ctranslate2 dlopen()s cublas64_12.dll by bare name."""
+        with tempfile.TemporaryDirectory() as td:
+            site = Path(td)
+            for pkg in ("cublas", "cuda_runtime"):
+                (site / "nvidia" / pkg / "bin").mkdir(parents=True, exist_ok=True)
+            (site / "nvidia" / "cublas" / "bin" / "cublas64_13.dll").write_text("x", encoding="utf-8")
+            fake = types.SimpleNamespace(submodule_search_locations=[str(site / "torch")])
+            with mock.patch.object(sys, "platform", "win32"), \
+                    mock.patch.object(deps.importlib.util, "find_spec", lambda name: fake if name == "torch" else None), \
+                    mock.patch.object(deps, "_extra_cuda_dirs", lambda: []):
+                self.assertEqual(deps.cuda12_missing(), ["cublas64_12.dll", "cudart64_12.dll"])
+                (site / "nvidia" / "cublas" / "bin" / "cublas64_12.dll").write_text("x", encoding="utf-8")
+                (site / "nvidia" / "cuda_runtime" / "bin" / "cudart64_12.dll").write_text("x", encoding="utf-8")
+                self.assertEqual(deps.cuda12_missing(), [])
+                self.assertTrue(deps.has_cuda_lib("cublas64_12.dll"))
+
+    def test_windows_preload_registers_the_dll_dirs_and_uses_dll_names(self):
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = Path(td)
+            for name in ("cudart64_12.dll", "cublasLt64_12.dll", "cublas64_12.dll"):
+                (bin_dir / name).write_text("x", encoding="utf-8")
+            seen, added = [], []
+            with mock.patch.object(deps, "_cuda_lib_dirs", lambda: [bin_dir]), \
+                    mock.patch.object(sys, "platform", "win32"), \
+                    mock.patch.object(deps.os, "add_dll_directory", lambda p: added.append(p) or object(), create=True), \
+                    mock.patch("ctypes.CDLL", lambda path, mode=0: seen.append(Path(path).name)):
+                deps.preload_cuda_libs()
+                env = deps.cuda_lib_path_env({"PATH": r"C:\Windows"})
+            self.assertEqual(seen, ["cudart64_12.dll", "cublasLt64_12.dll", "cublas64_12.dll"])
+            self.assertEqual(added, [str(bin_dir)])
+            self.assertTrue(env["PATH"].startswith(str(bin_dir)))
 
     def test_install_pip_installs_cublas_and_runtime_wheels(self):
         calls = []
@@ -85,16 +121,32 @@ class TestCuda12Runtime(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual([c.args[0] for c in pip_m.call_args_list], ["nvidia-cublas-cu12", "nvidia-cuda-runtime-cu12"])
 
-    def test_install_is_a_noop_when_libs_exist_or_not_linux(self):
+    def test_install_is_a_noop_when_libs_exist_or_on_an_unsupported_platform(self):
         with mock.patch.object(deps, "cuda12_missing", lambda: []), \
                 mock.patch.object(deps, "_run_pip", mock.Mock()) as pip_m:
             self.assertTrue(deps.install_cuda12_libs(log=lambda *_: None))
         pip_m.assert_not_called()
-        with mock.patch.object(sys, "platform", "win32"), \
+        with mock.patch.object(sys, "platform", "darwin"), \
                 mock.patch.object(deps, "cuda12_missing", lambda: ["libcublas.so.12"]), \
                 mock.patch.object(deps, "_run_pip", mock.Mock()) as pip_m2:
             self.assertTrue(deps.install_cuda12_libs(log=lambda *_: None))
         pip_m2.assert_not_called()
+
+    def test_windows_also_installs_the_cu12_wheels(self):
+        """A Windows box with a CUDA 13 toolkit (MX250: cublas64_13.dll only) needs the same cu12 wheels."""
+        state = {"missing": ["cublas64_12.dll", "cudart64_12.dll"]}
+
+        def fake_install(spec, index_url=None, log=print, runner=None, **kw):
+            state["missing"] = []
+            return True
+
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(deps, "cuda12_missing", lambda: list(state["missing"])), \
+                mock.patch.object(deps, "_run_pip", side_effect=fake_install) as pip_m, \
+                mock.patch.object(deps.importlib, "invalidate_caches"):
+            ok = deps.install_cuda12_libs(log=lambda *_: None)
+        self.assertTrue(ok)
+        self.assertEqual([c.args[0] for c in pip_m.call_args_list], ["nvidia-cublas-cu12", "nvidia-cuda-runtime-cu12"])
 
     def test_install_reports_failure_when_libs_still_missing(self):
         with mock.patch.object(sys, "platform", "linux"), \

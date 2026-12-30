@@ -306,11 +306,27 @@ _CUDA_LIBS = ("libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12", "libcud
 CUDA12_WHEELS = ("nvidia-cublas-cu12", "nvidia-cuda-runtime-cu12")
 CUDA12_LIBS = ("libcublas.so.12", "libcudart.so.12")
 _SYS_CUDA_DIRS = ("/usr/local/cuda/lib64", "/usr/local/nvidia/lib64", "/usr/lib/x86_64-linux-gnu")
+# Windows: pip wheels put the DLLs in nvidia/<pkg>/bin, the toolkit in <CUDA_PATH>\bin. CTranslate2 4.8
+# on Windows dlopen()s cublas64_12.dll by bare name (its cuDNN ships inside the ctranslate2 package).
+_WIN_CUDA12_LIBS = ("cublas64_12.dll", "cudart64_12.dll")
+_WIN_CUDA_LIBS = ("cudart64_12.dll", "cublasLt64_12.dll", "cublas64_12.dll", "cudnn64_9.dll", "cudnn64_8.dll")
+_DLL_DIR_HANDLES: list = []      # os.add_dll_directory handles must outlive the call that registered them
+
+
+def cuda12_lib_names() -> tuple[str, ...]:
+    """File names of the two CUDA 12 runtime libs (cublas, cudart) on this OS."""
+    return _WIN_CUDA12_LIBS if sys.platform == "win32" else CUDA12_LIBS
+
+
+def _preload_lib_names() -> tuple[str, ...]:
+    """File names preloaded in order (cublasLt before cublas: libcublas links libcublasLt)."""
+    return _WIN_CUDA_LIBS if sys.platform == "win32" else _CUDA_LIBS
 
 
 def _cuda_lib_dirs() -> list[Path]:
     """Folders where pip-installed CUDA runtime libraries live: torch/lib and the nvidia-* wheels
-    (site-packages/nvidia/cuda_runtime/lib, .../cublas/lib, .../cudnn/lib, ...). Empty without torch."""
+    (site-packages/nvidia/cuda_runtime/lib, .../cublas/lib, .../cudnn/lib, ...; `bin` on Windows).
+    Empty without torch."""
     dirs: list[Path] = []
     try:
         spec = importlib.util.find_spec("torch")
@@ -328,6 +344,7 @@ def _cuda_lib_dirs() -> list[Path]:
                 order = ["cuda_runtime", "cublas", "cudnn"]
                 for n in order + [x for x in names if x not in order]:
                     dirs.append(nv / n / "lib")
+                    dirs.append(nv / n / "bin")
     except Exception:  # noqa: BLE001
         pass
     out: list[Path] = []
@@ -341,8 +358,23 @@ def _cuda_lib_dirs() -> list[Path]:
 
 
 def _extra_cuda_dirs() -> list[Path]:
-    """System CUDA folders that are not pip wheels: /usr/local/cuda*/lib64, LD_LIBRARY_PATH entries."""
-    out: list[Path] = [Path(p) for p in _SYS_CUDA_DIRS]
+    """System CUDA folders that are not pip wheels: /usr/local/cuda*/lib64, LD_LIBRARY_PATH entries;
+    on Windows the CUDA toolkit (CUDA_PATH, CUDA_PATH_V*, C:\\Program Files\\NVIDIA GPU Computing Toolkit)."""
+    out: list[Path] = []
+    if sys.platform == "win32":
+        for var in ("CUDA_PATH", "CUDA_HOME"):
+            p = os.environ.get(var)
+            if p:
+                out.append(Path(p) / "bin")
+        try:
+            out += sorted(Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA").glob("v*/bin"))
+        except OSError:
+            pass
+        for p in str(os.environ.get("PATH", "") or "").split(os.pathsep):
+            if p and "cuda" in p.lower():
+                out.append(Path(p))
+        return out
+    out = [Path(p) for p in _SYS_CUDA_DIRS]
     try:
         out += sorted(Path("/usr/local").glob("cuda*/lib64"))
     except OSError:
@@ -371,17 +403,18 @@ def has_cuda_lib(name: str) -> bool:
 
 def cuda12_missing() -> list[str]:
     """CUDA 12 runtime libs that CTranslate2 / the CUDA llama.cpp wheel need and this host lacks."""
-    return [n for n in CUDA12_LIBS if find_cuda_lib(n) is None]
+    return [n for n in cuda12_lib_names() if find_cuda_lib(n) is None]
 
 
 def install_cuda12_libs(log=print, runner=None) -> bool:
-    """pip-install nvidia-cublas-cu12 + nvidia-cuda-runtime-cu12 when libcublas.so.12 / libcudart.so.12
-    are missing (torch is a CUDA 13 build, e.g. Colab). Never raises; True when the libs are present."""
-    if not sys.platform.startswith("linux") or not cuda12_missing():
+    """pip-install nvidia-cublas-cu12 + nvidia-cuda-runtime-cu12 when the CUDA 12 cublas/runtime libs are
+    missing (the box only has a CUDA 13 runtime, e.g. Colab or a CUDA 13 toolkit on Windows). Never raises;
+    True when the libs are present."""
+    if not (sys.platform.startswith("linux") or sys.platform == "win32") or not cuda12_missing():
         return True
     log(f"[deps] CUDA 12 runtime libs missing ({', '.join(cuda12_missing())}) - installing "
         f"{' + '.join(CUDA12_WHEELS)} (~700 MB, one time: faster-whisper and the CUDA llama.cpp wheel are "
-        "built for CUDA 12, this torch is CUDA 13)")
+        "built for CUDA 12 and this machine only has the CUDA 13 runtime)")
     ok = True
     for spec in CUDA12_WHEELS:
         ok = _run_pip(spec, None, log, runner) and ok
@@ -390,34 +423,46 @@ def install_cuda12_libs(log=print, runner=None) -> bool:
 
 
 def cuda_lib_path_env(env: dict | None = None) -> dict:
-    """Copy of `env` with the pip-installed CUDA runtime folders prepended to LD_LIBRARY_PATH (Linux), so a
-    dynamically linked llama.cpp CUDA wheel finds libcudart / libcublas without a system CUDA toolkit."""
+    """Copy of `env` with the pip-installed CUDA runtime folders prepended to LD_LIBRARY_PATH (Linux) /
+    PATH (Windows), so a dynamically linked llama.cpp CUDA wheel finds libcudart / libcublas without a
+    system CUDA toolkit."""
     out = dict(os.environ if env is None else env)
-    if not sys.platform.startswith("linux"):
+    win = sys.platform == "win32"
+    if not (sys.platform.startswith("linux") or win):
         return out
     dirs = [str(d) for d in _cuda_lib_dirs()]
     if not dirs:
         return out
-    old = [p for p in str(out.get("LD_LIBRARY_PATH", "") or "").split(os.pathsep) if p]
-    out["LD_LIBRARY_PATH"] = os.pathsep.join(dirs + [p for p in old if p not in dirs])
+    var = "PATH" if win else "LD_LIBRARY_PATH"
+    old = [p for p in str(out.get(var, "") or "").split(os.pathsep) if p]
+    out[var] = os.pathsep.join(dirs + [p for p in old if p not in dirs])
     return out
 
 
 def preload_cuda_libs() -> None:
     """Preload pip-installed CUDA runtime libraries so a library that dlopen()s / links them by bare
-    soname later in this process finds them even when LD_LIBRARY_PATH could not be changed before start:
-    a CUDA llama.cpp wheel (libcudart / libcublas) and CTranslate2 / faster-whisper (libcublas.so.12,
-    libcudnn.so.9) on a pip-torch machine such as Colab, where the nvidia-* wheels live in site-packages
-    and are otherwise only loaded when torch itself is imported. Loaded RTLD_LOCAL: the sonames are
-    found by dlopen / DT_NEEDED but the libraries stay out of the global symbol scope, so a CUDA 13
-    torch loaded later in the same process keeps binding to its own cu13 libraries. Two passes: a
-    library whose dependency was loaded in pass 1 loads in pass 2. Best effort - never raises."""
-    if not sys.platform.startswith("linux"):
+    name later in this process finds them even when the loader path could not be changed before start:
+    a CUDA llama.cpp wheel (cudart / cublas) and CTranslate2 / faster-whisper (cublas 12, cudnn 9) on a
+    machine whose CUDA runtime is only in site-packages/nvidia/* or is a CUDA 13 build (Colab, a CUDA 13
+    toolkit on Windows). Loaded RTLD_LOCAL on Linux: the sonames are found by dlopen / DT_NEEDED but the
+    libraries stay out of the global symbol scope, so a CUDA 13 torch loaded later in the same process
+    keeps binding to its own cu13 libraries. On Windows the DLL directories are also registered with
+    os.add_dll_directory. Two passes: a library whose dependency was loaded in pass 1 loads in pass 2.
+    Best effort - never raises."""
+    win = sys.platform == "win32"
+    if not (sys.platform.startswith("linux") or win):
         return
     try:
         import ctypes
 
-        pending = [d / name for d in _cuda_lib_dirs() for name in _CUDA_LIBS]
+        dirs = _cuda_lib_dirs()
+        if win:
+            for d in dirs:
+                try:
+                    _DLL_DIR_HANDLES.append(os.add_dll_directory(str(d)))
+                except (OSError, AttributeError):
+                    pass
+        pending = [d / name for d in dirs for name in _preload_lib_names()]
         pending = [p for p in pending if p.exists()]
         for _ in range(2):
             failed: list[Path] = []
@@ -434,7 +479,14 @@ def preload_cuda_libs() -> None:
 
 
 def _probe_code(module: str) -> str:
-    """Code run in a fresh interpreter to verify `module` loads."""
+    """Code run in a fresh interpreter to verify `module` loads. On Windows the child preloads the CUDA
+    DLLs itself: Python 3.8+ does not search PATH for LoadLibrary("cublas64_12.dll")."""
+    if sys.platform == "win32":
+        return ("try:\n"
+                "    from duborchestra import deps as _d; _d.preload_cuda_libs()\n"
+                "except Exception:\n"
+                "    pass\n"
+                f"import {module}\n")
     return f"import {module}\n"
 
 
@@ -507,13 +559,13 @@ def ensure(cfg, stages, log=print, runner=None, info: dict | None = None) -> dic
         out["skipped"].append("gpu-torch")
     prof = hardware.resolve(cfg, info)           # authoritative per-stage plan for this job
 
-    # CUDA 13 torch (Colab) + CUDA 12 engines: faster-whisper / the CUDA llama.cpp wheel need
-    # libcublas.so.12 + libcudart.so.12, which a cu13 torch does not ship. Add the cu12 wheels BEFORE
-    # the llama.cpp wheel probe below (that probe can only succeed once they are there).
+    # CUDA 13 runtime (Colab torch, or a CUDA 13 toolkit on Windows) + CUDA 12 engines: faster-whisper /
+    # the CUDA llama.cpp wheel need cublas 12 + cudart 12, which a CUDA 13 runtime does not ship. Add the
+    # cu12 wheels BEFORE the llama.cpp wheel probe below (that probe can only succeed once they are there).
     vendor = str((info.get("gpu") or {}).get("vendor", "none"))
     uses_gpu_engines = ("asr" in stages or "translate" in stages) and str(prof.get("device")) == "cuda"
-    if sys.platform.startswith("linux") and vendor == "nvidia" and gpu_worth and uses_gpu_engines \
-            and cuda12_missing():
+    cu12_platform = sys.platform.startswith("linux") or sys.platform == "win32"
+    if cu12_platform and vendor == "nvidia" and gpu_worth and uses_gpu_engines and cuda12_missing():
         if install_cuda12_libs(log, runner):
             out["installed"].append("cuda12-runtime (" + ", ".join(CUDA12_WHEELS) + ")")
             hardware.detect.cache_clear()

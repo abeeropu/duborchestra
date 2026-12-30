@@ -357,6 +357,15 @@ def stage_plan(vram_gb: float, vendor: str = "none", noncommercial: bool = False
     return plan
 
 
+def _compute_cap(gpu: dict) -> float | None:
+    """NVIDIA compute capability as a float (6.1, 7.5, 8.6 ...), or None when unknown."""
+    try:
+        cc = gpu.get("compute_cap")
+        return float(cc) if cc is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def resolve(cfg, info: dict | None = None) -> dict:
     """Resolve every `auto` hardware setting in cfg and return the per-stage plan.
 
@@ -393,7 +402,11 @@ def resolve(cfg, info: dict | None = None) -> dict:
     asr_ct = str(cfg.get("asr.compute_type", "auto") or "auto").strip().lower()
     if asr_ct == "auto":
         if asr_dev == "cuda":
-            asr_ct = "float16" if vram >= asr_fp16_min else "int8_float16"
+            cc = _compute_cap(gpu)
+            if cc is not None and cc < 7.0:
+                asr_ct = "int8_float32"      # Pascal (6.1): CTranslate2 has no fp16 / int8_float16 kernels
+            else:
+                asr_ct = "float16" if vram >= asr_fp16_min else "int8_float16"
         else:
             asr_ct = "int8"
 
@@ -519,17 +532,13 @@ def wheel_plan(info: dict | None = None, cfg=None) -> dict | None:
             # a CUDA build is already installed but torch cannot use the GPU (driver/runtime) - reinstalling
             # the same wheel every start would only loop
             return None
-        cc = gpu.get("compute_cap")
-        try:
-            cc_f = float(cc) if cc is not None else None
-        except (TypeError, ValueError):
-            cc_f = None
+        cc_f = _compute_cap(gpu)
         if cc_f is not None and cc_f < 7.0:
             key, url = "cu126", TORCH_INDEX["nvidia_pascal"]
         else:
             key, url = "cu128", TORCH_INDEX["nvidia"]
         return {"package": "torch", "index_url": url, "wheel": key,
-                "reason": f"{gpu.get('name') or 'NVIDIA GPU'} (compute {cc or '?'}) needs a CUDA torch build ({key})"}
+                "reason": f"{gpu.get('name') or 'NVIDIA GPU'} (compute {gpu.get('compute_cap') or '?'}) needs a CUDA torch build ({key})"}
     if vendor == "amd":
         if ti.get("device") == "cuda":
             return None

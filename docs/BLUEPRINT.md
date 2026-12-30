@@ -862,3 +862,37 @@ job died with `[error] job exited with code -9` (SIGKILL = OOM killer) right aft
   device/dtype/optimize behaviour + restore, trailing-comma JSON). Full suite 640 OK (3 skips: 1 Windows-only skip in test_asr_cuda + 2 pre-existing).
 - Not verified on a real Colab runtime; the cu13 layout is emulated. If ctranslate2 still complains
   about `libcudnn.so.9`, the next step is a private cu12 cudnn dir (not nvidia-cudnn-cu12 in place).
+
+## 22. Real-hardware check on a Pascal laptop (MX250, Windows, CUDA 13.5 toolkit): same bug, fixed for Windows too
+
+The dev laptop (ASUS VivoBook, NVIDIA MX250 2 GB, compute 6.1, driver 582.78, CUDA 13.5 toolkit =
+`cublas64_13.dll` only, project python's torch is 2.10.0+cpu) turned out to reproduce the Colab failure
+on real hardware: CTranslate2 4.8.5 sees the GPU (`get_cuda_device_count() == 1`) but faster-whisper on
+CUDA dies with `RuntimeError: Library cublas64_12.dll is not found or cannot be loaded` (and, because
+Pascal has no fp16 kernels, `ValueError: Requested float16 compute type ...` / `int8_float16` too;
+supported types on the card: `int8_float32`, `int8`, `float32`).
+
+- **`deps` is now platform-aware for the CUDA 12 runtime:** `cuda12_lib_names()` -> `libcublas.so.12` /
+  `libcudart.so.12` on Linux, `cublas64_12.dll` / `cudart64_12.dll` on Windows; `_cuda_lib_dirs()` also
+  lists `nvidia/<pkg>/bin` (pip wheels put the DLLs there); `_extra_cuda_dirs()` adds `CUDA_PATH` /
+  `CUDA_HOME` / `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*\bin`; `install_cuda12_libs()`
+  now runs on win32 too (the win_amd64 wheels of `nvidia-cublas-cu12` / `nvidia-cuda-runtime-cu12` exist);
+  `preload_cuda_libs()` loads the DLLs by full path and registers their dirs with
+  `os.add_dll_directory` (handles kept alive in `_DLL_DIR_HANDLES`; Python 3.8+ does not search PATH for
+  bare `LoadLibrary("cublas64_12.dll")`); `cuda_lib_path_env()` prepends `PATH` on Windows;
+  `_probe_code()` preloads in the probe child on Windows; `ensure()` installs the cu12 wheels on win32 too.
+- **`stages/asr._load_model`** uses `deps.cuda12_missing()` (platform-neutral) instead of
+  `has_cuda_lib("libcublas.so.12")`, and when CTranslate2 rejects the compute type on CUDA
+  (`ValueError ... compute type`) it retries **on the same GPU** with `cuda/int8_float32` before
+  falling back to `cpu/int8`.
+- **`hardware.resolve`**: `asr.compute_type: auto` on CUDA picks `int8_float32` for compute capability
+  < 7.0 (Pascal), `float16` / `int8_float16` otherwise. `_compute_cap()` helper shared with `wheel_plan`.
+- **Real run on the MX250 (2026-12-31):** `pip install nvidia-cublas-cu12 nvidia-cuda-runtime-cu12`
+  (win_amd64, 553 MB + small) -> `cuda12_missing() == []`; `asr.run_asr` on a real speech clip with
+  `asr.device: cuda, compute_type: auto`: `[asr] cuda/float16 is not supported by this GPU (...); using
+  cuda/int8_float32` -> `Hello, this is a test of the dubbing pipeline running on the laptop graphics card.`
+  in 14.6 s (model load + first-run cuDNN search included) vs 9.1 s on `cpu/int8` (the 2 GB MX250 is
+  slower than 4 CPU cores for the `small` model - honest result; GPU ASR matters on a T4, not here).
+- Tests: `test_asr_cuda.py` (13), `test_colab_cuda13.py` (15: + Windows `bin`/DLL layout, Windows preload
+  + PATH, Windows cu12 wheel install), `test_update_hardware.py` Pascal case now expects `int8_float32`.
+  Full suite 645 OK. Still not run on a real Colab runtime.
