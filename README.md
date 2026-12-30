@@ -123,7 +123,7 @@ Honest limits: cuts are placed by an audio-only rule (longest pause in the 5–6
 | **Anywhere with Python 3.10+** (the same thing in one universal form) | `python -c "import urllib.request as u;exec(u.urlopen('https://raw.githubusercontent.com/abeeropu/duborchestra/main/quickstart.py').read())"` |
 | **Docker (GPU)** | `docker compose up --build` → http://localhost:7860 |
 
-That is the whole install. The line clones the code, creates a private environment (local machines) or uses the notebook's own (Kaggle / Colab), installs DubOrchestra, installs ffmpeg if it is missing, picks the right PyTorch + llama.cpp wheels for your GPU (prebuilt — no compiler needed; a wheel that installs but fails to load is swapped for the CPU build automatically), and **starts the app**:
+That is the whole install. The line clones the code, creates a private environment (local machines) or uses the notebook's own (Kaggle / Colab), installs DubOrchestra, installs ffmpeg if it is missing, picks the right PyTorch + llama.cpp wheels for your GPU (prebuilt — no compiler needed; a wheel that installs but fails to load is swapped for the CPU build automatically), and **starts the app**. On a CUDA GPU (including the free Kaggle / Colab T4) it also installs the **lip-sync engine** (MuseTalk 1.5, its own Python 3.10 venv, ~12 GB) when none is ready yet, so the UI's lip-sync switch works without a second command — `DUBORCHESTRA_AUTO_LIPSYNC=0` skips that (see "Lip-sync" below):
 
 - **no arguments** → the web UI: your browser opens locally, a public `https://….trycloudflare.com` link is printed on Kaggle, a tab opens on Colab;
 - **`run <video>`** → dub a file headless: `… | sh -s -- run episode.mp4` · PowerShell: `iex "& { $(irm https://raw.githubusercontent.com/abeeropu/duborchestra/main/quickstart.ps1) } run episode.mp4"` · Python form: append `run episode.mp4` after the `-c "…"`. On a home PC a YouTube link works in place of a path.
@@ -198,8 +198,8 @@ the plan always prefers it and auto-installs the matching CUDA PyTorch wheel —
 | **Old / small NVIDIA (2–6 GB)** | `duborchestra run -i ep.mp4` | GPU ASR + diarize, **partial** translator offload (e.g. 24/28 blocks on 6 GB, 13/28 on 4 GB); **6 GB: Chatterbox clone on the GPU**; 4/2 GB: VoxCPM2 clone on the CPU in system RAM (slow, needs ≥ 12 GB RAM), else Edge draft |
 | **AMD / Intel / Apple GPU** | `duborchestra run -i ep.mp4` | llama.cpp on Vulkan/Metal, PyTorch stages on ROCm/XPU/MPS where installed; ASR stays CPU (CTranslate2 limit) |
 | **PC, CPU only (draft)** | `duborchestra run -i ep.mp4` | auto-falls back to Edge-TTS draft + int8 ASR — nothing to configure |
-| **Free Kaggle T4** | open `notebooks/kaggle_runner.ipynb` | one cell: the quickstart line → public UI link printed (or the `run` line for headless / Commit mode) |
-| **Free Colab T4** | open `notebooks/colab_runner.ipynb` | one cell: the quickstart line → the UI opens in a Colab tab |
+| **Free Kaggle T4** | open `notebooks/kaggle_runner.ipynb` | one cell: the quickstart line → public UI link printed (or the `run` line for headless / Commit mode); on the GPU session it also installs the lip-sync engine automatically |
+| **Free Colab T4** | open `notebooks/colab_runner.ipynb` | one cell: the quickstart line → the UI opens in a Colab tab; lip-sync engine installed automatically on a GPU runtime |
 | **Docker (GPU)** | `docker compose up --build` → http://localhost:7860 | weights cached in the `hf_cache` volume |
 
 ## Auto-adapts to your machine (per-stage plan)
@@ -464,8 +464,20 @@ torch 2.0.1+cu118 + the inference packages + the OpenMMLab pose stack (`mmengine
 `mmdet 3.1.0`, `mmpose 1.1.0`) **into that venv only** (DubOrchestra's own environment is untouched),
 downloads the weights from Hugging Face / pytorch.org / Google Drive (skipping what is already there),
 checks the imports, and writes `lipsync.repo_dir` + `lipsync.python` into `config.yaml`. Every step is
-resumable. Re-run it once per new Kaggle session when you installed into `/kaggle/temp` (that folder is
-not persisted); with the default `<home>/engines` on Kaggle's persistent cache it survives the session.
+resumable.
+
+**The one-line setup runs it for you.** On every `ui` / `run` launch — on Kaggle, Colab and any local
+machine with a CUDA GPU — the quickstart line checks whether the engine the GPU plan picked (MuseTalk 1.5
+on 6–16 GB cards) is ready, and if not runs `lipsync-setup` by itself before the UI opens: into
+`/kaggle/temp/engines` on Kaggle (keeps the ~12 GB off the 20 GB working quota), `/content/engines` on
+Colab, `<home>/engines` locally, then saves `lipsync.repo_dir` + `lipsync.python`. There is no second
+notebook cell to run — tick **Lip-sync (re-render the mouth)** and it works. A failed install is logged
+and never stops the launch (the dub keeps the plain video and the QA warning says why). Turn it off with
+`lipsync.auto_setup: false` in `config.yaml` or `DUBORCHESTRA_AUTO_LIPSYNC=0` (e.g.
+`%env DUBORCHESTRA_AUTO_LIPSYNC=0` in a notebook before the cell). `/kaggle/temp` (and `/content`) is
+wiped when a session restarts, so on notebook hosts the engine is set up again each new session
+(~3–5 min); on a local machine it is one-time. A custom `lipsync.command`, `lipsync.backend: off` or
+`latentsync`, or no CUDA GPU, skip the automatic install.
 
 If lip-sync was ticked but no engine is installed, the job keeps the plain video and the QA warning
 says exactly what is missing (e.g. `no lip-sync engine installed - run duborchestra lipsync-setup …`).
@@ -597,6 +609,7 @@ What student mode turns on (each one still falls back cleanly if the package is 
 | `render.duck_db` | sidechain ducking of the bed under each dub line, dB (6.0; 0 = off) |
 | `render.loudnorm` / `loudness_lufs` / `true_peak_db` | two-pass EBU R128 loudness normalisation of the final mix (on, −14 LUFS, −1.5 dBTP; −16 podcast, −23 broadcast) |
 | `lipsync.enabled` / `backend` / `repo_dir` / `python` | optional lip-sync step (off by default). `backend`: `auto` (default — by VRAM: MuseTalk 1.5 on 6–16 GB, LatentSync 1.6 on 24 GB) \| `musetalk` \| `latentsync` \| `off`; `repo_dir`: the MuseTalk / LatentSync checkout (or a folder holding them; `""` = search cwd, project folder, home); `python`: the engine venv's python (`""` = current interpreter). A non-empty `command` always wins |
+| `lipsync.auto_setup` | `true` — the one-line setup installs MuseTalk 1.5 automatically when the GPU plan picks it and no engine is ready yet (Kaggle `/kaggle/temp/engines`, Colab `/content/engines`, local `<home>/engines`); `DUBORCHESTRA_AUTO_LIPSYNC=0` (or `false`) skips the ~12 GB install; a custom `lipsync.command`, `backend: off` or `latentsync` also skip it |
 | `lipsync.model` / `batch_size` / `float16` / `parsing_mode` / `extra_margin` | MuseTalk knobs: `model`: `auto` \| `v15` (1.5) \| `v1` (1.0); `batch_size`: `0` = auto (4 below 8 GB VRAM, 8 above); `float16: true` (`--use_float16`); `parsing_mode: jaw` (or `face`); `extra_margin: 10` (chin margin px) |
 | `lipsync.steps` / `guidance_scale` / `deepcache` | LatentSync knobs: `steps: 20` (20–50), `guidance_scale: 1.5` (1.0–3.0), `deepcache: true` (`--enable_deepcache`, fits 1.5 into 8 GB); `model` `auto` \| `1.5` \| `1.6` |
 | `lipsync.command` / `timeout` | custom argv template (wins over `backend` when non-empty) with `{video} {audio} {out} {workdir} {plan}` placeholders; `{plan}` = `lipsync_plan.json` (shots + dub lines with speaker and new timings); the tool writes the lip-synced mp4 to `{out}`; a failure keeps the plain video and is reported in QA (timeout 7200 s) |
@@ -668,7 +681,7 @@ duborchestra/
 │   ├── test_hftoken.py          24 tests (HF token flow: mask/format, save/load/clear in DUBORCHESTRA_HOME, 0600 file permissions, env beats file, live check (whoami + model terms), CLI `duborchestra token`, UI helpers: job env HF_TOKEN injection, status markdown, save_hf_token outcomes)
 │   ├── test_student_mode.py     40 tests (student mode `models.license: any`: license-tagged registry + table, policy modes, student hardware plan (permissive unchanged; 4 GB GPU → xtts/cuda, CPU PC → xtts/cpu, 12 GB → voxcpm, 6 GB → chatterbox, 4 GB+16 RAM → voxcpm CPU-RAM, ur/bn → mms/cpu, ja → xtts), XTTS-v2 backend with fake torch/TTS (language code, zh→zh-cn, speaker_wav, device fallback), MMS-TTS backend with fake transformers/soundfile (repo per language, 16 kHz, override, unknown raises), run_tts guards (xtts/mms unsupported → edge), dependency specs, translation context lines + speaker gender prompt, DeepFilterNet3 reference denoise (cache, failure fallback, clean-refs wiring per backend), Mel-Band RoFormer separation (cache, vocals-only → mix−vocals, failure → Demucs, auto/demucs selection), lip-sync `{plan}` placeholder + `lipsync_plan.json` end-to-end in `run_render`)
 │   ├── test_translation_dubbing.py  13 tests (dubbing-grade translation: natural style = draft + adaptation pass, literal skips it, draft prompt asks for meaning/feeling/idioms/everyday speech, brief + speaker_style in both passes, adaptation prompt carries source+draft+gender+glossary+context+budget, adaptation failure keeps the draft (batch -> single JSON -> plain line prompt), plain single-line fallback, over-budget adaptation gets one shrink pass and the over_budget flag follows the final text, English subtitles are not adapted, same-as-source flagged once, identity backend ignores style, config.example keys match defaults)
-│   ├── test_lipsync_setup.py    17 tests (`duborchestra lipsync-setup`: fresh install = clone + uv venv py3.10 + torch 2.0.1+cu118 + inference requirements (no tensorflow/gradio) + mim mmengine/mmcv 2.0.1/mmdet 3.1.0/mmpose 1.1.0 + HF/pytorch.org weights + gdown face-parse + import check + marker; HF_ENDPOINT respected; resume skips checkout/venv/weights; git missing / clone / pip / mim / gdown / verify failures reported at the right step; no uv + no python3.10 hint; python3.10 venv fallback uses pip inside the venv; --check reports missing weights / venv / ok; config save keeps other keys, creates/replaces broken file; engines_root precedence; find_repo sees <home>/engines/MuseTalk; CLI setup/check/failure paths; parser flags)
+│   ├── test_lipsync_setup.py    27 tests (`duborchestra lipsync-setup`: fresh install = clone + uv venv py3.10 + torch 2.0.1+cu118 + inference requirements (no tensorflow/gradio) + mim mmengine/mmcv 2.0.1/mmdet 3.1.0/mmpose 1.1.0 + HF/pytorch.org weights + gdown face-parse + import check + marker; HF_ENDPOINT respected; resume skips checkout/venv/weights; git missing / clone / pip / mim / gdown / verify failures reported at the right step; no uv + no python3.10 hint; python3.10 venv fallback uses pip inside the venv; --check reports missing weights / venv / ok; config save keeps other keys, creates/replaces broken file; engines_root precedence; find_repo sees <home>/engines/MuseTalk; CLI setup/check/failure paths; parser flags; automatic one-line install: config/env switches, skipped without a CUDA GPU / custom command / backend off / latentsync, saves lipsync.repo_dir + python, Kaggle /kaggle/temp/engines + Colab /content/engines targets, ready engine reused + config completed, failure and crash reported without raising, real installer through auto_setup, bootstrap.main triggers it for ui/run only and survives a crash)
 │   ├── test_maya_backend.py     15 tests (Maya 2 Native `tts.backend: maya` (Apache-2.0, permissive): registry entry + corrected non-commercial notes (OpenAudio S1-mini has no Hindi/Turkish, F5-TTS Hindi finetune is CC-BY-4.0 and there is no Urdu finetune), language coverage (12 codes incl. bn, not tr/ur), explicit backend → GPU, auto plan unchanged, stage plan mention, `MayaBackend` with fake maya3 + soundfile (built-in voice, clone per speaker registered once with `lang` fallback tr→en / hi→hi, default voice without ref, normalize=True, 24 kHz float32), `make_backend` dispatch, `run_tts` guards (tr → edge, start failure → edge), deps git spec, clean refs for Bengali)
 │   └── smoke_render.py  synthetic end-to-end render with ffmpeg (no models needed; burns subtitles, then SRT-file mode)
 ├── .github/workflows/tests.yml   GitHub Actions: test suite + smoke render on every push (no GPU, no models)
@@ -686,7 +699,7 @@ duborchestra/
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -v     # 607 tests, no GPU
+python -m unittest discover -s tests -v     # 617 tests, no GPU
 python tests/smoke_render.py                # builds a test video, runs align + render
 ```
 

@@ -363,5 +363,244 @@ class TestCheckAndConfig(unittest.TestCase):
         self.assertTrue(args.no_save)
 
 
+def _fake_install(repo: Path) -> None:
+    """A ready MuseTalk install: checkout + weights + venv interpreter + success marker."""
+    _fake_checkout(repo)
+    _fake_weights(repo)
+    venv = repo / ".venv"
+    py = ls.venv_python(venv)
+    py.parent.mkdir(parents=True, exist_ok=True)
+    py.write_text("", encoding="utf-8")
+    (venv / ls.VENV_MARKER).write_text("ok\n", encoding="utf-8")
+
+
+class TestAutoSetup(unittest.TestCase):
+    """The one-line setup installs MuseTalk by itself when the GPU plan picks it."""
+
+    GPU = {"gpu": {"vendor": "nvidia", "vram_gb": 16.0, "name": "Tesla T4"}}
+
+    def _env(self, td, **extra):
+        env = {"DUBORCHESTRA_AUTO_LIPSYNC": "", "DUBORCHESTRA_HOME": str(Path(td) / "home"),
+               "DUBORCHESTRA_ENGINES_DIR": ""}
+        env.update(extra)
+        return env
+
+    def _auto(self, td, cfg=None, kind="local", target=None, info=None, config_path=None, setup=None,
+              env=None, runner=None, downloader=None):
+        logs: list[str] = []
+        calls: list = []
+
+        def fake_setup(cfg_, target_dir=None, log=None, runner=None, downloader=None):
+            calls.append(target_dir)
+            if setup is not None:
+                return setup(cfg_, target_dir)
+            repo = Path(target_dir or (Path(td) / "home" / "engines")) / "MuseTalk"
+            return {"ok": True, "repo": str(repo), "python": str(ls.venv_python(repo / ".venv")),
+                    "backend": "musetalk-1.5", "reason": "", "steps": [{"name": "verify", "ok": True, "reason": ""}]}
+
+        with mock.patch.dict(os.environ, self._env(td, **(env or {})), clear=False), \
+             mock.patch.object(ls, "setup_musetalk", fake_setup):
+            res = ls.auto_setup(cfg or Config(), kind=kind, target_dir=target, config_path=config_path,
+                                log=logs.append, runner=runner, downloader=downloader,
+                                info=self.GPU if info is None else info)
+        return res, calls, logs
+
+    def test_disabled_by_config_or_env_and_forced_by_env(self):
+        with tempfile.TemporaryDirectory() as td:
+            res, calls, _logs = self._auto(td, cfg=Config({"lipsync": {"auto_setup": False}}))
+            self.assertFalse(res["ran"])
+            self.assertIn("lipsync.auto_setup is off", res["reason"])
+            self.assertEqual(calls, [])
+            res, calls, _logs = self._auto(td, env={"DUBORCHESTRA_AUTO_LIPSYNC": "0"})
+            self.assertFalse(res["ran"])
+            self.assertEqual(calls, [])
+            self.assertFalse(ls.auto_setup_enabled(Config(), env={"DUBORCHESTRA_AUTO_LIPSYNC": "off"}))
+            self.assertTrue(ls.auto_setup_enabled(Config({"lipsync": {"auto_setup": False}}),
+                                                  env={"DUBORCHESTRA_AUTO_LIPSYNC": "1"}))
+            self.assertTrue(ls.auto_setup_enabled(Config(), env={}))
+            # the env override wins over the config key
+            res, calls, _logs = self._auto(td, cfg=Config({"lipsync": {"auto_setup": False}}),
+                                           env={"DUBORCHESTRA_AUTO_LIPSYNC": "1"})
+            self.assertTrue(res["ran"])
+            self.assertEqual(len(calls), 1)
+
+    def test_skips_without_cuda_gpu_custom_command_or_other_backend(self):
+        with tempfile.TemporaryDirectory() as td:
+            for info, needle in (({"gpu": {"vendor": "none", "vram_gb": 0}}, "no CUDA GPU"),
+                                 ({"gpu": {"vendor": "nvidia", "vram_gb": 2.0}}, "no CUDA GPU"),
+                                 ({"gpu": {"vendor": "apple", "vram_gb": 16.0}}, "no CUDA GPU")):
+                res, calls, _logs = self._auto(td, info=info)
+                self.assertFalse(res["ran"])
+                self.assertIn(needle, res["reason"])
+                self.assertEqual(calls, [])
+            res, calls, _logs = self._auto(td, cfg=Config({"lipsync": {"backend": "off"}}))
+            self.assertIn("lipsync.backend is off", res["reason"])
+            res, calls, _logs = self._auto(td, cfg=Config({"lipsync": {"command": ["my-tool", "{video}", "{out}"]}}))
+            self.assertIn("lipsync.command", res["reason"])
+            res, calls, _logs = self._auto(td, cfg=Config({"lipsync": {"backend": "latentsync"}}))
+            self.assertIn("latentsync", res["reason"])
+            self.assertEqual(calls, [])
+
+    def test_install_saves_repo_and_python_into_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.yaml"
+            res, calls, logs = self._auto(td, config_path=cfg_path)
+            self.assertTrue(res["ran"])
+            self.assertTrue(res["ok"], res["reason"])
+            self.assertEqual(len(calls), 1)
+            data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["lipsync"]["repo_dir"], res["repo"])
+            self.assertEqual(data["lipsync"]["python"], res["python"])
+            self.assertTrue(any("installing MuseTalk 1.5 now" in ln for ln in logs))
+            self.assertTrue(any("DUBORCHESTRA_AUTO_LIPSYNC=0" in ln for ln in logs))
+            self.assertTrue(any("MuseTalk 1.5 ready at" in ln for ln in logs))
+            self.assertTrue(any("tick 'Lip-sync" in ln for ln in logs))
+
+    def test_kaggle_and_colab_install_into_scratch_disk(self):
+        self.assertEqual(ls.default_target("kaggle"), "/kaggle/temp/engines")
+        self.assertEqual(ls.default_target("colab"), "/content/engines")
+        self.assertIsNone(ls.default_target("local"))
+        with tempfile.TemporaryDirectory() as td:
+            for kind, want in (("kaggle", Path("/kaggle/temp/engines")), ("colab", Path("/content/engines"))):
+                cfg_path = Path(td) / f"{kind}.yaml"
+                res, calls, _logs = self._auto(td, kind=kind, config_path=cfg_path)
+                self.assertTrue(res["ok"], res["reason"])
+                self.assertEqual(calls, [want])
+                self.assertTrue(res["repo"].startswith(str(want)))
+                self.assertEqual(yaml.safe_load(cfg_path.read_text(encoding="utf-8"))["lipsync"]["repo_dir"], res["repo"])
+
+    def test_ready_engine_is_reused_and_config_is_completed(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "home" / "engines" / "MuseTalk"
+            _fake_install(repo)
+            cfg_path = Path(td) / "config.yaml"
+            cfg = Config({"lipsync": {"repo_dir": "", "python": ""}})
+            res, calls, logs = self._auto(td, cfg=cfg, config_path=cfg_path)
+            self.assertFalse(res["ran"])
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["reason"], "already installed")
+            self.assertEqual(calls, [])                                   # no second install
+            self.assertEqual(Path(res["repo"]), repo)
+            data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(Path(data["lipsync"]["repo_dir"]), repo)
+            self.assertEqual(data["lipsync"]["python"], str(ls.venv_python(repo / ".venv")))
+            self.assertTrue(any("engine found at" in ln for ln in logs))
+            # already wired in config.yaml: nothing to write again
+            cfg_path.unlink()
+            cfg2 = Config({"lipsync": {"repo_dir": str(repo), "python": str(ls.venv_python(repo / ".venv"))}})
+            res, calls, logs = self._auto(td, cfg=cfg2, config_path=cfg_path)
+            self.assertFalse(res["ran"])
+            self.assertTrue(res["ok"])
+            self.assertFalse(cfg_path.exists())
+
+    def test_install_failure_is_reported_and_never_raises(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.yaml"
+            bad = {"ok": False, "repo": "/x/MuseTalk", "python": "/x/py", "reason": "installing mmcv==2.0.1 failed",
+                   "steps": [{"name": "clone", "ok": True, "reason": ""}, {"name": "venv", "ok": False, "reason": ""}]}
+            res, calls, logs = self._auto(td, config_path=cfg_path, setup=lambda cfg_, t: bad)
+            self.assertTrue(res["ran"])
+            self.assertFalse(res["ok"])
+            self.assertIn("mmcv==2.0.1", res["reason"])
+            self.assertFalse(cfg_path.exists())
+            self.assertTrue(any("install failed at step 'venv'" in ln for ln in logs))
+            self.assertTrue(any("continuing without it" in ln for ln in logs))
+            # an installer crash is reported, not raised
+            with mock.patch.dict(os.environ, self._env(td), clear=False), \
+                 mock.patch.object(ls, "setup_musetalk", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))):
+                logs2: list[str] = []
+                res = ls.auto_setup(Config(), log=logs2.append, info=self.GPU)
+            self.assertTrue(res["ran"])
+            self.assertFalse(res["ok"])
+            self.assertIn("RuntimeError: boom", res["reason"])
+            self.assertTrue(any("install crashed" in ln for ln in logs2))
+
+    def test_real_installer_runs_through_auto_setup(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.yaml"
+            logs: list[str] = []
+            with mock.patch.dict(os.environ, self._env(td), clear=False), \
+                 mock.patch.object(ls, "_find_uv", lambda r: ["uv"]):
+                res = ls.auto_setup(Config(), kind="local", target_dir=td, config_path=cfg_path,
+                                    log=logs.append, runner=_Runner(), downloader=_Downloads(), info=self.GPU)
+            repo = Path(td) / "MuseTalk"
+            self.assertTrue(res["ran"] and res["ok"], res["reason"])
+            self.assertEqual(Path(res["repo"]), repo)
+            data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(Path(data["lipsync"]["repo_dir"]), repo)
+            self.assertEqual(data["lipsync"]["python"], str(ls.venv_python(repo / ".venv")))
+            self.assertTrue(any("MuseTalk 1.5 is installed" in ln for ln in logs))
+
+
+class TestBootstrapAutoSetup(unittest.TestCase):
+    """`bootstrap.main` calls auto_setup for ui/run (not for doctor/lipsync-setup) and survives a crash."""
+
+    def _main(self, argv, env, auto_result=None, auto_raises=False):
+        from duborchestra import bootstrap
+
+        calls: list = []
+
+        def fake_auto(cfg, kind="local", target_dir=None, config_path=None, log=print, **kw):
+            calls.append({"kind": kind, "config_path": config_path})
+            if auto_raises:
+                raise RuntimeError("boom")
+            return auto_result or {"ran": False, "ok": True, "reason": "", "repo": "", "python": ""}
+
+        logs: list[str] = []
+        patches = [
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(bootstrap, "load_cloud_secrets", lambda log=None: None),
+            mock.patch.object(bootstrap, "ensure_ffmpeg", lambda home, log=None: None),
+            mock.patch.object(bootstrap, "provision", lambda cfg, log=None: {"summary": {}, "profile": "p"}),
+            mock.patch.object(bootstrap.preflight, "heal", lambda *a, **kw: (True, "")),
+            mock.patch.object(bootstrap, "install_shim", lambda home, log=None: None),
+            mock.patch.object(bootstrap.cli, "main", lambda args: 0),
+            mock.patch.object(ls, "auto_setup", fake_auto),
+        ]
+        for m in patches:
+            m.start()
+        try:
+            rc = bootstrap.main(argv, log=logs.append)
+        finally:
+            for m in reversed(patches):
+                m.stop()
+        return rc, calls, logs
+
+    def _env(self, td):
+        return {"DUBORCHESTRA_HOME": str(Path(td) / "h"), "DUBORCHESTRA_AUTO_LIPSYNC": "",
+                "DUBORCHESTRA_LIPSYNC_AUTO_DONE": "", "DUBORCHESTRA_NO_PROMPT": "1"}
+
+    def test_ui_and_run_trigger_it_other_commands_do_not(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td)
+            for argv in (["ui"], []):
+                rc, calls, _logs = self._main(argv, env)
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(calls), 1, argv)
+            rc, calls, _logs = self._main(["doctor"], env)
+            self.assertEqual(calls, [])
+            rc, calls, _logs = self._main(["lipsync-setup", "--check"], env)
+            self.assertEqual(calls, [])
+            rc, calls, _logs = self._main(["langs"], env)
+            self.assertEqual(calls, [])
+
+    def test_kaggle_kind_and_config_flag_are_passed(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td)
+            env["KAGGLE_KERNEL_RUN_TYPE"] = "Interactive"
+            cfg_file = Path(td) / "my.yaml"
+            cfg_file.write_text("target_lang: hi\n", encoding="utf-8")
+            rc, calls, _logs = self._main(["ui", "--config", str(cfg_file)], env)
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls, [{"kind": "kaggle", "config_path": str(cfg_file)}])
+
+    def test_crash_in_auto_setup_does_not_stop_the_launch(self):
+        with tempfile.TemporaryDirectory() as td:
+            rc, calls, logs = self._main(["ui"], self._env(td), auto_raises=True)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(any("lip-sync auto-install skipped (boom)" in ln for ln in logs))
+
+
 if __name__ == "__main__":
     unittest.main()

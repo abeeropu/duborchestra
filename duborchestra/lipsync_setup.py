@@ -14,6 +14,11 @@ touching DubOrchestra's own environment:
 
 Every step is resumable: an existing checkout, weights or finished venv are reused. The engine is
 never imported into DubOrchestra's process; `lipsync.python` points at the venv interpreter.
+
+The one-line setup calls `auto_setup()` on every `ui` / `run` launch: when the GPU plan picks MuseTalk and
+no engine is ready yet (and `lipsync.auto_setup` is true, the default), the same install runs by itself -
+on Kaggle into /kaggle/temp/engines, on Colab into /content/engines, locally into <home>/engines.
+`DUBORCHESTRA_AUTO_LIPSYNC=0` turns that off.
 """
 
 from __future__ import annotations
@@ -32,6 +37,11 @@ from .bootstrap import home_dir
 MUSETALK_GIT = "https://github.com/TMElyralab/MuseTalk.git"
 MUSETALK_DIRNAME = "MuseTalk"
 VENV_MARKER = ".duborchestra_musetalk_ok"
+AUTO_ENV = "DUBORCHESTRA_AUTO_LIPSYNC"
+_AUTO_OFF = ("0", "off", "false", "no", "none")
+# Where the one-line setup puts the engine on a notebook host: /kaggle/working has a 20 GB quota that the
+# model cache already fills, while /kaggle/temp (and /content) are large scratch disks (wiped per session).
+CLOUD_ENGINES = {"kaggle": "/kaggle/temp/engines", "colab": "/content/engines"}
 
 # (Hugging Face repo, file in repo, destination relative to the MuseTalk checkout)
 MUSETALK_WEIGHTS = [
@@ -85,6 +95,47 @@ def engines_root(cfg) -> Path:
             return p.parent
         return p
     return home_dir() / "engines"
+
+
+def auto_setup_enabled(cfg, env=None) -> bool:
+    """Should the one-line setup install the engine on its own? Env override wins over lipsync.auto_setup."""
+    env = os.environ if env is None else env
+    raw = str(env.get(AUTO_ENV, "") or "").strip().lower()
+    if raw in _AUTO_OFF:
+        return False
+    if raw in ("1", "on", "true", "yes"):
+        return True
+    return bool(cfg.get("lipsync.auto_setup", True))
+
+
+def default_target(kind: str) -> str | None:
+    """Folder the one-line setup installs into on a notebook host (None = engines_root(cfg))."""
+    return CLOUD_ENGINES.get(kind)
+
+
+def _existing_repo(cfg, target_dir: str | Path | None = None) -> Path:
+    """The MuseTalk checkout the auto-install looks at: an existing one under target_dir / lipsync.repo_dir /
+    engines_root, else the path a fresh install would clone into."""
+    rd = str(cfg.get("lipsync.repo_dir", "") or "").strip()
+    base = engines_root(cfg)
+    cands: list[Path] = []
+    for raw in (target_dir, rd, base):
+        if raw:
+            p = Path(raw).expanduser()
+            cands += [p, p / MUSETALK_DIRNAME]
+    for c in cands:
+        if _looks_like_checkout(c):
+            return c
+    root = Path(target_dir).expanduser() if target_dir else base
+    return root if _looks_like_checkout(root) else root / MUSETALK_DIRNAME
+
+
+def installed_ok(cfg, target_dir: str | Path | None = None) -> bool:
+    """Cheap 'is the engine ready?' check without running anything: checkout + weights + venv + marker."""
+    repo = _existing_repo(cfg, target_dir)
+    venv = repo / ".venv"
+    return (_looks_like_checkout(repo) and venv_python(venv).is_file()
+            and (venv / VENV_MARKER).is_file() and not missing_weights(repo))
 
 
 def _looks_like_checkout(p: Path) -> bool:
@@ -405,6 +456,91 @@ def save_config(repo: str, python: str, path: str | Path | None = None) -> Path:
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
     return p
+
+
+def _gpu_vram(info: dict | None) -> tuple[float, str]:
+    gpu = (info or {}).get("gpu") or {}
+    try:
+        return float(gpu.get("vram_gb") or 0.0), str(gpu.get("vendor") or "none")
+    except (TypeError, ValueError):
+        return 0.0, "none"
+
+
+def auto_setup(cfg, kind: str = "local", target_dir: str | Path | None = None, config_path=None,
+               log=print, runner=None, downloader=None, info=None) -> dict:
+    """One-line setup hook: install MuseTalk 1.5 when the GPU plan picks it and no engine is ready yet.
+
+    Runs on every `ui` / `run` launch through the quickstart line (Kaggle, Colab and local CUDA machines).
+    Skips when lipsync.auto_setup is false / DUBORCHESTRA_AUTO_LIPSYNC=0, when lipsync.backend is off or
+    latentsync, when a custom lipsync.command is set, or when no CUDA GPU is detected. A failed install
+    never stops the launch: the reason is logged and the job keeps the plain video.
+    Returns {"ran", "ok", "reason", "repo", "python"}.
+    """
+    res = {"ran": False, "ok": True, "reason": "", "repo": "", "python": ""}
+    if not auto_setup_enabled(cfg):
+        res["reason"] = "lipsync.auto_setup is off"
+        return res
+    cmd = cfg.get("lipsync.command") or []
+    if isinstance(cmd, str):
+        cmd = [cmd]
+    if [x for x in cmd if str(x).strip()]:
+        res["reason"] = "a custom lipsync.command is set"
+        return res
+    backend = str(cfg.get("lipsync.backend", "auto") or "auto").strip().lower()
+    if backend in ("off", "none", "disabled", "false", "no", "0"):
+        res["reason"] = "lipsync.backend is off"
+        return res
+    if backend.startswith("latent"):
+        res["reason"] = "lipsync.backend is latentsync (installed manually - see README)"
+        return res
+    target = Path(target_dir).expanduser() if target_dir else (
+        Path(default_target(kind)) if default_target(kind) else None)
+    if installed_ok(cfg, target):
+        repo = _existing_repo(cfg, target)
+        py = str(venv_python(repo / ".venv"))
+        res.update(repo=str(repo), python=py, reason="already installed")
+        if not (str(cfg.get("lipsync.repo_dir", "") or "").strip() == str(repo)
+                and str(cfg.get("lipsync.python", "") or "").strip() == py):
+            try:
+                save_config(str(repo), py, path=config_path)
+                log(f"[setup] lip-sync: engine found at {repo} (lipsync.repo_dir + lipsync.python saved to config.yaml)")
+            except Exception as exc:  # noqa: BLE001 - the engine is still found under <home>/engines
+                log(f"[setup] lip-sync: engine found at {repo}, but config.yaml could not be saved ({exc})")
+        return res
+    try:
+        info = info if info is not None else hardware.detect()
+    except Exception as exc:  # noqa: BLE001 - no probe -> no install
+        res["reason"] = f"GPU detection failed ({exc})"
+        return res
+    vram, vendor = _gpu_vram(info)
+    if not hardware.lipsync_engine(vram, vendor):
+        res["reason"] = f"no CUDA GPU for lip-sync (detected {vendor} {vram:.1f} GB)"
+        return res
+    log(f"[setup] lip-sync: no engine installed yet - installing MuseTalk 1.5 now (~12 GB, one time; "
+        f"target {target or engines_root(cfg)})")
+    log("[setup] lip-sync: set DUBORCHESTRA_AUTO_LIPSYNC=0 (or lipsync.auto_setup: false) to skip this install")
+    try:
+        out = setup_musetalk(cfg, target_dir=target or None, log=log, runner=runner, downloader=downloader)
+    except Exception as exc:  # noqa: BLE001 - an installer crash must never stop the launch
+        log(f"[setup] lip-sync: install crashed ({type(exc).__name__}: {exc}) - continuing without it")
+        res.update(ran=True, ok=False, reason=f"install crashed: {type(exc).__name__}: {exc}")
+        return res
+    res.update(ran=True, ok=bool(out["ok"]), repo=out.get("repo", ""), python=out.get("python", ""),
+               reason=out.get("reason", ""))
+    if not out["ok"]:
+        step = out["steps"][-1]["name"] if out.get("steps") else "?"
+        log(f"[setup] lip-sync: install failed at step '{step}': {out.get('reason', '')}")
+        log("[setup] lip-sync: continuing without it - the dub still works, only the mouth is not re-rendered "
+            "(retry later with `duborchestra lipsync-setup`)")
+        return res
+    try:
+        path = save_config(out["repo"], out["python"], path=config_path)
+        log(f"[setup] lip-sync: MuseTalk 1.5 ready at {out['repo']} (saved lipsync.repo_dir + lipsync.python -> {path})")
+        log("[setup] lip-sync: tick 'Lip-sync (re-render the mouth)' in the UI (or pass --lipsync) to use it")
+    except Exception as exc:  # noqa: BLE001
+        res.update(ok=False, reason=f"installed but config.yaml could not be saved ({exc})")
+        log(f"[setup] lip-sync: installed, but config.yaml could not be saved ({exc})")
+    return res
 
 
 def cli(args, cfg) -> int:

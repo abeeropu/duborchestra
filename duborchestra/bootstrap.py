@@ -7,7 +7,9 @@ package and then runs `python -m duborchestra.bootstrap [args]`. This module:
     2. makes sure ffmpeg + ffprobe exist (downloads a static build into <home>/tools if missing);
     3. provisions every package the planned pipeline needs - hardware-aware: GPU PyTorch wheel
        when the card is worth it, a prebuilt llama-cpp-python wheel (CUDA / Metal / CPU, no
-       compiler), voxcpm or edge-tts, gradio, faster-whisper, pyannote, scenedetect;
+       compiler), voxcpm or edge-tts, gradio, faster-whisper, pyannote, scenedetect; on a CUDA GPU the
+       built-in lip-sync engine (MuseTalk 1.5) is installed into its own venv when none is ready yet
+       (`lipsync.auto_setup`, DUBORCHESTRA_AUTO_LIPSYNC=0 turns it off);
     4. puts a `duborchestra` command on PATH (local installs);
     5. runs the CLI:
          (no args)              -> web UI (opens in your browser; public link on Kaggle/Colab)
@@ -762,6 +764,17 @@ def main(argv=None, log=print) -> int:
         if kind in ("kaggle", "colab") and not os.environ.get("DUBORCHESTRA_IN_VENV"):
             log("[setup] switching to a private environment (isolated from the preinstalled packages) ...")
             return fallback_venv(home, argv, log=log)
+
+    if argv2[:1] in (["ui"], ["run"]) and not os.environ.get("DUBORCHESTRA_LIPSYNC_AUTO_DONE"):
+        # One-line setup wires lip-sync on its own: when the GPU plan picks a built-in engine (MuseTalk 1.5 on
+        # 6-16 GB, 24 GB cards too) and none is installed yet, install it into an isolated venv (Kaggle/Colab:
+        # /kaggle/temp/engines or /content/engines) and save lipsync.repo_dir + lipsync.python. Never fatal.
+        os.environ["DUBORCHESTRA_LIPSYNC_AUTO_DONE"] = "1"
+        try:
+            from . import lipsync_setup
+            lipsync_setup.auto_setup(cfg, kind=kind, config_path=_opt(argv, ("--config", "-c")), log=log)
+        except Exception as exc:  # noqa: BLE001 - lip-sync is optional; the launch must go on
+            log(f"[setup] lip-sync auto-install skipped ({exc})")
 
     if kind == "local" and sys.prefix != getattr(sys, "base_prefix", sys.prefix):
         try:

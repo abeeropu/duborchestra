@@ -156,6 +156,7 @@ DEFAULTS: dict = {
     "lipsync": {
         "enabled": False,          # opt-in: re-render the speaker's mouth to the dubbed audio (GPU >= 5 GB)
         "backend": "auto",         # auto | musetalk | latentsync | off  (auto = by VRAM: MuseTalk 6-16 GB, LatentSync 24 GB)
+        "auto_setup": True,        # the one-line setup installs the built-in engine automatically when the GPU plan picks one
         "repo_dir": "",            # MuseTalk / LatentSync checkout (or its parent folder); "" = search cwd, project folder, home
         "python": "",              # interpreter for the engine venv ("" = the current python)
         "model": "auto",           # auto | v15 / v1 (MuseTalk) | 1.5 / 1.6 (LatentSync)

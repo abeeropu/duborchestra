@@ -769,8 +769,9 @@ def launch(cfg) -> None:
                     value=bool(cfg.get("lipsync.enabled", False)),
                     label="Lip-sync (re-render the mouth)",
                     info="GPU only (>= 5 GB VRAM): MuseTalk 1.5 on 6-16 GB cards, LatentSync 1.6 on 24 GB. "
-                         "One-time setup: run `duborchestra lipsync-setup`; without an engine the plain video "
-                         "is kept and the reason is shown in the warnings",
+                         "The one-line setup installs MuseTalk automatically on a CUDA GPU (or run "
+                         "`duborchestra lipsync-setup`); without an engine the plain video is kept and the "
+                         "reason is shown in the warnings",
                     elem_classes="switch",
                 )
                 with gr.Accordion("Speaker diarization — optional: pyannote community-1 (free Hugging Face token)", open=False):

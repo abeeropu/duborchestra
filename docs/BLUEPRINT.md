@@ -750,6 +750,19 @@ in an isolated venv, resumably:
   ~12 GB off Kaggle's 20 GB working quota (logged free-space warning); `stages/lipsync.repo_roots`
   also searches `<home>/engines` and `<home>/../engines`; the "repo not found" hint now names
   `duborchestra lipsync-setup` first.
+- **Automatic install from the one-liner** (`lipsync.auto_setup: true` default, env
+  `DUBORCHESTRA_AUTO_LIPSYNC=0` off / `=1` force): `bootstrap.main` calls
+  `lipsync_setup.auto_setup(cfg, kind, config_path, log)` for `ui` and `run` (not for doctor / langs /
+  lipsync-setup) after provisioning and the import self-heal, before the CLI starts. It skips when a
+  custom `lipsync.command` is set, `backend` is off or `latentsync`, or `hardware.lipsync_engine(vram,
+  vendor)` is empty (no CUDA GPU / Apple); when the engine is already ready (`installed_ok`: checkout +
+  weights + venv python + marker) it only completes a missing `lipsync.repo_dir` / `lipsync.python` in
+  `config.yaml`. Otherwise it runs `setup_musetalk` into `/kaggle/temp/engines` (Kaggle),
+  `/content/engines` (Colab) or `<home>/engines`, saves the config, and logs how to tick the switch. A
+  failed or crashing install is logged (`install failed at step '<name>' … continuing without it`) and
+  never stops the launch. Guard env `DUBORCHESTRA_LIPSYNC_AUTO_DONE` prevents a second attempt in the
+  same process tree. The Kaggle/Colab runner notebooks are back to one cell (the old separate lip-sync
+  cell is gone; `--lipsync` documented in the headless lines).
 
 ### 19.3 Validation
 
@@ -758,13 +771,18 @@ in an isolated venv, resumably:
   source+draft+gender+glossary+context+budget, adapt failure keeps draft (batch → single JSON → plain
   line prompt), plain single-line fallback, over-budget adaptation → one shrink pass and flag update,
   English pass not adapted, same-as-source flagged once, identity backend, config parity.
-- `tests/test_lipsync_setup.py` (17): fresh install command sequence (clone, uv venv py3.10, torch,
+- `tests/test_lipsync_setup.py` (27): fresh install command sequence (clone, uv venv py3.10, torch,
   requirements without tensorflow, mim stack via the venv's mim, gdown, import verify, marker), HF URLs
   + HF_ENDPOINT, resume skips everything, git missing / clone / pip / mim / gdown / verify failures
   reported at the right step, no uv + no python3.10 hint, python3.10 fallback, `--check` states,
   `save_config` merge/repair, `engines_root` precedence, `find_repo` finds `<home>/engines/MuseTalk`,
-  CLI paths, parser flags.
+  CLI paths, parser flags; auto-setup: config/env switches (env wins), skips without CUDA GPU / custom
+  command / `backend: off` / latentsync, install saves repo_dir + python into config.yaml, Kaggle
+  `/kaggle/temp/engines` and Colab `/content/engines` targets, ready engine reused and config completed
+  only when needed, failure and crash reported without raising and without saving, real installer run
+  through `auto_setup`, `bootstrap.main` triggers it for `ui`/`run` only, passes `kind` + `--config`,
+  and survives a crash.
 - Updated: `test_languages_subtitles.py` (single-pass tests pinned to `style: literal`; +1 UI mapping
-  test), `test_lipsync_engines.py` unaffected. Full suite 607 OK (2 skips).
+  test), `test_lipsync_engines.py` unaffected. Full suite 617 OK (2 skips).
 - Not verified here: no CUDA GPU on the dev laptop, so neither `lipsync-setup` nor the engine run was
   executed for real; every external command is faked in tests and failures are reported per step.

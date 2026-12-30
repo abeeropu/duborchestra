@@ -147,6 +147,8 @@ lipsync:
   enabled: false            # re-render the speaker's mouth to the dub audio (off by default; needs a real GPU)
   backend: auto             # auto | musetalk | latentsync | off
                             # auto: MuseTalk 1.5 on 6-16 GB GPUs (4-7 GB VRAM, MIT), LatentSync 1.6 on 24 GB
+  auto_setup: true          # the one-line setup installs MuseTalk automatically when the GPU plan picks it
+                            # (env DUBORCHESTRA_AUTO_LIPSYNC=0 or this key false skips the ~12 GB install)
   repo_dir: ""              # MuseTalk / LatentSync checkout (or the folder holding it); "" = search cwd, project folder, home
   python: ""                # python of the engine's own venv ("" = the interpreter running DubOrchestra)
   model: auto               # auto | v15 / v1 (MuseTalk 1.5 / 1.0) | 1.5 / 1.6 (LatentSync 256 / 512 px)
