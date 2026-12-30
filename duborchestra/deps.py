@@ -291,19 +291,33 @@ def _pip_uninstall(pkg: str, log=print, runner=None) -> bool:
     return getattr(r, "returncode", 1) == 0
 
 
-_CUDA_LIBS = ("libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12")
+# CUDA runtime libs that are dlopen()ed by bare soname later in this process:
+#   llama.cpp CUDA wheel -> libcudart.so.12, libcublasLt.so.12, libcublas.so.12
+#   CTranslate2 / faster-whisper -> libcublas.so.12 (+ libcudnn.so.9 on the CUDA 12 build)
+# Order matters: libcublas links libcublasLt, so libcublasLt is loaded first.
+_CUDA_LIBS = ("libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12", "libcudnn.so.9", "libcudnn.so.8")
 
 
 def _cuda_lib_dirs() -> list[Path]:
     """Folders where pip-installed CUDA runtime libraries live: torch/lib and the nvidia-* wheels
-    (site-packages/nvidia/cuda_runtime/lib, .../cublas/lib). Empty when torch is not installed."""
+    (site-packages/nvidia/cuda_runtime/lib, .../cublas/lib, .../cudnn/lib, ...). Empty without torch."""
     dirs: list[Path] = []
     try:
         spec = importlib.util.find_spec("torch")
         if spec and spec.submodule_search_locations:
             base = Path(list(spec.submodule_search_locations)[0])
             site = base.parent
-            dirs += [base / "lib", site / "nvidia" / "cuda_runtime" / "lib", site / "nvidia" / "cublas" / "lib"]
+            dirs.append(base / "lib")
+            nv = site / "nvidia"
+            if nv.is_dir():
+                # torch's pip wheels pull the CUDA runtime in as nvidia-* packages; runtime/cublas/cudnn first
+                try:
+                    names = sorted(p.name for p in nv.iterdir() if p.is_dir())
+                except OSError:
+                    names = []
+                order = ["cuda_runtime", "cublas", "cudnn"]
+                for n in order + [x for x in names if x not in order]:
+                    dirs.append(nv / n / "lib")
     except Exception:  # noqa: BLE001
         pass
     out: list[Path] = []
@@ -331,22 +345,30 @@ def cuda_lib_path_env(env: dict | None = None) -> dict:
 
 
 def preload_cuda_libs() -> None:
-    """Preload torch's bundled CUDA runtime libraries (RTLD_GLOBAL) so a CUDA llama.cpp wheel imported later in
-    this process finds them even when LD_LIBRARY_PATH could not be changed before start."""
+    """Preload pip-installed CUDA runtime libraries (RTLD_GLOBAL) so a library that dlopen()s them by bare
+    soname later in this process finds them even when LD_LIBRARY_PATH could not be changed before start:
+    a CUDA llama.cpp wheel (libcudart / libcublas) and CTranslate2 / faster-whisper (libcublas.so.12,
+    libcudnn.so.9) on a pip-torch machine such as Colab, where the nvidia-* wheels live in site-packages
+    and are otherwise only loaded when torch itself is imported. Two passes: a library whose dependency
+    was loaded in pass 1 loads in pass 2. Best effort - never raises."""
     if not sys.platform.startswith("linux"):
         return
     try:
         import ctypes
 
-        for d in _cuda_lib_dirs():
-            for name in _CUDA_LIBS:
-                p = d / name
-                if p.exists():
-                    try:
-                        ctypes.CDLL(str(p), mode=getattr(ctypes, "RTLD_GLOBAL", 0))
-                    except OSError:
-                        pass
-    except Exception:  # noqa: BLE001 - best effort only; llama.cpp reports its own load error if this fails
+        pending = [d / name for d in _cuda_lib_dirs() for name in _CUDA_LIBS]
+        pending = [p for p in pending if p.exists()]
+        for _ in range(2):
+            failed: list[Path] = []
+            for p in pending:
+                try:
+                    ctypes.CDLL(str(p), mode=getattr(ctypes, "RTLD_GLOBAL", 0))
+                except OSError:
+                    failed.append(p)
+            if not failed or len(failed) == len(pending):
+                break
+            pending = failed
+    except Exception:  # noqa: BLE001 - best effort only; the consumer reports its own load error if this fails
         pass
 
 

@@ -786,3 +786,31 @@ in an isolated venv, resumably:
   test), `test_lipsync_engines.py` unaffected. Full suite 617 OK (2 skips).
 - Not verified here: no CUDA GPU on the dev laptop, so neither `lipsync-setup` nor the engine run was
   executed for real; every external command is faked in tests and failures are reported per step.
+
+## 20. Colab: ASR died on `libcublas.so.12` (preload pip CUDA libs + CPU retry)
+
+Colab T4 headless run (2026-12-30, job_20261230_152244) reached `[3/9] run asr` and crashed with
+`RuntimeError: Library libcublas.so.12 is not found or cannot be loaded` inside faster-whisper's
+`transcribe()` (CTranslate2 dlopen()s `libcublas.so.12` / `libcudnn.so.9` by bare soname).
+
+- **Root cause:** on a pip-torch machine (Colab: Python 3.13, torch cu12x, CUDA runtime split into
+  `nvidia-*` wheels under `site-packages/nvidia/<pkg>/lib`) those libs are only loaded into the process
+  when `torch` is imported. A job process never imports torch, so nothing had `libcublas.so.12` loaded
+  and it is not on `LD_LIBRARY_PATH` (Kaggle worked because the image exposes CUDA libs system-wide).
+- **`deps._cuda_lib_dirs()`** now discovers every `site-packages/nvidia/*/lib` (ordered
+  `cuda_runtime`, `cublas`, `cudnn`, then the rest) instead of only `cuda_runtime` + `cublas`;
+  **`deps._CUDA_LIBS`** = `libcudart.so.12`, `libcublasLt.so.12`, `libcublas.so.12`, `libcudnn.so.9`,
+  `libcudnn.so.8` (libcublasLt first: libcublas links it); **`deps.preload_cuda_libs()`** loads them
+  `RTLD_GLOBAL` in two passes (a lib whose dependency loaded in pass 1 loads in pass 2), never raises.
+  Same helper `llama.cpp` already used (hardware probe + `LlamaCppTranslator`).
+- **`stages/asr.py`**: `_choice(cfg)` -> (device, compute_type, name); `_load_model(cfg)` returns
+  `(model, device_used)` and calls `deps.preload_cuda_libs()` before `WhisperModel(...)` when
+  `asr.device == cuda`; `_transcribe(...)` is a separate function that consumes the segment generator
+  (errors surface there, not at the `transcribe()` call); `run_asr` catches a run-time failure of a CUDA
+  model, logs `[asr] cuda transcription failed (<err>); retrying on cpu/int8`, rebuilds the model on
+  CPU and transcribes again (a CPU failure is raised as before). A CPU transcript is still a correct dub.
+- `tests/test_asr_cuda.py` (9): preload called on cuda / not on cpu, CUDA runtime failure -> cpu/int8
+  retry keeps the transcript + artifact, CUDA model-creation failure -> cpu fallback, CPU failure not
+  swallowed, `_cuda_lib_dirs` finds all nvidia wheel dirs, preload order (cublasLt before cublas,
+  cudnn), two-pass retry, never raises. Full suite 626 OK (2 skips).
+- Not verified on real CUDA here; the exact Colab lib layout is emulated (pip `nvidia-*` wheels).

@@ -7,10 +7,8 @@ from pathlib import Path
 from ..utils import decode_audio, save_json
 
 
-def _load_model(cfg):
-    from faster_whisper import WhisperModel
-
-    # CTranslate2 speaks "cuda" or "cpu" only (any other torch device falls back to CPU)
+def _choice(cfg) -> tuple[str, str, str]:
+    """(device, compute_type, model name). CTranslate2 speaks "cuda" or "cpu" only."""
     device = str(cfg.get("asr.device", cfg.get("device", "auto")) or "auto").strip().lower()
     if device not in ("cuda", "cpu"):
         device = "cpu"
@@ -18,11 +16,26 @@ def _load_model(cfg):
     if compute_type == "auto":      # normally resolved by hardware.resolve(); safe fallback for direct calls
         compute_type = "float16" if device == "cuda" else "int8"
     name = cfg.get("asr.model", "large-v3-turbo")
+    return device, compute_type, name
+
+
+def _load_model(cfg):
+    """(WhisperModel, device in use). Falls back to cpu/int8 when CUDA cannot be used."""
+    from faster_whisper import WhisperModel
+
+    device, compute_type, name = _choice(cfg)
+    if device == "cuda":
+        # CTranslate2 dlopen()s libcublas.so.12 / libcudnn.so.9 by bare name. On a pip-torch machine
+        # (Colab) those live in site-packages/nvidia/*/lib and are only loaded when torch is imported -
+        # a job process never imports torch, so preload them (RTLD_GLOBAL) first, as llama.cpp does.
+        from .. import deps
+
+        deps.preload_cuda_libs()
     try:
-        return WhisperModel(name, device=device, compute_type=compute_type)
+        return WhisperModel(name, device=device, compute_type=compute_type), device
     except Exception as exc:  # noqa: BLE001 - no CUDA / unsupported compute type -> CPU fallback
         print(f"[asr] {device}/{compute_type} unavailable ({exc}); falling back to cpu/int8")
-        return WhisperModel(name, device="cpu", compute_type="int8")
+        return WhisperModel(name, device="cpu", compute_type="int8"), "cpu"
 
 
 AUTO_LANGS = ("auto", "automatic", "")
@@ -51,10 +64,8 @@ def load_audio(wav_path: str | Path):
     return str(wav_path)
 
 
-def run_asr(wav_path: str | Path, cfg, out_path: str | Path) -> dict:
-    model = _load_model(cfg)
-    language = resolve_language(cfg)  # None -> faster-whisper auto-detects
-    audio = load_audio(wav_path)
+def _transcribe(model, audio, language, cfg) -> tuple[list[dict], object]:
+    """Run the model and consume the segment generator (errors surface here, not at transcribe() call time)."""
     segments, info = model.transcribe(
         audio,
         language=language,
@@ -64,12 +75,33 @@ def run_asr(wav_path: str | Path, cfg, out_path: str | Path) -> dict:
         condition_on_previous_text=False,
     )
     out = []
-    for i, seg in enumerate(segments):
+    for seg in segments:
         words = [{"start": float(w.start), "end": float(w.end), "word": w.word} for w in (seg.words or [])]
         text = (seg.text or "").strip()
         if not text:
             continue
         out.append({"id": len(out), "start": float(seg.start), "end": float(seg.end), "text": text, "words": words})
+    return out, info
+
+
+def run_asr(wav_path: str | Path, cfg, out_path: str | Path) -> dict:
+    model, device = _load_model(cfg)
+    language = resolve_language(cfg)  # None -> faster-whisper auto-detects
+    audio = load_audio(wav_path)
+    try:
+        out, info = _transcribe(model, audio, language, cfg)
+    except Exception as exc:  # noqa: BLE001
+        if device != "cuda":
+            raise
+        # The CUDA build loaded but failed at run time (e.g. "Library libcublas.so.12 is not found or
+        # cannot be loaded" on a Colab session whose CUDA libs are pip nvidia-* wheels): a CPU
+        # transcript is still a correct dub, so retry on CPU instead of failing the job.
+        print(f"[asr] cuda transcription failed ({exc}); retrying on cpu/int8")
+        from faster_whisper import WhisperModel
+
+        _, _, name = _choice(cfg)
+        model = WhisperModel(name, device="cpu", compute_type="int8")
+        out, info = _transcribe(model, audio, language, cfg)
     data = {
         "language": getattr(info, "language", None) or language,
         "language_probability": float(getattr(info, "language_probability", 0.0) or 0.0),
